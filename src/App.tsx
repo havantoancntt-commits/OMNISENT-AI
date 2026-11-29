@@ -63,11 +63,17 @@ import {
   applyDirectExchangeWsTick,
   buildOkxSubscriptionArgs,
   hasAnyLiveTickerPrice,
-  mergeTickerFeedSnapshots,
   parseOkxPublicTickerFrame,
   pickBestBenchmarkTicker,
   repricePortfolioAndPositions,
 } from './pwa/directPriceSync';
+import {
+  createInitialSyncTracker,
+  reconcileTelemetryState,
+  shouldTriggerFullHydration,
+  type ReconcileTelemetryOutput,
+  type SyncTrackerState,
+} from './pwa/syncReconciliation';
 import {
   OfflineIndicator,
   PWAInstallControl,
@@ -167,7 +173,13 @@ export default function App() {
     icon: item.icon,
   }));
 
-  const { registerDataSyncHandler, reportDataSync, broadcastSyncEvent } = usePWA();
+  const {
+    registerDataSyncHandler,
+    reportDataSync,
+    beginSyncPulse,
+    endSyncPulse,
+    broadcastSyncEvent,
+  } = usePWA();
   const [cachedHydration] = useState(() => {
     if (typeof window === 'undefined') return null;
     try {
@@ -260,11 +272,20 @@ export default function App() {
   const wsSyncTimerRef = useRef<number | null>(null);
   const fullRetryTimerRef = useRef<number | null>(null);
   const fullRetryAttemptRef = useRef<number>(0);
+  const fullFetchSeqRef = useRef<number>(0);
+  const inFlightFullFetchRef = useRef<Promise<boolean> | null>(null);
+  const inFlightFullAbortRef = useRef<AbortController | null>(null);
+  const inFlightFullStartedForceRef = useRef<boolean>(false);
   const hasHydratedFullStateRef = useRef<boolean>(false);
   const isFirstFastBootRef = useRef<boolean>(true);
   const lastSnapshotPersistMsRef = useRef<number>(0);
-  const lastKnownRevisionRef = useRef<number | null>(cachedHydration?.stateRevision ?? null);
-  const lastKnownEpochRef = useRef<string | null>(cachedHydration?.ledgerEpoch ?? null);
+  const syncTrackerRef = useRef<SyncTrackerState>(
+    createInitialSyncTracker({
+      stateRevision: cachedHydration?.stateRevision ?? null,
+      ledgerEpoch: cachedHydration?.ledgerEpoch ?? null,
+      hasCachedHydration: Boolean(cachedHydration),
+    }),
+  );
   const wsSupportedRef = useRef<boolean>(true);
   const tickersRef = useRef<MarketTicker[]>(tickers);
   const portfolioRef = useRef<PortfolioSummary>(portfolio);
@@ -326,8 +347,8 @@ export default function App() {
           PWA_DATA_SNAPSHOT_STORAGE_KEY,
           serializeTelemetrySnapshot({
             nowMs: now,
-            stateRevision: meta.stateRevision ?? null,
-            ledgerEpoch: meta.ledgerEpoch ?? lastKnownEpochRef.current,
+            stateRevision: meta.stateRevision ?? syncTrackerRef.current.lastKnownRevision,
+            ledgerEpoch: meta.ledgerEpoch ?? syncTrackerRef.current.lastKnownEpoch,
             tradingMode: meta.tradingMode,
             serverUtc: meta.serverUtc,
             tickers: meta.tickers,
@@ -355,227 +376,273 @@ export default function App() {
       incomingRevision?: number | null;
       incomingEpoch?: string | null;
       forceAuthoritative?: boolean;
-    }): {
-      tickers: MarketTicker[];
-      portfolio: PortfolioSummary;
-      positions: Position[];
-      acceptedStructuralState: boolean;
-      epochChanged: boolean;
-    } => {
-      const mergedTickers = params.incomingTickers
-        ? mergeTickerFeedSnapshots(tickersRef.current, params.incomingTickers)
-        : tickersRef.current;
+      clearStaleRecovery?: boolean;
+    }): ReconcileTelemetryOutput => {
+      const result = reconcileTelemetryState({
+        currentTickers: tickersRef.current,
+        currentPortfolio: portfolioRef.current,
+        currentPositions: positionsRef.current,
+        tracker: syncTrackerRef.current,
+        incomingTickers: params.incomingTickers,
+        incomingPortfolio: params.incomingPortfolio,
+        incomingPositions: params.incomingPositions,
+        incomingRevision: params.incomingRevision,
+        incomingEpoch: params.incomingEpoch,
+        forceAuthoritative: params.forceAuthoritative,
+        clearStaleRecovery: params.clearStaleRecovery,
+      });
+
+      syncTrackerRef.current = result.tracker;
 
       if (params.incomingTickers) {
-        tickersRef.current = mergedTickers;
-        setTickers(mergedTickers);
+        tickersRef.current = result.tickers;
+        setTickers(result.tickers);
+      }
+      if (result.portfolio !== portfolioRef.current) {
+        portfolioRef.current = result.portfolio;
+        setPortfolio(result.portfolio);
+      }
+      if (result.positions !== positionsRef.current) {
+        positionsRef.current = result.positions;
+        setPositions(result.positions);
       }
 
-      const incomingRev =
-        typeof params.incomingRevision === 'number' && Number.isFinite(params.incomingRevision)
-          ? params.incomingRevision
-          : null;
-      const incomingEpoch =
-        typeof params.incomingEpoch === 'string' && params.incomingEpoch.length > 0
-          ? params.incomingEpoch
-          : null;
-      const prevEpoch = lastKnownEpochRef.current;
-      const epochChanged =
-        incomingEpoch !== null &&
-        ((prevEpoch !== null && incomingEpoch !== prevEpoch) ||
-          (prevEpoch === null &&
-            incomingRev !== null &&
-            lastKnownRevisionRef.current !== null &&
-            incomingRev < lastKnownRevisionRef.current));
-
-      if (incomingEpoch !== null) {
-        lastKnownEpochRef.current = incomingEpoch;
-      }
-
-      const forceAuth = Boolean(params.forceAuthoritative || epochChanged);
-      const isStaleRevision =
-        !forceAuth &&
-        incomingRev !== null &&
-        lastKnownRevisionRef.current !== null &&
-        incomingRev < lastKnownRevisionRef.current;
-
-      if (forceAuth && incomingRev !== null) {
-        lastKnownRevisionRef.current = incomingRev;
-      } else if (incomingRev !== null && !isStaleRevision) {
-        lastKnownRevisionRef.current = incomingRev;
-      }
-
-      const basePortfolio = isStaleRevision
-        ? portfolioRef.current
-        : (params.incomingPortfolio ?? portfolioRef.current);
-      const basePositions = isStaleRevision
-        ? positionsRef.current
-        : (params.incomingPositions ?? positionsRef.current);
-
-      const repriced = repricePortfolioAndPositions(basePortfolio, basePositions, mergedTickers);
-      if (repriced.portfolio !== portfolioRef.current) {
-        portfolioRef.current = repriced.portfolio;
-        setPortfolio(repriced.portfolio);
-      }
-      if (repriced.positions !== positionsRef.current) {
-        positionsRef.current = repriced.positions;
-        setPositions(repriced.positions);
-      }
-
-      return {
-        tickers: mergedTickers,
-        portfolio: repriced.portfolio,
-        positions: repriced.positions,
-        acceptedStructuralState: !isStaleRevision,
-        epochChanged,
-      };
+      return result;
     },
     [],
   );
 
-  const fetchAllState = useCallback(async (): Promise<boolean> => {
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      reportDataSync({ transport: 'OFFLINE_CACHED' });
-      return false;
-    }
-    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    const scheduleRetry = () => {
-      if (typeof window === 'undefined' || fullRetryTimerRef.current !== null) return;
-      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-      const attempt = fullRetryAttemptRef.current;
-      fullRetryAttemptRef.current = Math.min(attempt + 1, 4);
-      const delayMs = Math.min(12_000, 2200 * Math.pow(1.6, attempt));
-      fullRetryTimerRef.current = window.setTimeout(() => {
-        fullRetryTimerRef.current = null;
-        void fetchAllState();
-      }, delayMs);
-    };
-
-    try {
-      const res = await apiFetch('/api/sync/bootstrap?full=1', { cache: 'no-store' });
-      if (!res.ok) {
-        reportDataSync({
-          transport: navigator.onLine ? 'SYNCING' : 'OFFLINE_CACHED',
-        });
-        scheduleRetry();
+  const fetchAllState = useCallback(
+    async (options?: { forceAuthoritative?: boolean }): Promise<boolean> => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        syncTrackerRef.current = {
+          ...syncTrackerRef.current,
+          staleCacheRecoveryPending: true,
+        };
+        reportDataSync({ transport: 'OFFLINE_CACHED' });
         return false;
       }
-      const data = await res.json();
-      if (typeof data.wsSupported === 'boolean') {
-        wsSupportedRef.current = data.wsSupported;
-      }
 
-      const parsedTickers: MarketTicker[] | undefined = Array.isArray(data.tickers)
-        ? (data.tickers as MarketTicker[])
-        : undefined;
-      const latestUtc = typeof data.serverUtc === 'string' ? data.serverUtc : '';
-      const mergedTickers = parsedTickers
-        ? mergeTickerFeedSnapshots(tickersRef.current, parsedTickers)
-        : tickersRef.current;
-
-      if (typeof data.liveFeedActive === 'boolean' || parsedTickers) {
-        setLiveFeedActive(Boolean(data.liveFeedActive) || hasAnyLiveTickerPrice(mergedTickers));
-      }
-      if (latestUtc) setServerUtc(latestUtc);
-
-      const incomingRevision =
-        typeof data.stateRevision === 'number' ? data.stateRevision : null;
-      const incomingEpoch =
-        typeof data.ledgerEpoch === 'string' ? data.ledgerEpoch : null;
-      const hasPrivatePortfolio = Boolean(data.portfolio);
-      const incomingPortfolio = hasPrivatePortfolio
-        ? (data.portfolio as PortfolioSummary)
-        : undefined;
-      const incomingPositions = Array.isArray(data.positions)
-        ? (data.positions as Position[])
-        : undefined;
-      const latestMode = (data.tradingMode ?? incomingPortfolio?.mode ?? null) as TradingMode | null;
-
-      if (Array.isArray(data.pnlHistory)) setPnlHistory(data.pnlHistory);
-      if (Array.isArray(data.orders)) setOrders(data.orders);
-      if (data.riskConfig) setRiskConfig(data.riskConfig);
-      if (data.correlationGuard) setCorrelationGuard(data.correlationGuard);
-
-      const reconciled = reconcileMarketPortfolioPositions({
-        incomingTickers: parsedTickers,
-        incomingPortfolio,
-        incomingPositions,
-        incomingRevision,
-        incomingEpoch,
-        forceAuthoritative: hasPrivatePortfolio || isFirstFastBootRef.current,
-      });
-      if (hasPrivatePortfolio) {
-        isFirstFastBootRef.current = false;
-      }
-      if (latestMode && reconciled.acceptedStructuralState) {
-        setTradingMode(latestMode);
-      }
-
-      const incomingAgents = Array.isArray(data.agents) ? (data.agents as AgentState[]) : null;
-      if (incomingAgents) {
-        agentsRef.current = incomingAgents;
-        setAgents(incomingAgents);
-      }
-      if (Array.isArray(data.agentLogs)) setAgentLogs(data.agentLogs);
-      if (Array.isArray(data.signals)) setSignals(data.signals);
-      if (Array.isArray(data.exchanges)) setExchanges(data.exchanges);
-      if (Array.isArray(data.auditLogs)) setAuditLogs(data.auditLogs);
-      if (data.autoExecutionStatus && reconciled.acceptedStructuralState) {
-        const autoData = data.autoExecutionStatus as AutoExecutionEngineStatus;
-        autoExecutionStatusRef.current = autoData;
-        setAutoExecutionStatus(autoData);
-      }
-
-      hasHydratedFullStateRef.current = true;
-      if (incomingAgents && incomingAgents.length > 0) {
-        fullRetryAttemptRef.current = 0;
-        if (fullRetryTimerRef.current !== null) {
-          window.clearTimeout(fullRetryTimerRef.current);
-          fullRetryTimerRef.current = null;
-        }
-      } else {
-        scheduleRetry();
-      }
-
-      const latencyMs = Math.max(
-        1,
-        Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0),
+      const forceFresh = Boolean(
+        options?.forceAuthoritative || syncTrackerRef.current.staleCacheRecoveryPending,
       );
-      reportDataSync({
-        transport: 'HTTP_FAST',
-        syncedAtMs: Date.now(),
-        latencyMs,
-      });
-
-      if (reconciled.tickers.length > 0 && reconciled.portfolio) {
-        persistTelemetrySnapshotThrottled({
-          stateRevision: lastKnownRevisionRef.current,
-          ledgerEpoch: lastKnownEpochRef.current,
-          tradingMode: latestMode ?? reconciled.portfolio.mode,
-          serverUtc: latestUtc,
-          tickers: reconciled.tickers,
-          portfolio: reconciled.portfolio,
-          positions: reconciled.positions,
-          agents: incomingAgents ?? agentsRef.current,
-          force: hasPrivatePortfolio || Boolean(incomingAgents && incomingAgents.length > 0),
-        });
+      if (inFlightFullFetchRef.current) {
+        if (!options?.forceAuthoritative && (!forceFresh || inFlightFullStartedForceRef.current)) {
+          return inFlightFullFetchRef.current;
+        }
+        if (inFlightFullAbortRef.current) {
+          try {
+            inFlightFullAbortRef.current.abort();
+          } catch {
+            // ignore abort errors
+          }
+          inFlightFullAbortRef.current = null;
+        }
       }
-      return true;
-    } catch {
-      reportDataSync({
-        transport: navigator.onLine ? 'SYNCING' : 'OFFLINE_CACHED',
-      });
-      scheduleRetry();
-      return false;
-    }
-  }, [persistTelemetrySnapshotThrottled, reconcileMarketPortfolioPositions, reportDataSync]);
+
+      const requestSeq = ++fullFetchSeqRef.current;
+      const controller =
+        typeof AbortController !== 'undefined' ? new AbortController() : null;
+      inFlightFullAbortRef.current = controller;
+      inFlightFullStartedForceRef.current = forceFresh;
+
+      const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const scheduleRetry = () => {
+        if (typeof window === 'undefined' || fullRetryTimerRef.current !== null) return;
+        if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+        const attempt = fullRetryAttemptRef.current;
+        fullRetryAttemptRef.current = Math.min(attempt + 1, 4);
+        const delayMs = Math.min(12_000, 2200 * Math.pow(1.6, attempt));
+        fullRetryTimerRef.current = window.setTimeout(() => {
+          fullRetryTimerRef.current = null;
+          void fetchAllState({ forceAuthoritative: true });
+        }, delayMs);
+      };
+
+      const task = (async (): Promise<boolean> => {
+        beginSyncPulse();
+        try {
+          const res = await apiFetch('/api/sync/bootstrap?full=1', {
+            cache: 'no-store',
+            ...(controller ? { signal: controller.signal } : {}),
+          });
+          if (requestSeq !== fullFetchSeqRef.current) {
+            return false;
+          }
+          if (!res.ok) {
+            syncTrackerRef.current = {
+              ...syncTrackerRef.current,
+              staleCacheRecoveryPending: true,
+            };
+            reportDataSync({
+              transport: navigator.onLine ? 'SYNCING' : 'OFFLINE_CACHED',
+            });
+            scheduleRetry();
+            return false;
+          }
+
+          const data = await res.json();
+          if (requestSeq !== fullFetchSeqRef.current) {
+            return false;
+          }
+          if (typeof data.wsSupported === 'boolean') {
+            wsSupportedRef.current = data.wsSupported;
+          }
+
+          const parsedTickers: MarketTicker[] | undefined = Array.isArray(data.tickers)
+            ? (data.tickers as MarketTicker[])
+            : undefined;
+          const latestUtc = typeof data.serverUtc === 'string' ? data.serverUtc : '';
+
+          const incomingRevision =
+            typeof data.stateRevision === 'number' ? data.stateRevision : null;
+          const incomingEpoch =
+            typeof data.ledgerEpoch === 'string' ? data.ledgerEpoch : null;
+          const hasPrivatePortfolio = Boolean(data.portfolio);
+          const incomingPortfolio = hasPrivatePortfolio
+            ? (data.portfolio as PortfolioSummary)
+            : undefined;
+          const incomingPositions = Array.isArray(data.positions)
+            ? (data.positions as Position[])
+            : undefined;
+          const latestMode = (data.tradingMode ?? incomingPortfolio?.mode ?? null) as TradingMode | null;
+
+          const shouldForceAuthoritative = Boolean(
+            options?.forceAuthoritative ||
+              hasPrivatePortfolio ||
+              isFirstFastBootRef.current ||
+              syncTrackerRef.current.staleCacheRecoveryPending,
+          );
+
+          const reconciled = reconcileMarketPortfolioPositions({
+            incomingTickers: parsedTickers,
+            incomingPortfolio,
+            incomingPositions,
+            incomingRevision,
+            incomingEpoch,
+            forceAuthoritative: shouldForceAuthoritative,
+            clearStaleRecovery: true,
+          });
+          isFirstFastBootRef.current = false;
+
+          if (typeof data.liveFeedActive === 'boolean' || parsedTickers) {
+            setLiveFeedActive(
+              Boolean(data.liveFeedActive) || hasAnyLiveTickerPrice(reconciled.tickers),
+            );
+          }
+          if (latestUtc) setServerUtc(latestUtc);
+
+          if (Array.isArray(data.pnlHistory)) setPnlHistory(data.pnlHistory);
+          if (Array.isArray(data.orders)) setOrders(data.orders);
+          if (data.riskConfig) setRiskConfig(data.riskConfig);
+          if (data.correlationGuard) setCorrelationGuard(data.correlationGuard);
+          if (latestMode && reconciled.acceptedStructuralState) {
+            setTradingMode(latestMode);
+          }
+
+          const incomingAgents = Array.isArray(data.agents) ? (data.agents as AgentState[]) : null;
+          if (incomingAgents) {
+            agentsRef.current = incomingAgents;
+            setAgents(incomingAgents);
+          }
+          if (Array.isArray(data.agentLogs)) setAgentLogs(data.agentLogs);
+          if (Array.isArray(data.signals)) setSignals(data.signals);
+          if (Array.isArray(data.exchanges)) setExchanges(data.exchanges);
+          if (Array.isArray(data.auditLogs)) setAuditLogs(data.auditLogs);
+          if (data.autoExecutionStatus && reconciled.acceptedStructuralState) {
+            const autoData = data.autoExecutionStatus as AutoExecutionEngineStatus;
+            autoExecutionStatusRef.current = autoData;
+            setAutoExecutionStatus(autoData);
+          }
+
+          hasHydratedFullStateRef.current = true;
+          if (incomingAgents && incomingAgents.length > 0) {
+            fullRetryAttemptRef.current = 0;
+            if (fullRetryTimerRef.current !== null) {
+              window.clearTimeout(fullRetryTimerRef.current);
+              fullRetryTimerRef.current = null;
+            }
+          } else {
+            scheduleRetry();
+          }
+
+          const latencyMs = Math.max(
+            1,
+            Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0),
+          );
+          reportDataSync({
+            transport: 'HTTP_FAST',
+            syncedAtMs: Date.now(),
+            latencyMs,
+          });
+
+          if (reconciled.tickers.length > 0 && reconciled.portfolio) {
+            persistTelemetrySnapshotThrottled({
+              stateRevision: reconciled.tracker.lastKnownRevision,
+              ledgerEpoch: reconciled.tracker.lastKnownEpoch,
+              tradingMode: latestMode ?? reconciled.portfolio.mode,
+              serverUtc: latestUtc,
+              tickers: reconciled.tickers,
+              portfolio: reconciled.portfolio,
+              positions: reconciled.positions,
+              agents: incomingAgents ?? agentsRef.current,
+              force:
+                shouldForceAuthoritative ||
+                Boolean(incomingAgents && incomingAgents.length > 0),
+            });
+          }
+          return true;
+        } catch (err) {
+          if (
+            (err instanceof DOMException && err.name === 'AbortError') ||
+            requestSeq !== fullFetchSeqRef.current
+          ) {
+            return false;
+          }
+          syncTrackerRef.current = {
+            ...syncTrackerRef.current,
+            staleCacheRecoveryPending: true,
+          };
+          reportDataSync({
+            transport: navigator.onLine ? 'SYNCING' : 'OFFLINE_CACHED',
+          });
+          scheduleRetry();
+          return false;
+        } finally {
+          endSyncPulse();
+          if (inFlightFullAbortRef.current === controller) {
+            inFlightFullAbortRef.current = null;
+          }
+          if (requestSeq === fullFetchSeqRef.current) {
+            inFlightFullFetchRef.current = null;
+            inFlightFullStartedForceRef.current = false;
+          }
+        }
+      })();
+
+      inFlightFullFetchRef.current = task;
+      return task;
+    },
+    [
+      beginSyncPulse,
+      endSyncPulse,
+      persistTelemetrySnapshotThrottled,
+      reconcileMarketPortfolioPositions,
+      reportDataSync,
+    ],
+  );
 
   const fetchFastBootstrap = useCallback(async (): Promise<{ wsSupported?: boolean } | null> => {
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      syncTrackerRef.current = {
+        ...syncTrackerRef.current,
+        staleCacheRecoveryPending: true,
+      };
       reportDataSync({ transport: 'OFFLINE_CACHED' });
       return null;
     }
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    beginSyncPulse();
     try {
       const res = await apiFetch('/api/sync/bootstrap', { cache: 'no-store' });
       if (!res.ok) return null;
@@ -584,13 +651,15 @@ export default function App() {
         wsSupportedRef.current = data.wsSupported;
       }
 
-      const prevRevision = lastKnownRevisionRef.current;
+      const prevRevision = syncTrackerRef.current.lastKnownRevision;
       const incomingRevision =
         typeof data.stateRevision === 'number' ? data.stateRevision : null;
       const incomingEpoch =
         typeof data.ledgerEpoch === 'string' ? data.ledgerEpoch : null;
       const hasPrivatePortfolio = Boolean(data.portfolio);
-      const shouldForceBoot = isFirstFastBootRef.current && hasPrivatePortfolio;
+      const shouldForceBoot = Boolean(
+        isFirstFastBootRef.current || syncTrackerRef.current.staleCacheRecoveryPending,
+      );
 
       const reconciled = reconcileMarketPortfolioPositions({
         incomingTickers: Array.isArray(data.tickers) ? (data.tickers as MarketTicker[]) : undefined,
@@ -600,7 +669,7 @@ export default function App() {
         incomingEpoch,
         forceAuthoritative: shouldForceBoot,
       });
-      if (shouldForceBoot) {
+      if (hasPrivatePortfolio) {
         isFirstFastBootRef.current = false;
       }
 
@@ -628,20 +697,24 @@ export default function App() {
       });
 
       if (
-        !hasHydratedFullStateRef.current ||
-        agentsRef.current.length === 0 ||
-        reconciled.epochChanged ||
-        (incomingRevision !== null &&
-          prevRevision !== null &&
-          incomingRevision !== prevRevision)
+        shouldTriggerFullHydration({
+          hasHydratedFullState: hasHydratedFullStateRef.current,
+          agentCount: agentsRef.current.length,
+          epochChanged: reconciled.epochChanged,
+          staleCacheRecoveryPending: reconciled.tracker.staleCacheRecoveryPending,
+          incomingRevision,
+          previousRevision: prevRevision,
+        })
       ) {
-        void fetchAllState();
+        void fetchAllState({
+          forceAuthoritative: reconciled.epochChanged,
+        });
       }
 
       if (reconciled.tickers.length > 0 && reconciled.portfolio) {
         persistTelemetrySnapshotThrottled({
-          stateRevision: lastKnownRevisionRef.current,
-          ledgerEpoch: lastKnownEpochRef.current,
+          stateRevision: reconciled.tracker.lastKnownRevision,
+          ledgerEpoch: reconciled.tracker.lastKnownEpoch,
           tradingMode: String(data.tradingMode ?? reconciled.portfolio.mode ?? 'PAPER'),
           serverUtc: String(data.serverUtc ?? ''),
           tickers: reconciled.tickers,
@@ -655,12 +728,25 @@ export default function App() {
         wsSupported: typeof data.wsSupported === 'boolean' ? data.wsSupported : undefined,
       };
     } catch {
+      syncTrackerRef.current = {
+        ...syncTrackerRef.current,
+        staleCacheRecoveryPending: true,
+      };
       reportDataSync({
         transport: navigator.onLine ? 'SYNCING' : 'OFFLINE_CACHED',
       });
       return null;
+    } finally {
+      endSyncPulse();
     }
-  }, [fetchAllState, persistTelemetrySnapshotThrottled, reconcileMarketPortfolioPositions, reportDataSync]);
+  }, [
+    beginSyncPulse,
+    endSyncPulse,
+    fetchAllState,
+    persistTelemetrySnapshotThrottled,
+    reconcileMarketPortfolioPositions,
+    reportDataSync,
+  ]);
 
   const refreshAuthStatus = useCallback(async () => {
     try {
@@ -839,7 +925,8 @@ export default function App() {
           }
 
           persistTelemetrySnapshotThrottled({
-            stateRevision: lastKnownRevisionRef.current,
+            stateRevision: syncTrackerRef.current.lastKnownRevision,
+            ledgerEpoch: syncTrackerRef.current.lastKnownEpoch,
             tradingMode: repriced.portfolio.mode ?? 'PAPER',
             serverUtc: utc,
             tickers: updatedTickers,
@@ -866,13 +953,13 @@ export default function App() {
       }
     };
 
-    const scheduleFullRefresh = () => {
+    const scheduleFullRefresh = (forceAuthoritative = false) => {
       if (wsSyncTimerRef.current !== null) {
         window.clearTimeout(wsSyncTimerRef.current);
       }
       wsSyncTimerRef.current = window.setTimeout(() => {
         wsSyncTimerRef.current = null;
-        void fetchAllState();
+        void fetchAllState({ forceAuthoritative });
       }, 220);
     };
 
@@ -891,7 +978,10 @@ export default function App() {
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
       fullPollCycles += 1;
       const needsUrgentFullSync =
-        !wsConnected || !hasHydratedFullStateRef.current || agentsRef.current.length === 0;
+        !wsConnected ||
+        !hasHydratedFullStateRef.current ||
+        agentsRef.current.length === 0 ||
+        syncTrackerRef.current.staleCacheRecoveryPending;
       if (needsUrgentFullSync || fullPollCycles % 3 === 0) {
         void fetchAllState();
       }
@@ -900,6 +990,10 @@ export default function App() {
     const connect = () => {
       if (closedByEffect) return;
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        syncTrackerRef.current = {
+          ...syncTrackerRef.current,
+          staleCacheRecoveryPending: true,
+        };
         reportDataSync({ transport: 'OFFLINE_CACHED' });
         return;
       }
@@ -916,11 +1010,20 @@ export default function App() {
           // handled on close
         };
         ws.onopen = () => {
+          const isReconnectOrRecovery =
+            everOpened ||
+            syncTrackerRef.current.staleCacheRecoveryPending ||
+            !hasHydratedFullStateRef.current ||
+            agentsRef.current.length === 0;
           wsConnected = true;
           everOpened = true;
           failedHandshakes = 0;
+          initializedFromWs = false;
           stopDirectExchangeWs();
           reportDataSync({ transport: 'WS_LIVE', syncedAtMs: Date.now() });
+          if (isReconnectOrRecovery) {
+            scheduleFullRefresh(syncTrackerRef.current.staleCacheRecoveryPending);
+          }
         };
         ws.onmessage = (ev) => {
           try {
@@ -930,6 +1033,7 @@ export default function App() {
                 typeof msg.stateRevision === 'number' ? msg.stateRevision : null;
               const incomingEpoch =
                 typeof msg.ledgerEpoch === 'string' ? msg.ledgerEpoch : null;
+              const wasPendingRecovery = syncTrackerRef.current.staleCacheRecoveryPending;
               const reconciled = reconcileMarketPortfolioPositions({
                 incomingTickers: Array.isArray(msg.tickers) ? (msg.tickers as MarketTicker[]) : undefined,
                 incomingPortfolio: msg.portfolio as PortfolioSummary | undefined,
@@ -948,14 +1052,14 @@ export default function App() {
 
               if (reconciled.tickers.length > 0 && reconciled.portfolio) {
                 persistTelemetrySnapshotThrottled({
-                  stateRevision: lastKnownRevisionRef.current,
-                  ledgerEpoch: lastKnownEpochRef.current,
+                  stateRevision: reconciled.tracker.lastKnownRevision,
+                  ledgerEpoch: reconciled.tracker.lastKnownEpoch,
                   tradingMode: reconciled.portfolio.mode ?? 'PAPER',
                   serverUtc: msg.serverUtc ?? '',
                   tickers: reconciled.tickers,
                   portfolio: reconciled.portfolio,
                   positions: reconciled.positions,
-                  force: reconciled.epochChanged,
+                  force: reconciled.epochChanged || wasPendingRecovery,
                 });
               }
 
@@ -968,30 +1072,28 @@ export default function App() {
                 Boolean(eventTag && ['ORDER_FILLED', 'AUTO_SL_TP', 'POSITION_CLOSED', 'EMERGENCY_STOP'].includes(eventTag)) &&
                 eventTs !== prevEventTs;
 
+              const needFullSync = shouldTriggerFullHydration({
+                hasHydratedFullState: hasHydratedFullStateRef.current,
+                agentCount: agentsRef.current.length,
+                epochChanged: reconciled.epochChanged,
+                staleCacheRecoveryPending: reconciled.tracker.staleCacheRecoveryPending,
+                incomingRevision: nextRevision,
+                previousRevision: prevStateRevision,
+              });
+
               if (!initializedFromWs) {
                 initializedFromWs = true;
                 prevPosCount = nextPosCount;
                 prevEventTs = eventTs;
                 prevStateRevision = nextRevision;
-                if (
-                  reconciled.epochChanged ||
-                  !hasHydratedFullStateRef.current ||
-                  agentsRef.current.length === 0
-                ) {
-                  scheduleFullRefresh();
+                if (needFullSync) {
+                  scheduleFullRefresh(wasPendingRecovery || reconciled.epochChanged);
                 }
-              } else if (
-                !hasHydratedFullStateRef.current ||
-                agentsRef.current.length === 0 ||
-                reconciled.epochChanged ||
-                nextPosCount !== prevPosCount ||
-                isTradeEvent ||
-                (nextRevision !== null && prevStateRevision !== null && nextRevision !== prevStateRevision)
-              ) {
+              } else if (needFullSync || nextPosCount !== prevPosCount || isTradeEvent) {
                 prevPosCount = nextPosCount;
                 prevEventTs = eventTs;
                 prevStateRevision = nextRevision;
-                scheduleFullRefresh();
+                scheduleFullRefresh(wasPendingRecovery || reconciled.epochChanged);
               }
               return;
             }
@@ -1000,6 +1102,7 @@ export default function App() {
                 typeof msg.stateRevision === 'number' ? msg.stateRevision : null;
               const incomingEpoch =
                 typeof msg.ledgerEpoch === 'string' ? msg.ledgerEpoch : null;
+              const wasPendingRecovery = syncTrackerRef.current.staleCacheRecoveryPending;
               const reconciled = reconcileMarketPortfolioPositions({
                 incomingTickers: Array.isArray(msg.tickers) ? (msg.tickers as MarketTicker[]) : undefined,
                 incomingPortfolio: msg.portfolio as PortfolioSummary | undefined,
@@ -1026,14 +1129,14 @@ export default function App() {
 
               if (reconciled.tickers.length > 0 && reconciled.portfolio) {
                 persistTelemetrySnapshotThrottled({
-                  stateRevision: lastKnownRevisionRef.current,
-                  ledgerEpoch: lastKnownEpochRef.current,
+                  stateRevision: reconciled.tracker.lastKnownRevision,
+                  ledgerEpoch: reconciled.tracker.lastKnownEpoch,
                   tradingMode: String(msg.tradingMode ?? reconciled.portfolio.mode ?? 'PAPER'),
                   serverUtc: msg.serverUtc ?? '',
                   tickers: reconciled.tickers,
                   portfolio: reconciled.portfolio,
                   positions: reconciled.positions,
-                  force: reconciled.epochChanged,
+                  force: reconciled.epochChanged || wasPendingRecovery,
                 });
               }
 
@@ -1051,6 +1154,14 @@ export default function App() {
                 eventTs !== prevEventTs;
 
               const nextRevision = incomingRev ?? prevStateRevision;
+              const needFullSync = shouldTriggerFullHydration({
+                hasHydratedFullState: hasHydratedFullStateRef.current,
+                agentCount: agentsRef.current.length,
+                epochChanged: reconciled.epochChanged,
+                staleCacheRecoveryPending: reconciled.tracker.staleCacheRecoveryPending,
+                incomingRevision: nextRevision,
+                previousRevision: prevStateRevision,
+              });
 
               if (!initializedFromWs) {
                 initializedFromWs = true;
@@ -1059,29 +1170,22 @@ export default function App() {
                 prevTradingMode = nextMode;
                 prevEventTs = eventTs;
                 prevStateRevision = nextRevision;
-                if (
-                  reconciled.epochChanged ||
-                  !hasHydratedFullStateRef.current ||
-                  agentsRef.current.length === 0
-                ) {
-                  scheduleFullRefresh();
+                if (needFullSync) {
+                  scheduleFullRefresh(wasPendingRecovery || reconciled.epochChanged);
                 }
               } else if (
-                !hasHydratedFullStateRef.current ||
-                agentsRef.current.length === 0 ||
-                reconciled.epochChanged ||
+                needFullSync ||
                 nextPosCount !== prevPosCount ||
                 nextAutoCount !== prevAutoTradesCount ||
                 (nextMode && nextMode !== prevTradingMode) ||
-                isTradeEvent ||
-                (nextRevision !== null && prevStateRevision !== null && nextRevision !== prevStateRevision)
+                isTradeEvent
               ) {
                 prevPosCount = nextPosCount;
                 prevAutoTradesCount = nextAutoCount;
                 prevTradingMode = nextMode;
                 prevEventTs = eventTs;
                 prevStateRevision = nextRevision;
-                scheduleFullRefresh();
+                scheduleFullRefresh(wasPendingRecovery || reconciled.epochChanged);
               }
             }
           } catch {
@@ -1123,13 +1227,21 @@ export default function App() {
         return;
       }
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        syncTrackerRef.current = {
+          ...syncTrackerRef.current,
+          staleCacheRecoveryPending: true,
+        };
         reportDataSync({ transport: 'OFFLINE_CACHED' });
         return;
       }
       const now = Date.now();
       if (now - lastResumeSyncMs < 1500) return;
       lastResumeSyncMs = now;
-      void fetchFastBootstrap();
+      if (syncTrackerRef.current.staleCacheRecoveryPending || !hasHydratedFullStateRef.current) {
+        void fetchAllState({ forceAuthoritative: true });
+      } else {
+        void fetchFastBootstrap();
+      }
       if (!wsConnected) {
         if (wsSupportedRef.current !== false && (everOpened || failedHandshakes < 2)) {
           connect();
@@ -1142,7 +1254,17 @@ export default function App() {
     const handleOnlineRecovery = () => {
       failedHandshakes = 0;
       directFailCount = 0;
-      void fetchAllState();
+      fullRetryAttemptRef.current = 0;
+      if (fullRetryTimerRef.current !== null) {
+        window.clearTimeout(fullRetryTimerRef.current);
+        fullRetryTimerRef.current = null;
+      }
+      syncTrackerRef.current = {
+        ...syncTrackerRef.current,
+        staleCacheRecoveryPending: true,
+      };
+      void fetchAllState({ forceAuthoritative: true });
+      void refreshAuthStatus();
       if (!wsConnected) {
         if (wsSupportedRef.current === false) {
           startDirectExchangeWs();
@@ -1154,6 +1276,18 @@ export default function App() {
 
     const handleOffline = () => {
       wsConnected = false;
+      syncTrackerRef.current = {
+        ...syncTrackerRef.current,
+        staleCacheRecoveryPending: true,
+      };
+      if (inFlightFullAbortRef.current) {
+        try {
+          inFlightFullAbortRef.current.abort();
+        } catch {
+          // ignore
+        }
+        inFlightFullAbortRef.current = null;
+      }
       stopDirectExchangeWs();
       reportDataSync({ transport: 'OFFLINE_CACHED' });
     };
@@ -1183,6 +1317,14 @@ export default function App() {
         window.clearTimeout(fullRetryTimerRef.current);
         fullRetryTimerRef.current = null;
       }
+      if (inFlightFullAbortRef.current) {
+        try {
+          inFlightFullAbortRef.current.abort();
+        } catch {
+          // ignore
+        }
+        inFlightFullAbortRef.current = null;
+      }
       stopDirectExchangeWs();
       safelyCloseSocket(ws);
     };
@@ -1191,6 +1333,7 @@ export default function App() {
     fetchFastBootstrap,
     persistTelemetrySnapshotThrottled,
     reconcileMarketPortfolioPositions,
+    refreshAuthStatus,
     reportDataSync,
   ]);
 
@@ -1245,7 +1388,8 @@ export default function App() {
     setSelectedExchange(nextEx);
     selectedPairRef.current = { symbol: nextSym, marketType: nextMkt, exchange: nextEx };
     persistTelemetrySnapshotThrottled({
-      stateRevision: lastKnownRevisionRef.current,
+      stateRevision: syncTrackerRef.current.lastKnownRevision,
+      ledgerEpoch: syncTrackerRef.current.lastKnownEpoch,
       tradingMode,
       serverUtc,
       tickers: tickersRef.current,
@@ -1282,7 +1426,8 @@ export default function App() {
         incomingTickers: data.tickers as MarketTicker[],
       });
       persistTelemetrySnapshotThrottled({
-        stateRevision: lastKnownRevisionRef.current,
+        stateRevision: reconciled.tracker.lastKnownRevision,
+        ledgerEpoch: reconciled.tracker.lastKnownEpoch,
         tradingMode,
         serverUtc: data.serverUtc ?? serverUtc,
         tickers: reconciled.tickers,

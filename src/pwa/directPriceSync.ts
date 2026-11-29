@@ -21,6 +21,7 @@ export function hasAnyLiveTickerPrice(tickers: readonly MarketTicker[]): boolean
 export function mergeTickerFeedSnapshots(
   current: readonly MarketTicker[],
   incoming: readonly MarketTicker[],
+  options?: { preferIncomingSnapshot?: boolean },
 ): MarketTicker[] {
   if (!Array.isArray(incoming) || incoming.length === 0) {
     return [...current];
@@ -53,8 +54,14 @@ export function mergeTickerFeedSnapshots(
       continue;
     }
 
-    // Preserve sub-second client/WS tick if incoming REST poll carries an older timestamp
-    if (prevLive && nextLive && prev.timestampUtc > next.timestampUtc + 120) {
+    // Preserve sub-second client/WS tick if incoming REST poll carries an older timestamp,
+    // EXCEPT during offline/stale-cache recovery where server quotes must override cached storage.
+    if (
+      !options?.preferIncomingSnapshot &&
+      prevLive &&
+      nextLive &&
+      prev.timestampUtc > next.timestampUtc + 120
+    ) {
       merged.push({
         ...next,
         lastPrice: prev.lastPrice,

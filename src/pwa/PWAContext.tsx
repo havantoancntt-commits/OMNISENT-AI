@@ -4,6 +4,7 @@ import React, {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from 'react';
 import { registerSW } from 'virtual:pwa-register';
@@ -25,6 +26,14 @@ import {
   type PWAServiceWorkerStatus,
   type PWAUiState,
 } from './pwaHelpers';
+import {
+  beginSyncPulseState,
+  createInitialSyncPulseState,
+  endSyncPulseState,
+  expireSyncPulseHoldState,
+  isSyncPulseVisible,
+  type SyncPulseState,
+} from './syncReconciliation';
 
 export interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -305,6 +314,7 @@ export interface PWAContextValue {
   lastDataSyncAtMs: number | null;
   syncLatencyMs: number | null;
   syncingNow: boolean;
+  backgroundSyncPulsing: boolean;
   dismissBanner: () => void;
   openModal: () => void;
   closeModal: () => void;
@@ -318,6 +328,8 @@ export interface PWAContextValue {
     syncedAtMs?: number;
     latencyMs?: number | null;
   }) => void;
+  beginSyncPulse: () => void;
+  endSyncPulse: () => void;
   broadcastSyncEvent: (type: 'DATA_MUTATED' | 'FORCE_SYNC') => void;
 }
 
@@ -346,6 +358,7 @@ const DEFAULT_PWA_VALUE: PWAContextValue = {
   lastDataSyncAtMs: null,
   syncLatencyMs: null,
   syncingNow: false,
+  backgroundSyncPulsing: false,
   dismissBanner: () => {},
   openModal: () => {},
   closeModal: () => {},
@@ -355,6 +368,8 @@ const DEFAULT_PWA_VALUE: PWAContextValue = {
   syncNow: async () => {},
   registerDataSyncHandler: () => () => {},
   reportDataSync: () => {},
+  beginSyncPulse: () => {},
+  endSyncPulse: () => {},
   broadcastSyncEvent: () => {},
 };
 
@@ -375,6 +390,9 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [lastDataSyncAtMs, setLastDataSyncAtMs] = useState<number | null>(null);
   const [syncLatencyMs, setSyncLatencyMs] = useState<number | null>(null);
   const [syncingNow, setSyncingNow] = useState(false);
+  const [backgroundSyncPulsing, setBackgroundSyncPulsing] = useState(false);
+  const syncPulseStateRef = useRef<SyncPulseState>(createInitialSyncPulseState());
+  const syncPulseHoldTimerRef = useRef<number | null>(null);
 
   const platform = useMemo<PWAPlatform>(() => {
     if (typeof navigator === 'undefined') return 'desktop-other';
@@ -447,6 +465,10 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       subscribers.delete(onUpdate);
       for (const mq of mediaQueries) {
         mq.removeEventListener?.('change', handleDisplayChange);
+      }
+      if (syncPulseHoldTimerRef.current !== null) {
+        window.clearTimeout(syncPulseHoldTimerRef.current);
+        syncPulseHoldTimerRef.current = null;
       }
     };
   }, []);
@@ -544,6 +566,33 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, []);
 
+  const beginSyncPulse = useCallback(() => {
+    if (syncPulseHoldTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(syncPulseHoldTimerRef.current);
+      syncPulseHoldTimerRef.current = null;
+    }
+    const next = beginSyncPulseState(syncPulseStateRef.current, Date.now());
+    syncPulseStateRef.current = next;
+    setBackgroundSyncPulsing(isSyncPulseVisible(next));
+  }, []);
+
+  const endSyncPulse = useCallback(() => {
+    const { next, remainingHoldMs } = endSyncPulseState(syncPulseStateRef.current, Date.now());
+    syncPulseStateRef.current = next;
+    setBackgroundSyncPulsing(isSyncPulseVisible(next));
+    if (next.inFlightCount === 0 && remainingHoldMs > 0 && typeof window !== 'undefined') {
+      if (syncPulseHoldTimerRef.current !== null) {
+        window.clearTimeout(syncPulseHoldTimerRef.current);
+      }
+      syncPulseHoldTimerRef.current = window.setTimeout(() => {
+        syncPulseHoldTimerRef.current = null;
+        const expired = expireSyncPulseHoldState(syncPulseStateRef.current);
+        syncPulseStateRef.current = expired;
+        setBackgroundSyncPulsing(isSyncPulseVisible(expired));
+      }, remainingHoldMs);
+    }
+  }, []);
+
   const reportDataSync = useCallback(
     (meta: {
       transport: PWADataSyncTransport;
@@ -581,6 +630,7 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const syncNow = useCallback(async () => {
     if (syncingNow) return;
     setSyncingNow(true);
+    beginSyncPulse();
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
     try {
       const [, dataSyncedResult] = await Promise.allSettled([
@@ -599,9 +649,10 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         broadcastSyncEvent('FORCE_SYNC');
       }
     } finally {
+      endSyncPulse();
       setSyncingNow(false);
     }
-  }, [syncingNow, checkForUpdate, broadcastSyncEvent]);
+  }, [syncingNow, beginSyncPulse, endSyncPulse, checkForUpdate, broadcastSyncEvent]);
 
   const dismissBanner = useCallback(() => {
     setBannerDismissed(true);
@@ -648,6 +699,7 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       lastDataSyncAtMs,
       syncLatencyMs,
       syncingNow,
+      backgroundSyncPulsing,
       dismissBanner,
       openModal,
       closeModal,
@@ -657,6 +709,8 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       syncNow,
       registerDataSyncHandler,
       reportDataSync,
+      beginSyncPulse,
+      endSyncPulse,
       broadcastSyncEvent,
     }),
     [
@@ -680,6 +734,7 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       lastDataSyncAtMs,
       syncLatencyMs,
       syncingNow,
+      backgroundSyncPulsing,
       dismissBanner,
       openModal,
       closeModal,
@@ -689,6 +744,8 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       syncNow,
       registerDataSyncHandler,
       reportDataSync,
+      beginSyncPulse,
+      endSyncPulse,
       broadcastSyncEvent,
     ],
   );

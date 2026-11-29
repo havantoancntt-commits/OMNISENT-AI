@@ -828,6 +828,7 @@ const vi = {
   'pwa.syncWsLive': 'WS Real-Time',
   'pwa.syncHttpFast': 'HTTPS Fast Sync',
   'pwa.syncOfflineCache': 'Offline Cache',
+  'pwa.syncPulseLabel': 'Đang làm mới...',
   'pwa.syncDoneToast': 'Đã đồng bộ ({ms}ms)',
   'pwa.standaloneUpdateMsg': 'Có phiên bản App mới — chạm để đồng bộ ngay',
 
@@ -1746,6 +1747,7 @@ const en: Record<keyof typeof vi, string> = {
   'pwa.syncWsLive': 'WS Real-Time',
   'pwa.syncHttpFast': 'HTTPS Fast Sync',
   'pwa.syncOfflineCache': 'Offline Cache',
+  'pwa.syncPulseLabel': 'Syncing...',
   'pwa.syncDoneToast': 'Synced ({ms}ms)',
   'pwa.standaloneUpdateMsg': 'App update ready — tap to sync',
 

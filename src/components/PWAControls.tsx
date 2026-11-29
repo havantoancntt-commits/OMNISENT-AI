@@ -41,6 +41,7 @@ export const PWAInstallControl: React.FC<PWAInstallControlProps> = ({
     dataSyncTransport,
     syncLatencyMs,
     syncingNow,
+    backgroundSyncPulsing,
     openModal,
     install,
     applyUpdate,
@@ -200,13 +201,26 @@ export const PWAInstallControl: React.FC<PWAInstallControlProps> = ({
           </div>
           <div className="flex items-center justify-between gap-1.5">
             <span className="shrink-0 whitespace-nowrap">{t('pwa.syncLabel')}</span>
-            <span className={`truncate text-right font-mono tabular-nums ${syncTransportTone}`}>
-              {dataSyncTransport === 'WS_LIVE'
-                ? 'WS LIVE'
-                : dataSyncTransport === 'HTTP_FAST'
-                  ? 'HTTP'
-                  : syncTransportLabel}
-              {typeof syncLatencyMs === 'number' && syncLatencyMs > 0 ? ` · ${syncLatencyMs}ms` : ''}
+            <span
+              className={`flex min-w-0 items-center justify-end gap-1.5 truncate text-right font-mono tabular-nums ${syncTransportTone}`}
+            >
+              {backgroundSyncPulsing && (
+                <span
+                  aria-hidden="true"
+                  className="relative inline-flex h-1.5 w-1.5 shrink-0"
+                >
+                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-cyan-400 opacity-75" />
+                  <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-cyan-400" />
+                </span>
+              )}
+              <span className="truncate">
+                {dataSyncTransport === 'WS_LIVE'
+                  ? 'WS LIVE'
+                  : dataSyncTransport === 'HTTP_FAST'
+                    ? 'HTTP'
+                    : syncTransportLabel}
+                {typeof syncLatencyMs === 'number' && syncLatencyMs > 0 ? ` · ${syncLatencyMs}ms` : ''}
+              </span>
             </span>
           </div>
           <button
@@ -306,7 +320,16 @@ export const PWAInstallControl: React.FC<PWAInstallControlProps> = ({
       )}
 
       <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-slate-800/80 pt-2.5 text-[11px]">
-        <div className="min-w-0">
+        <div className="flex min-w-0 items-center gap-1.5">
+          {backgroundSyncPulsing && (
+            <span
+              aria-hidden="true"
+              className="relative inline-flex h-1.5 w-1.5 shrink-0"
+            >
+              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-cyan-400 opacity-75" />
+              <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-cyan-400" />
+            </span>
+          )}
           <span className="text-slate-400">{t('pwa.syncLabel')}: </span>
           <span className={`font-mono font-medium tabular-nums ${syncTransportTone}`}>
             {syncTransportLabel}
@@ -855,6 +878,7 @@ export const PWAInstallModal: React.FC = () => {
 
 export const OfflineIndicator: React.FC = () => {
   const isOnline = useOnlineStatus();
+  const { backgroundSyncPulsing } = usePWA();
   const { t } = useI18n();
   const wasOfflineRef = useRef(false);
   const [restoredNotice, setRestoredNotice] = useState(false);
@@ -879,11 +903,33 @@ export const OfflineIndicator: React.FC = () => {
         role="status"
         aria-live="polite"
         data-testid="pwa-offline-indicator"
-        className="fixed right-4 bottom-16 left-4 z-50 flex items-center gap-3 rounded-xl border border-amber-500/40 bg-[#0E1522]/95 px-3.5 py-2.5 shadow-xl sm:right-auto sm:max-w-sm lg:bottom-4"
+        className="fixed right-4 bottom-16 left-4 z-50 flex items-center gap-3 rounded-xl border border-amber-500/40 bg-[#0E1522]/95 px-3.5 py-2.5 shadow-xl sm:right-auto sm:max-w-sm lg:right-4 lg:bottom-4 lg:left-auto"
       >
-        <WifiOff className="h-4 w-4 shrink-0 text-amber-400" />
+        <div className="relative flex shrink-0 items-center justify-center">
+          <WifiOff className="h-4 w-4 text-amber-400" />
+          {backgroundSyncPulsing && (
+            <span
+              data-testid="pwa-sync-ping-dot"
+              aria-hidden="true"
+              className="absolute -top-1 -right-1 flex h-2 w-2"
+            >
+              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-amber-300 opacity-80" />
+              <span className="relative inline-flex h-2 w-2 rounded-full bg-amber-400" />
+            </span>
+          )}
+        </div>
         <div className="min-w-0 flex-1 text-xs">
-          <p className="font-semibold text-amber-200">{t('pwa.offlineTitle')}</p>
+          <div className="flex items-center gap-2">
+            <p className="font-semibold text-amber-200">{t('pwa.offlineTitle')}</p>
+            {backgroundSyncPulsing && (
+              <span
+                data-testid="pwa-sync-ping-label"
+                className="font-mono text-[10px] text-amber-300/90"
+              >
+                {t('pwa.syncPulseLabel')}
+              </span>
+            )}
+          </div>
           <p className="text-[11px] text-slate-300">{t('pwa.offlineDesc')}</p>
         </div>
       </div>
@@ -896,13 +942,61 @@ export const OfflineIndicator: React.FC = () => {
         role="status"
         aria-live="polite"
         data-testid="pwa-online-restored-indicator"
-        className="fixed right-4 bottom-16 left-4 z-50 flex items-center gap-3 rounded-xl border border-emerald-500/40 bg-[#0E1522]/95 px-3.5 py-2.5 shadow-xl sm:right-auto sm:max-w-sm lg:bottom-4"
+        className="fixed right-4 bottom-16 left-4 z-50 flex items-center gap-3 rounded-xl border border-emerald-500/40 bg-[#0E1522]/95 px-3.5 py-2.5 shadow-xl sm:right-auto sm:max-w-sm lg:right-4 lg:bottom-4 lg:left-auto"
       >
-        <Wifi className="h-4 w-4 shrink-0 text-emerald-400" />
+        <div className="relative flex shrink-0 items-center justify-center">
+          <Wifi className="h-4 w-4 text-emerald-400" />
+          {backgroundSyncPulsing && (
+            <span
+              data-testid="pwa-sync-ping-dot"
+              aria-hidden="true"
+              className="absolute -top-1 -right-1 flex h-2 w-2"
+            >
+              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-300 opacity-80" />
+              <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-400" />
+            </span>
+          )}
+        </div>
         <div className="min-w-0 flex-1 text-xs">
-          <p className="font-semibold text-emerald-200">{t('pwa.onlineRestoredTitle')}</p>
+          <div className="flex items-center gap-2">
+            <p className="font-semibold text-emerald-200">{t('pwa.onlineRestoredTitle')}</p>
+            {backgroundSyncPulsing && (
+              <span
+                data-testid="pwa-sync-ping-label"
+                className="font-mono text-[10px] text-emerald-300/90"
+              >
+                {t('pwa.syncPulseLabel')}
+              </span>
+            )}
+          </div>
           <p className="text-[11px] text-slate-300">{t('pwa.onlineRestoredDesc')}</p>
         </div>
+      </div>
+    );
+  }
+
+  if (backgroundSyncPulsing) {
+    return (
+      <div
+        role="status"
+        aria-live="polite"
+        data-testid="pwa-sync-ping-indicator"
+        className="pointer-events-none fixed bottom-16 left-4 z-40 flex items-center gap-2 rounded-lg border border-cyan-500/25 bg-[#0E1522]/90 px-2.5 py-1.5 shadow-lg backdrop-blur-sm lg:right-4 lg:bottom-4 lg:left-auto"
+      >
+        <span
+          data-testid="pwa-sync-ping-dot"
+          aria-hidden="true"
+          className="relative flex h-2 w-2 shrink-0"
+        >
+          <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-cyan-400 opacity-75" />
+          <span className="relative inline-flex h-2 w-2 rounded-full bg-cyan-400" />
+        </span>
+        <span
+          data-testid="pwa-sync-ping-label"
+          className="font-mono text-[11px] font-medium text-slate-300"
+        >
+          {t('pwa.syncPulseLabel')}
+        </span>
       </div>
     );
   }

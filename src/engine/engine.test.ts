@@ -64,6 +64,16 @@ import {
   repricePortfolioAndPositions,
 } from '../pwa/directPriceSync.ts';
 import {
+  beginSyncPulseState,
+  createInitialSyncPulseState,
+  createInitialSyncTracker,
+  endSyncPulseState,
+  expireSyncPulseHoldState,
+  isSyncPulseVisible,
+  reconcileTelemetryState,
+  shouldTriggerFullHydration,
+} from '../pwa/syncReconciliation.ts';
+import {
   DEFAULT_AUTO_EXECUTION_CONFIG,
   clampAutoExecutionConfig,
   evaluateAutoExecutionCandidate,
@@ -4557,6 +4567,235 @@ test('Full-Market Screener rejects crossed books and wild mid-price skew, comput
   assert.equal(rankedByWinRate[0].symbol, 'HIGHWIN/USDT');
   assert.ok(rankedByWinRate[0].compositeAlphaScore > rankedByWinRate[1].compositeAlphaScore);
 });
+
+test('Offline-to-online sync reconciliation clears poisoned cached revisions, epochs, and future-skewed ticker timestamps', () => {
+  const now = Date.now();
+  // Simulate booting offline from stale/poisoned localStorage snapshot:
+  // future revision (9999), old ledger epoch, future-skewed ticker timestamp (+60s), and stale equity.
+  const cachedTicker = makeValidTicker({
+    symbol: 'BTC/USDT',
+    lastPrice: 99_999,
+    bidPrice: 99_998,
+    askPrice: 100_000,
+    timestampUtc: now + 60_000,
+  });
+  const cachedPortfolio: PortfolioSummary = {
+    mode: 'FULL_AUTO',
+    initialEquityUsd: 100_000,
+    totalEquityUsd: 123_456.78,
+    availableBalanceUsd: 123_456.78,
+    usedMarginUsd: 0,
+    realizedPnlUsd: 23_456.78,
+    unrealizedPnlUsd: 0,
+    totalFeesUsd: 15,
+    dailyBaselineEquityUsd: 100_000,
+    weeklyBaselineEquityUsd: 100_000,
+    dailyPnlPct: 23.46,
+    weeklyPnlPct: 23.46,
+    currentDrawdownPct: 0,
+    peakEquityUsd: 123_456.78,
+    winRatePct: 80,
+    totalClosedTrades: 10,
+    winCount: 8,
+    lossCount: 2,
+  };
+
+  const initialTracker = createInitialSyncTracker({
+    stateRevision: 9999,
+    ledgerEpoch: 'EPOCH-OLD-OFFLINE',
+    hasCachedHydration: true,
+  });
+  assert.equal(initialTracker.staleCacheRecoveryPending, true);
+
+  // Even while staleCacheRecoveryPending is true, a partial WS tick must recover state
+  // without dropping live quotes due to cached revision 9999 or skewed +60s timestamp,
+  // and keeps staleCacheRecoveryPending=true until full authoritative sync completes.
+  const liveTickerTick = makeValidTicker({
+    symbol: 'BTC/USDT',
+    lastPrice: 60_120,
+    bidPrice: 60_119,
+    askPrice: 60_121,
+    timestampUtc: now,
+  });
+  const partialLivePortfolio: PortfolioSummary = {
+    ...cachedPortfolio,
+    mode: 'PAPER',
+    initialEquityUsd: 100_000,
+    totalEquityUsd: 100_000,
+    availableBalanceUsd: 100_000,
+    realizedPnlUsd: 0,
+    unrealizedPnlUsd: 0,
+    totalFeesUsd: 0,
+    dailyPnlPct: 0,
+    weeklyPnlPct: 0,
+    peakEquityUsd: 100_000,
+    totalClosedTrades: 0,
+    winCount: 0,
+    lossCount: 0,
+    winRatePct: null,
+  };
+
+  const wsRecovery = reconcileTelemetryState({
+    currentTickers: [cachedTicker],
+    currentPortfolio: cachedPortfolio,
+    currentPositions: [],
+    tracker: initialTracker,
+    incomingTickers: [liveTickerTick],
+    incomingPortfolio: partialLivePortfolio,
+    incomingPositions: [],
+    incomingRevision: 4,
+    incomingEpoch: 'EPOCH-LIVE-2',
+  });
+  assert.equal(wsRecovery.acceptedStructuralState, true);
+  assert.equal(wsRecovery.epochChanged, true);
+  assert.equal(wsRecovery.tickers[0].lastPrice, 60_120);
+  assert.equal(wsRecovery.portfolio.totalEquityUsd, 100_000);
+  assert.equal(wsRecovery.portfolio.mode, 'PAPER');
+  assert.equal(wsRecovery.tracker.lastKnownRevision, 4);
+  assert.equal(wsRecovery.tracker.lastKnownEpoch, 'EPOCH-LIVE-2');
+  assert.equal(wsRecovery.tracker.staleCacheRecoveryPending, true);
+
+  assert.equal(
+    shouldTriggerFullHydration({
+      hasHydratedFullState: true,
+      agentCount: 19,
+      epochChanged: wsRecovery.epochChanged,
+      staleCacheRecoveryPending: wsRecovery.tracker.staleCacheRecoveryPending,
+      incomingRevision: 4,
+      previousRevision: 9999,
+    }),
+    true,
+  );
+
+  // Full live sync arrives with same epoch and clearStaleRecovery=true -> clears recovery flag
+  const fullLiveSync = reconcileTelemetryState({
+    currentTickers: wsRecovery.tickers,
+    currentPortfolio: wsRecovery.portfolio,
+    currentPositions: wsRecovery.positions,
+    tracker: wsRecovery.tracker,
+    incomingTickers: [makeValidTicker({ symbol: 'BTC/USDT', lastPrice: 60_250, timestampUtc: now + 200 })],
+    incomingPortfolio: partialLivePortfolio,
+    incomingPositions: [],
+    incomingRevision: 4,
+    incomingEpoch: 'EPOCH-LIVE-2',
+    forceAuthoritative: true,
+    clearStaleRecovery: true,
+  });
+  assert.equal(fullLiveSync.acceptedStructuralState, true);
+  assert.equal(fullLiveSync.recoveredFromStaleCache, true);
+  assert.equal(fullLiveSync.tracker.staleCacheRecoveryPending, false);
+  assert.equal(fullLiveSync.tickers[0].lastPrice, 60_250);
+
+  // Once live, out-of-order lower revision (3 < 4) on SAME epoch is safely ignored,
+  // while newer revision (5 > 4) is accepted.
+  const outOfOrder = reconcileTelemetryState({
+    currentTickers: fullLiveSync.tickers,
+    currentPortfolio: fullLiveSync.portfolio,
+    currentPositions: fullLiveSync.positions,
+    tracker: fullLiveSync.tracker,
+    incomingPortfolio: { ...partialLivePortfolio, totalEquityUsd: 88_888, realizedPnlUsd: -11_112 },
+    incomingRevision: 3,
+    incomingEpoch: 'EPOCH-LIVE-2',
+  });
+  assert.equal(outOfOrder.acceptedStructuralState, false);
+  assert.equal(outOfOrder.portfolio.totalEquityUsd, 100_000);
+
+  const nextIncrement = reconcileTelemetryState({
+    currentTickers: outOfOrder.tickers,
+    currentPortfolio: outOfOrder.portfolio,
+    currentPositions: outOfOrder.positions,
+    tracker: outOfOrder.tracker,
+    incomingPortfolio: { ...partialLivePortfolio, totalEquityUsd: 100_420, realizedPnlUsd: 420 },
+    incomingRevision: 5,
+    incomingEpoch: 'EPOCH-LIVE-2',
+  });
+  assert.equal(nextIncrement.acceptedStructuralState, true);
+  assert.equal(nextIncrement.tracker.lastKnownRevision, 5);
+  assert.equal(nextIncrement.portfolio.totalEquityUsd, 100_420);
+
+  // Legacy cache with null epoch + higher revision (80) recovers when live server sends new epoch + rev 2
+  const legacyTracker = createInitialSyncTracker({
+    stateRevision: 80,
+    ledgerEpoch: null,
+    hasCachedHydration: true,
+  });
+  const legacyRecovered = reconcileTelemetryState({
+    currentTickers: [cachedTicker],
+    currentPortfolio: cachedPortfolio,
+    currentPositions: [],
+    tracker: legacyTracker,
+    incomingTickers: [liveTickerTick],
+    incomingPortfolio: partialLivePortfolio,
+    incomingPositions: [],
+    incomingRevision: 2,
+    incomingEpoch: 'EPOCH-RESET',
+    forceAuthoritative: true,
+    clearStaleRecovery: true,
+  });
+  assert.equal(legacyRecovered.epochChanged, true);
+  assert.equal(legacyRecovered.acceptedStructuralState, true);
+  assert.equal(legacyRecovered.tracker.lastKnownRevision, 2);
+  assert.equal(legacyRecovered.tracker.lastKnownEpoch, 'EPOCH-RESET');
+  assert.equal(legacyRecovered.tracker.staleCacheRecoveryPending, false);
+
+  // mergeTickerFeedSnapshots with preferIncomingSnapshot=true overrides skewed future timestamp,
+  // while still protecting against $0 / UNAVAILABLE regressions.
+  const nonZeroRecovery = mergeTickerFeedSnapshots(
+    [cachedTicker],
+    [liveTickerTick, makeValidTicker({ symbol: 'ETH/USDT', lastPrice: 0, dataStatus: 'UNAVAILABLE' })],
+    { preferIncomingSnapshot: true },
+  );
+  assert.equal(nonZeroRecovery.find((t) => t.symbol === 'BTC/USDT')?.lastPrice, 60_120);
+  const blockedZeroRegression = mergeTickerFeedSnapshots(
+    [liveTickerTick],
+    [makeValidTicker({ symbol: 'BTC/USDT', lastPrice: 0, dataStatus: 'UNAVAILABLE' })],
+    { preferIncomingSnapshot: true },
+  );
+  assert.equal(blockedZeroRegression[0].lastPrice, 60_120);
+});
+
+test('Background sync pulse state ref-counts concurrent requests and preserves minimum visible duration', () => {
+  const s0 = createInitialSyncPulseState();
+  assert.equal(isSyncPulseVisible(s0), false);
+
+  // Two overlapping background refreshes begin
+  const s1 = beginSyncPulseState(s0, 1000);
+  const s2 = beginSyncPulseState(s1, 1040);
+  assert.equal(s2.inFlightCount, 2);
+  assert.equal(s2.lastPulseStartedAtMs, 1000);
+  assert.equal(isSyncPulseVisible(s2), true);
+
+  // First finishes early -> indicator stays active because second is still in flight
+  const firstDone = endSyncPulseState(s2, 1070, 850);
+  assert.equal(firstDone.next.inFlightCount, 1);
+  assert.equal(firstDone.remainingHoldMs, 0);
+  assert.equal(isSyncPulseVisible(firstDone.next), true);
+
+  // Second finishes at 1120ms -> remaining hold = 850 - 120 = 730ms
+  const secondDone = endSyncPulseState(firstDone.next, 1120, 850);
+  assert.equal(secondDone.next.inFlightCount, 0);
+  assert.equal(secondDone.next.holdActive, true);
+  assert.equal(secondDone.remainingHoldMs, 730);
+  assert.equal(isSyncPulseVisible(secondDone.next), true);
+
+  // If another request starts during the hold window, hold expiration must NOT hide it
+  const overlappingDuringHold = beginSyncPulseState(secondDone.next, 1500);
+  const ignoredExpire = expireSyncPulseHoldState(overlappingDuringHold);
+  assert.equal(isSyncPulseVisible(ignoredExpire), true);
+  assert.equal(ignoredExpire.inFlightCount, 1);
+
+  // When the overlapping request finishes after >850ms since original start, remainingHoldMs === 0
+  const finalDone = endSyncPulseState(ignoredExpire, 2000, 850);
+  assert.equal(finalDone.remainingHoldMs, 0);
+  assert.equal(finalDone.next.holdActive, false);
+  assert.equal(isSyncPulseVisible(finalDone.next), false);
+
+  // Direct expiration clears idle hold cleanly
+  const settled = expireSyncPulseHoldState(secondDone.next);
+  assert.equal(isSyncPulseVisible(settled), false);
+});
+
+
 
 
 
