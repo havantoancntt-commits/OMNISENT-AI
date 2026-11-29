@@ -307,17 +307,26 @@ export function buildAllowedOrigins(): Set<string> {
   return origins;
 }
 
-export function isOriginAllowed(origin: string, hostHeader?: string): boolean {
+export function isOriginAllowed(
+  origin: string,
+  hostHeader?: string,
+  forwardedHostHeader?: string,
+): boolean {
   const normalized = origin.trim().replace(/\/+$/, '');
   if (!normalized) return false;
   const allowed = buildAllowedOrigins();
   if (allowed.has(normalized)) return true;
-  if (hostHeader && (normalized === `https://${hostHeader}` || normalized === `http://${hostHeader}`)) {
-    return true;
+  const candidateHosts = [hostHeader, forwardedHostHeader]
+    .filter((h): h is string => typeof h === 'string' && h.trim().length > 0)
+    .flatMap((h) => h.split(',').map((part) => part.trim()).filter(Boolean));
+  for (const h of candidateHosts) {
+    if (normalized === `https://${h}` || normalized === `http://${h}`) {
+      return true;
+    }
   }
   const strictProd = isStrictProductionRuntime() && process.env.ALLOW_UNAUTH_DEV !== '1';
   const allowCloudRunWildcard = !strictProd || process.env.ALLOW_CLOUD_RUN_CORS === '1';
-  if (allowCloudRunWildcard && /^https:\/\/[a-z0-9.-]+\.run\.app$/i.test(normalized)) {
+  if (allowCloudRunWildcard && /^https:\/\/[a-z0-9.-]+\.(?:run\.app|vercel\.app)$/i.test(normalized)) {
     return true;
   }
   return false;
@@ -359,8 +368,12 @@ export function securityHeadersMiddleware(): express.RequestHandler {
 export function apiCorsMiddleware(): express.RequestHandler {
   return (req, res, next) => {
     const origin = req.headers.origin;
+    const forwardedHost =
+      typeof req.headers['x-forwarded-host'] === 'string'
+        ? req.headers['x-forwarded-host']
+        : undefined;
     if (origin) {
-      if (isOriginAllowed(origin, req.headers.host)) {
+      if (isOriginAllowed(origin, req.headers.host, forwardedHost)) {
         res.setHeader('Access-Control-Allow-Origin', origin);
         res.setHeader('Vary', 'Origin');
         res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,DELETE,OPTIONS');
@@ -382,7 +395,7 @@ export function apiCorsMiddleware(): express.RequestHandler {
 
 // --- Request ID & Timeout Guard ---
 
-export function requestContextMiddleware(defaultTimeoutMs = 25_000): express.RequestHandler {
+export function requestContextMiddleware(defaultTimeoutMs = 28_000): express.RequestHandler {
   const configuredTimeout = Number(process.env.REQUEST_TIMEOUT_MS);
   const timeoutMs =
     Number.isFinite(configuredTimeout) && configuredTimeout >= 2000

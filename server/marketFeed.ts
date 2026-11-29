@@ -2335,6 +2335,36 @@ export class MarketFeedManager {
     return activated;
   }
 
+  public peekCachedCandles(
+    symbol: string,
+    marketType: MarketType = 'PERPETUAL',
+    interval = '1h',
+    exchange?: string,
+  ): Candle[] {
+    const cleanSymbol = sanitizeMarketSymbolInput(symbol);
+    const normalizedInterval = interval.trim();
+    const safeInterval =
+      normalizedInterval === '1D' ? '1d' : normalizedInterval.toLowerCase();
+    if (!cleanSymbol || !ALLOWED_CANDLE_INTERVALS.has(safeInterval)) {
+      return [];
+    }
+    const cfg = this.findUniverseConfig(cleanSymbol, marketType, exchange);
+    const resolvedExchange = (cfg?.exchange ?? exchange ?? '').toUpperCase();
+    const exactKey = `${cleanSymbol.toUpperCase()}|${marketType}|${resolvedExchange}|${safeInterval}`;
+    const exact = this.candleCache.get(exactKey);
+    if (exact && exact.candles.length > 0) {
+      return exact.candles;
+    }
+    const prefix = `${cleanSymbol.toUpperCase()}|${marketType}|`;
+    const suffix = `|${safeInterval}`;
+    for (const [k, v] of this.candleCache.entries()) {
+      if (k.startsWith(prefix) && k.endsWith(suffix) && v.candles.length > 0) {
+        return v.candles;
+      }
+    }
+    return [];
+  }
+
   public async getCandles(
     symbol: string,
     marketType: MarketType = 'PERPETUAL',

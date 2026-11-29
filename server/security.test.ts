@@ -491,3 +491,45 @@ test('openDatabaseWithRecovery recovers cleanly from corrupt SQLite headers and 
     fs.rmSync(recDir, { recursive: true, force: true });
   }
 });
+
+test('CORS allows same-origin reverse-proxy x-forwarded-host and bootstrap?full=1 hydrates 19 agents quickly without blocking', async () => {
+  assert.equal(
+    securityModule.isOriginAllowed(
+      'https://omnisent-pwa.vercel.app',
+      'internal-127.0.0.1:3000',
+      'omnisent-pwa.vercel.app, internal-proxy',
+    ),
+    true,
+  );
+  assert.equal(
+    securityModule.isOriginAllowed(
+      'https://attacker.example.com',
+      '127.0.0.1:3000',
+      'omnisent-pwa.vercel.app',
+    ),
+    false,
+  );
+
+  const bootRes = await fetch(`${baseUrl}/api/sync/bootstrap?full=1`, {
+    headers: {
+      Origin: 'https://ais-pre-pwa-test.asia-northeast1.run.app',
+      'X-Forwarded-Host': 'ais-pre-pwa-test.asia-northeast1.run.app',
+    },
+  });
+  assert.equal(bootRes.status, 200);
+  assert.equal(
+    bootRes.headers.get('access-control-allow-origin'),
+    'https://ais-pre-pwa-test.asia-northeast1.run.app',
+  );
+  const bootJson = (await bootRes.json()) as {
+    agents?: unknown[];
+    ledgerEpoch?: string;
+    portfolio?: { totalEquityUsd?: number };
+    riskConfig?: unknown;
+  };
+  assert.ok(Array.isArray(bootJson.agents) && bootJson.agents.length === 19);
+  assert.ok(typeof bootJson.ledgerEpoch === 'string' && bootJson.ledgerEpoch.length > 0);
+  assert.ok(bootJson.portfolio && typeof bootJson.portfolio.totalEquityUsd === 'number');
+  assert.ok(bootJson.riskConfig);
+});
+

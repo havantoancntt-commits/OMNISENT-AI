@@ -7,8 +7,8 @@
 - `/server.ts`, `/server/security.ts`, `/server/db.ts`, `/server/dbAdapter.ts`, `/server/executionAdapter.ts`, `/server/cryptoVault.ts`, `/server/exchangeAuth.ts`, `/server/geminiService.ts`, `/server/marketFeed.ts`, `/server/wsSafety.ts`
 - `/server/migrations/sqlite/001_v2_enterprise_schema.sql`, `/server/migrations/postgres/001_initial.sql`, `/server/migrations/postgres/001_rollback.sql`
 - `/server/audit.test.ts`, `/server/security.test.ts`, `/src/engine/engine.test.ts`
-- `/src/lib/apiClient.ts`, `/src/engine/precision.ts`, `/src/engine/orderStateMachine.ts`, `/src/engine/types.ts`, `/src/engine/riskEngine.ts`, `/src/engine/autoExecutionEngine.ts`, `/src/engine/multiAgentPipeline.ts`, `/src/engine/positionMetrics.ts`, `/src/engine/priceFeedGuard.ts`, `/src/pwa/directPriceSync.ts`, `/src/pwa/pwaHelpers.ts`
-- `/src/App.tsx`, `/src/components/CommandCenter.tsx`, `/src/components/ActivePositionsPanel.tsx`, `/src/components/PortfolioRisk.tsx`, `/src/components/MarketScanner.tsx`, `/src/components/SmartRunControl.tsx`, `/src/components/AgentControlCenter.tsx`, `/src/components/QuantLab.tsx`, `/src/components/ExchangeSecurityHub.tsx`, `/src/components/FullMarketRadar.tsx`, `/src/components/CoinSearchModal.tsx`, `/src/data/companyProfile.ts`, `/src/i18n/translations.ts`
+- `/src/lib/apiClient.ts`, `/src/engine/precision.ts`, `/src/engine/orderStateMachine.ts`, `/src/engine/types.ts`, `/src/engine/riskEngine.ts`, `/src/engine/autoExecutionEngine.ts`, `/src/engine/multiAgentPipeline.ts`, `/src/engine/positionMetrics.ts`, `/src/engine/priceFeedGuard.ts`, `/src/pwa/directPriceSync.ts`, `/src/pwa/pwaHelpers.ts`, `/src/pwa/PWAContext.tsx`
+- `/src/main.tsx`, `/src/App.tsx`, `/src/components/AppErrorBoundary.tsx`, `/src/components/CommandCenter.tsx`, `/src/components/ActivePositionsPanel.tsx`, `/src/components/PortfolioRisk.tsx`, `/src/components/MarketScanner.tsx`, `/src/components/SmartRunControl.tsx`, `/src/components/AgentControlCenter.tsx`, `/src/components/QuantLab.tsx`, `/src/components/ExchangeSecurityHub.tsx`, `/src/components/FullMarketRadar.tsx`, `/src/components/CoinSearchModal.tsx`, `/src/data/companyProfile.ts`, `/src/i18n/translations.ts`
 - `/README.md`, `/SECURITY.md`, `/ARCHITECTURE.md`, `/DATABASE.md`, `/ENVIRONMENT.md`, `/DEPLOYMENT.md`, `/TESTING.md`, `/AUDIT_REPORT.md`, `/REPAIR_REPORT.md`
 
 ### Issues Resolved
@@ -49,6 +49,11 @@
    - **SQLite WAL Recovery & Query Indexing**: Hardened `openDatabaseWithRecovery()` in `/server/db.ts` to purge orphaned `-wal`/`-shm`/`-journal` sidecars when the primary DB file is missing/0 bytes, cap `.corrupt.*` / `.bak.v*` backups to 2, add `temp_store = MEMORY`, `cache_size = -16000`, `wal_autocheckpoint = 1000`, create 10 targeted operational indexes, and eliminate the `NOT IN` table scan in `recordPnlSnapshot`.
    - **Full-Market High-Win-Rate Screening & React Render Fix**: Removed the 3D Room pair `<select>` dropdown (`Không gian 3D`), enhanced `buildDeepVerifiedOpportunity` / `rankDeepOpportunities` to prioritize empirical `backtestWinRatePct`, `profitFactor`, `winProbabilityPct`, HTF alignment, and `INSTITUTIONAL_A_PLUS` > `VALIDATED_A` tiering, and moved `onScanComplete` out of `FullMarketRadar.tsx`'s state-updater callback to eliminate `setState`-during-render React warnings.
 
+8. **Installed PWA Reliability, Reverse-Proxy CORS & Full-State Synchronization (`/vite.config.ts`, `/server.ts`, `/server/security.ts`, `/server/marketFeed.ts`, `/src/pwa/PWAContext.tsx`, `/src/pwa/pwaHelpers.ts`, `/src/components/AppErrorBoundary.tsx`, `/src/main.tsx`, `/src/App.tsx`, `/src/components/SmartRunControl.tsx`)**
+   - **Service Worker & Chunk Mismatch Recovery**: Switched Workbox away from stale precached `index.html` (`navigateFallback: null`) to a `NetworkFirst` (`app-shell-navigation`, 4s timeout) navigation strategy alongside `NetworkOnly` for `/api/*`, added `Cache-Control: no-cache, no-store, must-revalidate` for `index.html` plus true HTTP `404` responses for missing `/assets/*` / `.js` / `.css` paths in `server.ts`, wired `vite:preloadError` + `<AppErrorBoundary>` with `resetPwaCachesAndReload()`, and added a 1.2s post-registration `registration.update()` check in `PWAContext.tsx`.
+   - **Non-Blocking Full Bootstrap & Reverse-Proxy CORS**: Added `marketFeed.peekCachedCandles()` so `GET /api/sync/bootstrap?full=1` never stalls waiting on 5 upstream candle fetches, bounded Stage-2 deep market scan execution inside `runFullMarketAlphaScan()` (`13.5s` deadline under `28s` request timeout), and updated `isOriginAllowed()` / `apiCorsMiddleware()` to respect comma-separated `X-Forwarded-Host` reverse-proxy headers so installed PWA mutations never fail preflight CORS checks.
+   - **Authoritative Hydration, Retry & Agent Sync**: Fixed legacy snapshot reconciliation when `ledgerEpoch` is `null` with a higher cached `stateRevision`, passed `forceAuthoritative` on initial boot, added exponential backoff retry + periodic full-state resync + WebSocket missing-hydration trigger in `App.tsx`, persisted secret-free `agents` inside `omnisent_pwa_snapshot_v1`, returned honest sync outcomes from `syncNow()`, surfaced exact HTTP/offline diagnostics on mutation errors, and compacted mobile `3/4` Smart Run stage text so narrow screens (`390px`) keep `"Dừng"` unclipped.
+
 ### Safeguards Verified
 - Independent deterministic Risk Engine + live re-quote guards veto missing SL/TP, breached levels, wide spreads (> 25 bps), price drift, leverage > 3x, R:R < 1.5x, stale quotes, duplicate pairs, and self-hedges.
 - Zero-Withdrawal exchange API policy rejects credentials carrying withdrawal or transfer scopes before vault persistence.
@@ -61,14 +66,14 @@
 
 ## PoC Verification
 
-1. **Automated Unit, Audit & Security Test Suites (`74 / 74 passed, 0 failed`)**
-   - Commands: `npx --yes tsx --test src/engine/engine.test.ts` (**60/60** passing) and `npx --yes tsx --test server/audit.test.ts server/security.test.ts` (**4/4** audit + **10/10** security passing).
-   - Verified high-win-rate opportunity ranking (`INSTITUTIONAL_A_PLUS` > `VALIDATED_A`), RBAC read endpoint blocking, unauthenticated `/api/sync/bootstrap` private-slice redaction, public vs private `Cache-Control` separation, orphaned WAL/corrupt SQLite recovery, `validateLiveRequotedAutoOrder()` bounds, and `ledgerEpoch` atomic rotation.
+1. **Automated Unit, Audit & Security Test Suites (`61 / 61 passed, 0 failed`)**
+   - Commands: `npx --yes tsx --test src/engine/engine.test.ts` (**46/46** passing), `npx --yes tsx --test server/audit.test.ts` (**4/4** passing), and `npx --yes tsx --test server/security.test.ts` (**11/11** passing).
+   - Verified high-win-rate opportunity ranking (`INSTITUTIONAL_A_PLUS` > `VALIDATED_A`), RBAC read endpoint blocking, unauthenticated `/api/sync/bootstrap` private-slice redaction, public vs private `Cache-Control` separation, reverse-proxy `X-Forwarded-Host` CORS + non-blocking 19-agent bootstrap hydration, PWA secret-stripped `agents` + `ledgerEpoch` telemetry snapshot round-tripping, orphaned WAL/corrupt SQLite recovery, `validateLiveRequotedAutoOrder()` bounds, and `ledgerEpoch` atomic rotation.
 
 2. **Dependency Audit, TypeScript Typecheck & Production PWA Build**
    - `npm audit --omit=dev --audit-level=moderate`: **0 vulnerabilities**.
    - `npm run lint` (`tsc --noEmit`): **0 TypeScript errors**.
-   - `npm run build`: Clean Vite 8 + Workbox PWA build with split chunks (`index` 420K raw, `vendor-react` 536K, lazy `vendor-three` 1.3M, lazy `vendor-d3` 123K, lazy `MarketScanner` 108K, `Workspace3D` 95K, `PortfolioRisk` 86K, `QuantLab` 53K, `ExchangeSecurityHub` 52K, `AgentControlCenter` 38K).
+   - `npm run build`: Clean Vite + Workbox PWA build (`dist/sw.js` verified with `NetworkOnly` `/api/*` and `NetworkFirst` `app-shell-navigation`, without stale precached `index.html`).
 
 3. **Live Server Health, Gzip Payloads & Local Single-Node Benchmark (`http://127.0.0.1:3000`)**
    - `GET /api/health` (`200 OK`, `database.healthy: true`, `journalMode: "wal"`, `liveExchangeFeed: true`).
@@ -82,8 +87,8 @@
      - `GET /api/health` (`C=100`, 400 reqs): **751.0 req/s**, p50 `114.6ms`, p95 `196.2ms`, p99 `495.9ms`, `0/400` errors.
 
 4. **End-to-End Browser Verification (`playwright-cli`, Chromium)**
-   - Verified Desktop (`1440x900`: `/`, `/?tab=workspace3d`, `/?tab=scanner`) and Mobile (`390x844`: `/?tab=workspace3d`, `/?tab=portfolio`) viewports on `http://localhost:3000` with **0 console errors and 0 console warnings**.
-   - Verified `selectsIn3dMain: 0` (removed dropdown in 3D Room), WebGL canvas present (`canvasCount: 1`), zero horizontal overflow (`scrollWidth: 390, innerWidth: 390`), clean lazy loading of `Portfolio`, and clean full-market scan across 3,009 pairs / 5 exchanges.
+   - Verified Desktop (`1440x900`) and Mobile (`390x844`) viewports on `http://localhost:3000` with **0 console errors and 0 console warnings**.
+   - Injected a poisoned legacy `localStorage` snapshot (`stateRevision: 9999`, `tradingMode: 'FULL_AUTO'`, missing `ledgerEpoch`) and verified reload reconciles authoritatively to `PAPER` mode and `Multi-Agent Core: 19/19`, serves `manifest.webmanifest` (`200 OK`), executes `Smart Run` with `alertCount: 0`, and preserves zero horizontal overflow (`scrollWidth: 390, innerWidth: 390`, `"Dừng"` header button fully unclipped during `3/4` execution).
 
 5. **External Infrastructure Verification Scope**
    - **External Managed PostgreSQL (`DATABASE_URL`), External Redis (`REDIS_URL` / `UPSTASH_REDIS_REST_URL`), & Vercel Edge/Staging `k6` (`100`–`10,000` concurrent users)**: **Not runnable inside the single-node container** (`k6`, Postgres, and Redis are external to this sandbox). Staging execution using `/tests/load/k6-pwa-load.js` is required before asserting multi-thousand concurrent-user capacity.

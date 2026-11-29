@@ -246,7 +246,10 @@ export const SmartRunControl: React.FC<SmartRunControlProps> = ({
           {running ? (
             <>
               <Zap className="h-3.5 w-3.5 animate-spin" />
-              <span>
+              <span className="sm:hidden">
+                {runStage >= 1 && runStage <= 4 ? `${runStage}/4` : '...'}
+              </span>
+              <span className="hidden sm:inline">
                 {runStage >= 1 && runStage <= 4
                   ? `${runStage}/4 ${stages[runStage - 1]}`
                   : t('smartRun.runningFallback')}

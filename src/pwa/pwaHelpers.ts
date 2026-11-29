@@ -232,6 +232,7 @@ export interface PWATelemetrySnapshotPayload {
   tickers: unknown[];
   portfolio: Record<string, unknown>;
   positions: unknown[];
+  agents?: unknown[];
   selectedPair?: PWASelectedPairSnapshot;
   autoExecutionStatus?: Record<string, unknown> | null;
 }
@@ -303,6 +304,19 @@ function sanitizeAutoExecutionSnapshot(raw: unknown): Record<string, unknown> | 
   return clean;
 }
 
+function sanitizeAgentsSnapshot(raw: unknown): unknown[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const cleaned = raw
+    .filter((item): item is Record<string, unknown> => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+      const candidate = item as Record<string, unknown>;
+      return typeof candidate.id === 'string' && typeof candidate.status === 'string';
+    })
+    .slice(0, 25)
+    .map((item) => stripSecretFields(item));
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
 export function serializeTelemetrySnapshot(input: {
   nowMs?: number;
   stateRevision?: number | null;
@@ -312,6 +326,7 @@ export function serializeTelemetrySnapshot(input: {
   tickers: unknown[];
   portfolio: Record<string, unknown>;
   positions: unknown[];
+  agents?: unknown[];
   selectedPair?: PWASelectedPairSnapshot;
   autoExecutionStatus?: Record<string, unknown> | null;
 }): string {
@@ -325,6 +340,7 @@ export function serializeTelemetrySnapshot(input: {
     tickers: Array.isArray(input.tickers) ? input.tickers.slice(0, 60) : [],
     portfolio: stripSecretFields(input.portfolio),
     positions: Array.isArray(input.positions) ? input.positions.slice(0, 50) : [],
+    agents: sanitizeAgentsSnapshot(input.agents),
     selectedPair: sanitizeSelectedPair(input.selectedPair),
     autoExecutionStatus: sanitizeAutoExecutionSnapshot(input.autoExecutionStatus),
   };
@@ -376,6 +392,7 @@ export function parseTelemetrySnapshot(
       tickers: parsed.tickers,
       portfolio: stripSecretFields(parsed.portfolio as Record<string, unknown>),
       positions: parsed.positions,
+      agents: sanitizeAgentsSnapshot(parsed.agents),
       selectedPair: sanitizeSelectedPair(parsed.selectedPair),
       autoExecutionStatus: sanitizeAutoExecutionSnapshot(parsed.autoExecutionStatus),
     };

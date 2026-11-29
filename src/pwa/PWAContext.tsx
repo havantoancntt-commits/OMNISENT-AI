@@ -68,7 +68,7 @@ let updateSWFn: ((reloadPage?: boolean) => Promise<void>) | null = null;
 let lastVisibilityCheckMs = 0;
 let swControllerReloaded = false;
 const subscribers = new Set<() => void>();
-const dataSyncHandlers = new Set<() => Promise<void> | void>();
+const dataSyncHandlers = new Set<() => Promise<boolean | void> | boolean | void>();
 let syncChannel: BroadcastChannel | null = null;
 
 const SW_VISIBILITY_COOLDOWN_MS = 20_000;
@@ -80,16 +80,42 @@ function notifySubscribers() {
   }
 }
 
-export function triggerRegisteredDataSyncHandlers(): Promise<void> {
-  const tasks: Promise<void>[] = [];
+export async function resetPwaCachesAndReload(): Promise<void> {
+  if (typeof window === 'undefined') return;
+  try {
+    if ('caches' in window) {
+      const names = await window.caches.keys();
+      await Promise.all(names.map((name) => window.caches.delete(name)));
+    }
+  } catch {
+    // ignore cache clear errors
+  }
+  try {
+    if ('serviceWorker' in navigator) {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      await Promise.all(regs.map((reg) => reg.update().catch(() => false)));
+    }
+  } catch {
+    // ignore SW update errors
+  }
+  window.location.reload();
+}
+
+export function triggerRegisteredDataSyncHandlers(): Promise<boolean> {
+  const tasks: Promise<boolean>[] = [];
   for (const handler of dataSyncHandlers) {
     try {
-      tasks.push(Promise.resolve(handler()));
+      tasks.push(
+        Promise.resolve(handler()).then((res) => (typeof res === 'boolean' ? res : true)),
+      );
     } catch {
-      // ignore handler failure
+      tasks.push(Promise.resolve(false));
     }
   }
-  return Promise.allSettled(tasks).then(() => undefined);
+  if (tasks.length === 0) return Promise.resolve(true);
+  return Promise.allSettled(tasks).then((results) =>
+    results.some((r) => r.status === 'fulfilled' && r.value === true),
+  );
 }
 
 export function initPWABootstrapListeners(): void {
@@ -195,6 +221,9 @@ export function initPWABootstrapListeners(): void {
             void registration.update().catch(() => {});
           };
 
+          // Immediate background SW check shortly after PWA launch
+          window.setTimeout(checkRegistrationUpdate, 1200);
+
           // Background check every 10 minutes
           window.setInterval(checkRegistrationUpdate, 10 * 60 * 1000);
 
@@ -283,7 +312,7 @@ export interface PWAContextValue {
   checkForUpdate: () => Promise<'update-available' | 'up-to-date' | 'unavailable'>;
   applyUpdate: () => Promise<void>;
   syncNow: () => Promise<void>;
-  registerDataSyncHandler: (fn: () => Promise<void> | void) => () => void;
+  registerDataSyncHandler: (fn: () => Promise<boolean | void> | boolean | void) => () => void;
   reportDataSync: (meta: {
     transport: PWADataSyncTransport;
     syncedAtMs?: number;
@@ -508,10 +537,10 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, []);
 
-  const registerDataSyncHandler = useCallback((fn: () => Promise<void> | void) => {
-    dataSyncHandlers.add(fn);
+  const registerDataSyncHandler = useCallback((fn: () => Promise<boolean | void> | boolean | void) => {
+    dataSyncHandlers.add(fn as () => Promise<void> | void);
     return () => {
-      dataSyncHandlers.delete(fn);
+      dataSyncHandlers.delete(fn as () => Promise<void> | void);
     };
   }, []);
 
@@ -554,17 +583,21 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setSyncingNow(true);
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
     try {
-      await Promise.allSettled([
+      const [, dataSyncedResult] = await Promise.allSettled([
         checkForUpdate(),
         triggerRegisteredDataSyncHandlers(),
       ]);
+      const dataOk =
+        dataSyncedResult.status === 'fulfilled' && dataSyncedResult.value === true;
       const elapsed = Math.max(
         1,
         Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0),
       );
-      setLastDataSyncAtMs(Date.now());
-      setSyncLatencyMs(elapsed);
-      broadcastSyncEvent('FORCE_SYNC');
+      if (dataOk) {
+        setLastDataSyncAtMs(Date.now());
+        setSyncLatencyMs(elapsed);
+        broadcastSyncEvent('FORCE_SYNC');
+      }
     } finally {
       setSyncingNow(false);
     }

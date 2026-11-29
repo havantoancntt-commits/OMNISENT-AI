@@ -209,7 +209,11 @@ export default function App() {
       : 'PAPER',
   );
 
-  const [agents, setAgents] = useState<AgentState[]>([]);
+  const [agents, setAgents] = useState<AgentState[]>(() =>
+    cachedHydration && Array.isArray(cachedHydration.agents)
+      ? (cachedHydration.agents as AgentState[])
+      : [],
+  );
   const [agentLogs, setAgentLogs] = useState<AgentLogEntry[]>([]);
   const [signals, setSignals] = useState<TradingSignal[]>([]);
   const [exchanges, setExchanges] = useState<ExchangeInfo[]>([]);
@@ -254,6 +258,10 @@ export default function App() {
   );
   const [actionError, setActionError] = useState<string | null>(null);
   const wsSyncTimerRef = useRef<number | null>(null);
+  const fullRetryTimerRef = useRef<number | null>(null);
+  const fullRetryAttemptRef = useRef<number>(0);
+  const hasHydratedFullStateRef = useRef<boolean>(false);
+  const isFirstFastBootRef = useRef<boolean>(true);
   const lastSnapshotPersistMsRef = useRef<number>(0);
   const lastKnownRevisionRef = useRef<number | null>(cachedHydration?.stateRevision ?? null);
   const lastKnownEpochRef = useRef<string | null>(cachedHydration?.ledgerEpoch ?? null);
@@ -261,6 +269,7 @@ export default function App() {
   const tickersRef = useRef<MarketTicker[]>(tickers);
   const portfolioRef = useRef<PortfolioSummary>(portfolio);
   const positionsRef = useRef<Position[]>(positions);
+  const agentsRef = useRef<AgentState[]>(agents);
   const selectedPairRef = useRef<{ symbol: string; marketType: MarketType; exchange: string }>({
     symbol: selectedSymbol,
     marketType: selectedMarketType,
@@ -279,6 +288,10 @@ export default function App() {
   useEffect(() => {
     positionsRef.current = positions;
   }, [positions]);
+
+  useEffect(() => {
+    agentsRef.current = agents;
+  }, [agents]);
 
   useEffect(() => {
     selectedPairRef.current = {
@@ -301,6 +314,7 @@ export default function App() {
       tickers: MarketTicker[];
       portfolio: PortfolioSummary;
       positions: Position[];
+      agents?: AgentState[];
       force?: boolean;
     }) => {
       if (typeof window === 'undefined' || !hasAnyLiveTickerPrice(meta.tickers)) return;
@@ -319,6 +333,7 @@ export default function App() {
             tickers: meta.tickers,
             portfolio: meta.portfolio as unknown as Record<string, unknown>,
             positions: meta.positions,
+            agents: meta.agents ?? agentsRef.current,
             selectedPair: selectedPairRef.current,
             autoExecutionStatus: autoExecutionStatusRef.current
               ? (autoExecutionStatusRef.current as unknown as Record<string, unknown>)
@@ -364,10 +379,14 @@ export default function App() {
         typeof params.incomingEpoch === 'string' && params.incomingEpoch.length > 0
           ? params.incomingEpoch
           : null;
+      const prevEpoch = lastKnownEpochRef.current;
       const epochChanged =
         incomingEpoch !== null &&
-        lastKnownEpochRef.current !== null &&
-        incomingEpoch !== lastKnownEpochRef.current;
+        ((prevEpoch !== null && incomingEpoch !== prevEpoch) ||
+          (prevEpoch === null &&
+            incomingRev !== null &&
+            lastKnownRevisionRef.current !== null &&
+            incomingRev < lastKnownRevisionRef.current));
 
       if (incomingEpoch !== null) {
         lastKnownEpochRef.current = incomingEpoch;
@@ -414,15 +433,32 @@ export default function App() {
     [],
   );
 
-  const fetchAllState = useCallback(async () => {
+  const fetchAllState = useCallback(async (): Promise<boolean> => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      reportDataSync({ transport: 'OFFLINE_CACHED' });
+      return false;
+    }
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const scheduleRetry = () => {
+      if (typeof window === 'undefined' || fullRetryTimerRef.current !== null) return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      const attempt = fullRetryAttemptRef.current;
+      fullRetryAttemptRef.current = Math.min(attempt + 1, 4);
+      const delayMs = Math.min(12_000, 2200 * Math.pow(1.6, attempt));
+      fullRetryTimerRef.current = window.setTimeout(() => {
+        fullRetryTimerRef.current = null;
+        void fetchAllState();
+      }, delayMs);
+    };
+
     try {
       const res = await apiFetch('/api/sync/bootstrap?full=1', { cache: 'no-store' });
       if (!res.ok) {
         reportDataSync({
           transport: navigator.onLine ? 'SYNCING' : 'OFFLINE_CACHED',
         });
-        return;
+        scheduleRetry();
+        return false;
       }
       const data = await res.json();
       if (typeof data.wsSupported === 'boolean') {
@@ -466,13 +502,20 @@ export default function App() {
         incomingPositions,
         incomingRevision,
         incomingEpoch,
-        forceAuthoritative: hasPrivatePortfolio,
+        forceAuthoritative: hasPrivatePortfolio || isFirstFastBootRef.current,
       });
+      if (hasPrivatePortfolio) {
+        isFirstFastBootRef.current = false;
+      }
       if (latestMode && reconciled.acceptedStructuralState) {
         setTradingMode(latestMode);
       }
 
-      if (Array.isArray(data.agents)) setAgents(data.agents);
+      const incomingAgents = Array.isArray(data.agents) ? (data.agents as AgentState[]) : null;
+      if (incomingAgents) {
+        agentsRef.current = incomingAgents;
+        setAgents(incomingAgents);
+      }
       if (Array.isArray(data.agentLogs)) setAgentLogs(data.agentLogs);
       if (Array.isArray(data.signals)) setSignals(data.signals);
       if (Array.isArray(data.exchanges)) setExchanges(data.exchanges);
@@ -481,6 +524,17 @@ export default function App() {
         const autoData = data.autoExecutionStatus as AutoExecutionEngineStatus;
         autoExecutionStatusRef.current = autoData;
         setAutoExecutionStatus(autoData);
+      }
+
+      hasHydratedFullStateRef.current = true;
+      if (incomingAgents && incomingAgents.length > 0) {
+        fullRetryAttemptRef.current = 0;
+        if (fullRetryTimerRef.current !== null) {
+          window.clearTimeout(fullRetryTimerRef.current);
+          fullRetryTimerRef.current = null;
+        }
+      } else {
+        scheduleRetry();
       }
 
       const latencyMs = Math.max(
@@ -502,13 +556,17 @@ export default function App() {
           tickers: reconciled.tickers,
           portfolio: reconciled.portfolio,
           positions: reconciled.positions,
-          force: hasPrivatePortfolio,
+          agents: incomingAgents ?? agentsRef.current,
+          force: hasPrivatePortfolio || Boolean(incomingAgents && incomingAgents.length > 0),
         });
       }
+      return true;
     } catch {
       reportDataSync({
         transport: navigator.onLine ? 'SYNCING' : 'OFFLINE_CACHED',
       });
+      scheduleRetry();
+      return false;
     }
   }, [persistTelemetrySnapshotThrottled, reconcileMarketPortfolioPositions, reportDataSync]);
 
@@ -531,14 +589,20 @@ export default function App() {
         typeof data.stateRevision === 'number' ? data.stateRevision : null;
       const incomingEpoch =
         typeof data.ledgerEpoch === 'string' ? data.ledgerEpoch : null;
+      const hasPrivatePortfolio = Boolean(data.portfolio);
+      const shouldForceBoot = isFirstFastBootRef.current && hasPrivatePortfolio;
 
       const reconciled = reconcileMarketPortfolioPositions({
         incomingTickers: Array.isArray(data.tickers) ? (data.tickers as MarketTicker[]) : undefined,
-        incomingPortfolio: data.portfolio as PortfolioSummary | undefined,
+        incomingPortfolio: hasPrivatePortfolio ? (data.portfolio as PortfolioSummary) : undefined,
         incomingPositions: Array.isArray(data.positions) ? (data.positions as Position[]) : undefined,
         incomingRevision,
         incomingEpoch,
+        forceAuthoritative: shouldForceBoot,
       });
+      if (shouldForceBoot) {
+        isFirstFastBootRef.current = false;
+      }
 
       if (typeof data.liveFeedActive === 'boolean') {
         setLiveFeedActive(data.liveFeedActive || hasAnyLiveTickerPrice(reconciled.tickers));
@@ -564,10 +628,12 @@ export default function App() {
       });
 
       if (
+        !hasHydratedFullStateRef.current ||
+        agentsRef.current.length === 0 ||
         reconciled.epochChanged ||
         (incomingRevision !== null &&
           prevRevision !== null &&
-          incomingRevision > prevRevision)
+          incomingRevision !== prevRevision)
       ) {
         void fetchAllState();
       }
@@ -581,7 +647,8 @@ export default function App() {
           tickers: reconciled.tickers,
           portfolio: reconciled.portfolio,
           positions: reconciled.positions,
-          force: reconciled.epochChanged,
+          agents: agentsRef.current,
+          force: reconciled.epochChanged || shouldForceBoot,
         });
       }
       return {
@@ -818,8 +885,14 @@ export default function App() {
       }
     }, 2500);
 
+    let fullPollCycles = 0;
     const pollTimer = window.setInterval(() => {
-      if (!wsConnected && !closedByEffect && document.visibilityState === 'visible') {
+      if (closedByEffect || document.visibilityState !== 'visible') return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      fullPollCycles += 1;
+      const needsUrgentFullSync =
+        !wsConnected || !hasHydratedFullStateRef.current || agentsRef.current.length === 0;
+      if (needsUrgentFullSync || fullPollCycles % 3 === 0) {
         void fetchAllState();
       }
     }, 15_000);
@@ -900,10 +973,16 @@ export default function App() {
                 prevPosCount = nextPosCount;
                 prevEventTs = eventTs;
                 prevStateRevision = nextRevision;
-                if (reconciled.epochChanged) {
+                if (
+                  reconciled.epochChanged ||
+                  !hasHydratedFullStateRef.current ||
+                  agentsRef.current.length === 0
+                ) {
                   scheduleFullRefresh();
                 }
               } else if (
+                !hasHydratedFullStateRef.current ||
+                agentsRef.current.length === 0 ||
                 reconciled.epochChanged ||
                 nextPosCount !== prevPosCount ||
                 isTradeEvent ||
@@ -980,10 +1059,16 @@ export default function App() {
                 prevTradingMode = nextMode;
                 prevEventTs = eventTs;
                 prevStateRevision = nextRevision;
-                if (reconciled.epochChanged) {
+                if (
+                  reconciled.epochChanged ||
+                  !hasHydratedFullStateRef.current ||
+                  agentsRef.current.length === 0
+                ) {
                   scheduleFullRefresh();
                 }
               } else if (
+                !hasHydratedFullStateRef.current ||
+                agentsRef.current.length === 0 ||
                 reconciled.epochChanged ||
                 nextPosCount !== prevPosCount ||
                 nextAutoCount !== prevAutoTradesCount ||
@@ -1093,6 +1178,10 @@ export default function App() {
       }
       if (wsSyncTimerRef.current !== null) {
         window.clearTimeout(wsSyncTimerRef.current);
+      }
+      if (fullRetryTimerRef.current !== null) {
+        window.clearTimeout(fullRetryTimerRef.current);
+        fullRetryTimerRef.current = null;
       }
       stopDirectExchangeWs();
       safelyCloseSocket(ws);
@@ -1207,6 +1296,32 @@ export default function App() {
     }
   };
 
+  const extractActionErrorMessage = (
+    res: Response,
+    data: Record<string, unknown>,
+    fallback: string,
+  ): string => {
+    const serverMsg = typeof data?.error === 'string' ? data.error.trim() : '';
+    if (serverMsg) return serverMsg;
+    if (res.status === 401) {
+      return `${fallback} (HTTP 401)`;
+    }
+    if (res.status >= 500) {
+      return `${fallback} (HTTP ${res.status})`;
+    }
+    return `${fallback} (HTTP ${res.status})`;
+  };
+
+  const formatNetworkErrorMessage = (err: unknown, fallback: string): string => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      return `${fallback} (Offline)`;
+    }
+    if (err instanceof Error && err.message && !/failed to fetch/i.test(err.message)) {
+      return `${fallback} (${err.message})`;
+    }
+    return fallback;
+  };
+
   const handleSmartRun = async (
     overrideMode?: SmartRunMode | 'ANALYZE_SINGLE',
     overrideSymbol?: string,
@@ -1233,7 +1348,7 @@ export default function App() {
         }),
       });
       setRunStage(4);
-      const data = await res.json().catch(() => ({}));
+      const data = (await res.json().catch(() => ({}))) as Record<string, any>;
       if (res.ok) {
         if (data.chosenSymbol && data.chosenMarketType) {
           setSelectedSymbol(data.chosenSymbol);
@@ -1273,10 +1388,10 @@ export default function App() {
         await fetchAllState();
         broadcastSyncEvent('DATA_MUTATED');
       } else {
-        setActionError(data.error || t('app.error.actionFailed'));
+        setActionError(extractActionErrorMessage(res, data, t('app.error.actionFailed')));
       }
-    } catch {
-      setActionError(t('app.error.actionFailed'));
+    } catch (err) {
+      setActionError(formatNetworkErrorMessage(err, t('app.error.actionFailed')));
     } finally {
       window.clearTimeout(t2);
       window.clearTimeout(t3);
@@ -1297,7 +1412,7 @@ export default function App() {
     setActionError(null);
     try {
       const res = await apiFetch('/api/session/reset', { method: 'POST' });
-      const data = await res.json().catch(() => ({}));
+      const data = (await res.json().catch(() => ({}))) as Record<string, any>;
       if (res.ok) {
         setLastRunSummary(null);
         setSmartOpportunities([]);
@@ -1314,10 +1429,10 @@ export default function App() {
         await fetchAllState();
         broadcastSyncEvent('DATA_MUTATED');
       } else {
-        setActionError(data.error || t('app.error.actionFailed'));
+        setActionError(extractActionErrorMessage(res, data, t('app.error.actionFailed')));
       }
-    } catch {
-      setActionError(t('app.error.actionFailed'));
+    } catch (err) {
+      setActionError(formatNetworkErrorMessage(err, t('app.error.actionFailed')));
     }
   };
 
@@ -1332,15 +1447,15 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action }),
       });
-      const data = await res.json().catch(() => ({}));
+      const data = (await res.json().catch(() => ({}))) as Record<string, any>;
       if (!res.ok) {
-        setActionError(data.error || t('app.error.actionFailed'));
+        setActionError(extractActionErrorMessage(res, data, t('app.error.actionFailed')));
         return;
       }
       await fetchAllState();
       broadcastSyncEvent('DATA_MUTATED');
-    } catch {
-      setActionError(t('app.error.actionFailed'));
+    } catch (err) {
+      setActionError(formatNetworkErrorMessage(err, t('app.error.actionFailed')));
     }
   };
 
@@ -1348,9 +1463,9 @@ export default function App() {
     setActionError(null);
     try {
       const res = await apiFetch(`/api/positions/${encodeURIComponent(id)}/close`, { method: 'POST' });
-      const data = await res.json().catch(() => ({}));
+      const data = (await res.json().catch(() => ({}))) as Record<string, any>;
       if (!res.ok) {
-        const errMsg = data.error || t('app.error.actionFailed');
+        const errMsg = extractActionErrorMessage(res, data, t('app.error.actionFailed'));
         const alreadyClosed = Boolean(data.alreadyClosed || res.status === 404 || res.status === 409);
         if (data.portfolio || Array.isArray(data.positions)) {
           reconcileMarketPortfolioPositions({
@@ -1386,8 +1501,8 @@ export default function App() {
         closedNetPnlUsd: data.closedNetPnlUsd,
         receipt: data.receipt,
       };
-    } catch {
-      const errMsg = t('app.error.actionFailed');
+    } catch (err) {
+      const errMsg = formatNetworkErrorMessage(err, t('app.error.actionFailed'));
       setActionError(errMsg);
       return { ok: false, error: errMsg };
     }
@@ -1404,15 +1519,15 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ stopLoss, takeProfit }),
       });
-      const data = await res.json();
+      const data = (await res.json().catch(() => ({}))) as Record<string, any>;
       if (!res.ok) {
-        return { ok: false, error: data.error || t('app.error.updateSlTpFailed') };
+        return { ok: false, error: extractActionErrorMessage(res, data, t('app.error.updateSlTpFailed')) };
       }
       await fetchAllState();
       broadcastSyncEvent('DATA_MUTATED');
       return { ok: true };
-    } catch {
-      return { ok: false, error: t('app.error.updateSlTpNetwork') };
+    } catch (err) {
+      return { ok: false, error: formatNetworkErrorMessage(err, t('app.error.updateSlTpNetwork')) };
     }
   };
 
@@ -1424,9 +1539,9 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(cfg),
       });
-      const data = await res.json().catch(() => ({}));
+      const data = (await res.json().catch(() => ({}))) as Record<string, any>;
       if (!res.ok) {
-        setActionError(data.error || t('app.error.actionFailed'));
+        setActionError(extractActionErrorMessage(res, data, t('app.error.actionFailed')));
         return false;
       }
       if (data.autoExecutionStatus) {
@@ -1435,8 +1550,8 @@ export default function App() {
       await fetchAllState();
       broadcastSyncEvent('DATA_MUTATED');
       return true;
-    } catch {
-      setActionError(t('app.error.actionFailed'));
+    } catch (err) {
+      setActionError(formatNetworkErrorMessage(err, t('app.error.actionFailed')));
       return false;
     }
   };
@@ -1466,7 +1581,7 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const data = await res.json().catch(() => ({}));
+      const data = (await res.json().catch(() => ({}))) as Record<string, any>;
       if (!res.ok) {
         if (data?.code === 'EMERGENCY_UNLOCK_GOVERNANCE_REQUIRED') {
           setPendingUnlockMode(mode);
@@ -1474,7 +1589,7 @@ export default function App() {
           setEmergencyConfirmOpen(true);
           return;
         }
-        setActionError(data.error || t('app.error.actionFailed'));
+        setActionError(extractActionErrorMessage(res, data, t('app.error.actionFailed')));
         return;
       }
       setEmergencyConfirmOpen(false);
@@ -1482,8 +1597,8 @@ export default function App() {
       setUnlockErrorMsg(null);
       await fetchAllState();
       broadcastSyncEvent('DATA_MUTATED');
-    } catch {
-      setActionError(t('app.error.actionFailed'));
+    } catch (err) {
+      setActionError(formatNetworkErrorMessage(err, t('app.error.actionFailed')));
     }
   };
 
@@ -1491,16 +1606,16 @@ export default function App() {
     setActionError(null);
     try {
       const res = await apiFetch('/api/emergency-stop', { method: 'POST' });
-      const data = await res.json().catch(() => ({}));
+      const data = (await res.json().catch(() => ({}))) as Record<string, any>;
       if (!res.ok) {
-        setActionError(data.error || t('app.error.actionFailed'));
+        setActionError(extractActionErrorMessage(res, data, t('app.error.actionFailed')));
         return;
       }
       setEmergencyConfirmOpen(false);
       await fetchAllState();
       broadcastSyncEvent('DATA_MUTATED');
-    } catch {
-      setActionError(t('app.error.actionFailed'));
+    } catch (err) {
+      setActionError(formatNetworkErrorMessage(err, t('app.error.actionFailed')));
     }
   };
 
@@ -1524,9 +1639,9 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(bodyPayload),
       });
-      const data = await res.json().catch(() => ({}));
+      const data = (await res.json().catch(() => ({}))) as Record<string, any>;
       if (!res.ok || !data.token) {
-        setAuthErrorMsg(data.error || t('app.error.actionFailed'));
+        setAuthErrorMsg(extractActionErrorMessage(res, data, t('app.error.actionFailed')));
         return;
       }
       setAuthSession({
@@ -1538,8 +1653,8 @@ export default function App() {
       setAuthSecretInput('');
       setAuthModalOpen(false);
       await fetchAllState();
-    } catch {
-      setAuthErrorMsg(t('app.error.actionFailed'));
+    } catch (err) {
+      setAuthErrorMsg(formatNetworkErrorMessage(err, t('app.error.actionFailed')));
     } finally {
       setAuthSubmitting(false);
     }
@@ -1667,7 +1782,7 @@ export default function App() {
     <div className="min-h-screen bg-[#070B12] text-slate-100">
       {/* Top Bar Contract: [Brand] — [5 single-line nav links] — [1 Primary CTA] */}
       <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-[#070B12]/95 pt-safe">
-        <div className="mx-auto flex h-12 max-w-[1440px] items-center justify-between gap-8 px-4 sm:h-14 sm:px-6">
+        <div className="mx-auto flex h-12 max-w-[1440px] items-center justify-between gap-2 px-3 sm:h-14 sm:gap-4 sm:px-6 lg:gap-8">
           {/* Zone 1: Single text element wordmark */}
           <button
             type="button"
@@ -1997,7 +2112,9 @@ export default function App() {
                 onSelectSymbol={handleSelectSymbol}
                 onAgentAction={handleAgentAction}
                 onRunPipeline={handleRunPipeline}
-                onRefreshState={fetchAllState}
+                onRefreshState={async () => {
+                  await fetchAllState();
+                }}
                 pipelineLoading={pipelineLoading}
               />
             )}
@@ -2042,7 +2159,9 @@ export default function App() {
                 exchanges={exchanges}
                 auditLogs={auditLogs}
                 liveFeedActive={liveFeedActive}
-                onRefreshExchanges={fetchAllState}
+                onRefreshExchanges={async () => {
+                  await fetchAllState();
+                }}
               />
             )}
           </Suspense>

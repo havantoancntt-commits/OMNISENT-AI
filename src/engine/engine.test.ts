@@ -4236,6 +4236,28 @@ test('PWA telemetry snapshot preserves optional ledgerEpoch while keeping backwa
   const legacyParsed = parseTelemetrySnapshot(legacyRaw, 1_700_000_005_000);
   assert.ok(legacyParsed);
   assert.equal(legacyParsed.ledgerEpoch, null);
+  assert.equal(legacyParsed.agents, undefined);
+
+  const rawWithAgents = serializeTelemetrySnapshot({
+    nowMs: 1_700_000_000_000,
+    stateRevision: 43,
+    ledgerEpoch: 'EPOCH-TEST-123',
+    tradingMode: 'PAPER',
+    serverUtc: '2026-11-28T00:00:00.000Z',
+    tickers: [ticker],
+    portfolio: { totalEquityUsd: 100_000 },
+    positions: [],
+    agents: [
+      { id: 'RISK_MANAGEMENT', status: 'ACTIVE', enabled: true, apiKey: 'must-strip' },
+      { badObject: true },
+    ],
+  });
+  const parsedAgents = parseTelemetrySnapshot(rawWithAgents, 1_700_000_005_000);
+  assert.ok(parsedAgents);
+  assert.ok(Array.isArray(parsedAgents.agents));
+  assert.equal(parsedAgents.agents.length, 1);
+  assert.equal((parsedAgents.agents[0] as Record<string, unknown>).id, 'RISK_MANAGEMENT');
+  assert.equal((parsedAgents.agents[0] as Record<string, unknown>).apiKey, undefined);
 });
 
 test('Full-Market Screener rejects crossed books and wild mid-price skew, computes qualityTier, and filters onlyApproved', async () => {

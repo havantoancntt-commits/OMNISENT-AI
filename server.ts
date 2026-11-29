@@ -827,18 +827,39 @@ app.get('/api/sync/bootstrap', async (req, res) => {
     ]),
   ).slice(0, 5);
   const candlesBySymbol: Record<string, Candle[]> = {};
-  await Promise.all(
-    targetSymbols.map(async (sym) => {
-      const pos = positions.find((p) => p.symbol === sym);
-      const tkr = marketFeed.getTicker(sym, pos?.marketType ?? 'PERPETUAL', pos?.exchange);
-      const resCandles = await marketFeed
-        .getCandles(sym, pos?.marketType ?? tkr?.marketType ?? 'PERPETUAL', '1h', pos?.exchange ?? tkr?.exchange)
-        .catch(() => ({ candles: [] as Candle[] }));
-      if (resCandles.candles.length > 0) {
-        candlesBySymbol[sym] = resCandles.candles;
-      }
-    }),
-  );
+  const missingSymbols: string[] = [];
+  for (const sym of targetSymbols) {
+    const pos = positions.find((p) => p.symbol === sym);
+    const tkr = marketFeed.getTicker(sym, pos?.marketType ?? 'PERPETUAL', pos?.exchange);
+    const cached = marketFeed.peekCachedCandles(
+      sym,
+      pos?.marketType ?? tkr?.marketType ?? 'PERPETUAL',
+      '1h',
+      pos?.exchange ?? tkr?.exchange,
+    );
+    if (cached.length > 0) {
+      candlesBySymbol[sym] = cached;
+    } else {
+      missingSymbols.push(sym);
+    }
+  }
+  if (positions.length > 0 && missingSymbols.length > 0) {
+    await Promise.race([
+      Promise.all(
+        missingSymbols.map(async (sym) => {
+          const pos = positions.find((p) => p.symbol === sym);
+          const tkr = marketFeed.getTicker(sym, pos?.marketType ?? 'PERPETUAL', pos?.exchange);
+          const resCandles = await marketFeed
+            .getCandles(sym, pos?.marketType ?? tkr?.marketType ?? 'PERPETUAL', '1h', pos?.exchange ?? tkr?.exchange)
+            .catch(() => ({ candles: [] as Candle[] }));
+          if (resCandles.candles.length > 0) {
+            candlesBySymbol[sym] = resCandles.candles;
+          }
+        }),
+      ),
+      new Promise<void>((resolve) => setTimeout(resolve, 900)),
+    ]);
+  }
   const correlationGuard = computePortfolioCorrelationGuard({
     positions,
     candlesBySymbol,
@@ -1310,7 +1331,11 @@ async function runFullMarketAlphaScanUncached(params: {
   }> = [];
 
   const batchSize = 6;
+  const stage2DeadlineMs = t0 + 13_500;
   for (let i = 0; i < stage1.length; i += batchSize) {
+    if (i > 0 && Date.now() >= stage2DeadlineMs) {
+      break;
+    }
     const batch = stage1.slice(i, i + batchSize);
     const batchSettled = await Promise.all(
       batch.map(async (cand) => {
@@ -4811,7 +4836,9 @@ async function startServer() {
       express.static(distDir, {
         setHeaders(res, filePath) {
           const base = path.basename(filePath);
-          if (base === 'sw.js') {
+          if (base === 'index.html') {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          } else if (base === 'sw.js') {
             res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
             res.setHeader('Service-Worker-Allowed', '/');
           } else if (base === 'manifest.webmanifest') {
@@ -4821,7 +4848,16 @@ async function startServer() {
         },
       }),
     );
-    app.get('*', (_req, res) => {
+    app.get('*', (req, res) => {
+      if (
+        req.path.startsWith('/api/') ||
+        req.path.startsWith('/assets/') ||
+        /\.(?:js|mjs|css|map|png|jpg|jpeg|svg|ico|webp|woff2?|json|webmanifest)$/i.test(req.path)
+      ) {
+        res.status(404).end();
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
