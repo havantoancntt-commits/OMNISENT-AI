@@ -61,9 +61,65 @@ function resolveWritableDataDir(): string {
 const DATA_DIR = resolveWritableDataDir();
 const DB_PATH = path.join(DATA_DIR, 'omnisent.db');
 
+function removeOrQuarantineDbFiles(
+  dbPath: string,
+  quarantineSuffix: string | null,
+): void {
+  for (const suffix of ['', '-wal', '-shm', '-journal']) {
+    const src = `${dbPath}${suffix}`;
+    if (!fs.existsSync(src)) continue;
+    if (quarantineSuffix && (suffix === '' || suffix === '-wal')) {
+      try {
+        fs.renameSync(src, `${src}${quarantineSuffix}`);
+        continue;
+      } catch {
+        // fall through to unlink
+      }
+    }
+    try {
+      fs.unlinkSync(src);
+    } catch {
+      // ignore cleanup error
+    }
+  }
+}
+
+function pruneOldDbSidecars(dbPath: string, marker: string, keepLatest = 2): void {
+  try {
+    const dir = path.dirname(dbPath);
+    const base = path.basename(dbPath);
+    const entries = fs
+      .readdirSync(dir)
+      .filter((name) => name.startsWith(`${base}${marker}`))
+      .sort()
+      .reverse();
+    for (const stale of entries.slice(keepLatest)) {
+      try {
+        fs.unlinkSync(path.join(dir, stale));
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
 export function openDatabaseWithRecovery(dbPath: string): DatabaseSync {
+  const dir = path.dirname(dbPath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+
+  // If the primary DB image is absent or 0 bytes (e.g. partial delete/reset),
+  // purge orphaned WAL/SHM/journal sidecars BEFORE SQLite opens it so stale frames are never replayed.
+  if (!fs.existsSync(dbPath) || fs.statSync(dbPath).size === 0) {
+    removeOrQuarantineDbFiles(dbPath, null);
+  }
+
   const attempt = new DatabaseSync(dbPath);
   try {
+    attempt.exec('PRAGMA busy_timeout = 5000;');
     const check = attempt.prepare('PRAGMA quick_check;').get() as { quick_check?: string } | undefined;
     if (check?.quick_check !== 'ok') {
       throw new Error(`SQLite quick_check failed: ${check?.quick_check ?? 'unknown'}`);
@@ -77,24 +133,14 @@ export function openDatabaseWithRecovery(dbPath: string): DatabaseSync {
       // ignore close failure on corrupt handle
     }
     const quarantineSuffix = `.corrupt.${Date.now()}`;
-    for (const suffix of ['', '-wal', '-shm']) {
-      const src = `${dbPath}${suffix}`;
-      if (fs.existsSync(src)) {
-        try {
-          fs.renameSync(src, `${src}${quarantineSuffix}`);
-        } catch {
-          try {
-            fs.unlinkSync(src);
-          } catch {
-            // ignore
-          }
-        }
-      }
-    }
+    removeOrQuarantineDbFiles(dbPath, quarantineSuffix);
+    pruneOldDbSidecars(dbPath, '.corrupt.', 2);
     console.warn(
       `[DB] Detected malformed SQLite image (${err instanceof Error ? err.message : String(err)}); quarantined and created fresh database.`,
     );
-    return new DatabaseSync(dbPath);
+    const fresh = new DatabaseSync(dbPath);
+    fresh.exec('PRAGMA busy_timeout = 5000;');
+    return fresh;
   }
 }
 
@@ -284,6 +330,9 @@ export function initDatabase(): void {
     PRAGMA busy_timeout = 5000;
     PRAGMA synchronous = NORMAL;
     PRAGMA foreign_keys = ON;
+    PRAGMA temp_store = MEMORY;
+    PRAGMA cache_size = -16000;
+    PRAGMA wal_autocheckpoint = 1000;
 
     CREATE TABLE IF NOT EXISTS app_state (
       key TEXT PRIMARY KEY,
@@ -410,6 +459,17 @@ export function initDatabase(): void {
       expires_at_utc TEXT NOT NULL,
       payload_json TEXT NOT NULL
     );
+
+    CREATE INDEX IF NOT EXISTS idx_positions_opened_at ON positions (opened_at_utc DESC);
+    CREATE INDEX IF NOT EXISTS idx_orders_created_at ON orders (created_at_utc DESC);
+    CREATE INDEX IF NOT EXISTS idx_orders_status_created ON orders (status, created_at_utc DESC);
+    CREATE INDEX IF NOT EXISTS idx_orders_symbol_mkt ON orders (symbol, market_type, created_at_utc DESC);
+    CREATE INDEX IF NOT EXISTS idx_signals_created_at ON signals (created_at_utc DESC);
+    CREATE INDEX IF NOT EXISTS idx_signals_pair_created ON signals (symbol, exchange, created_at_utc DESC);
+    CREATE INDEX IF NOT EXISTS idx_agent_logs_ts ON agent_logs (timestamp_utc DESC);
+    CREATE INDEX IF NOT EXISTS idx_agent_logs_agent_ts ON agent_logs (agent_id, timestamp_utc DESC);
+    CREATE INDEX IF NOT EXISTS idx_audit_logs_ts ON audit_logs (timestamp_utc DESC);
+    CREATE INDEX IF NOT EXISTS idx_auto_proposals_status_created ON auto_proposals (status, created_at_utc DESC);
   `);
 
   try {
@@ -1748,13 +1808,15 @@ export function recordPnlSnapshot(point: PnlHistoryPoint): void {
     point.eventTag ?? null,
   );
 
-  // Retain at most 720 recent points in SQLite to keep DB compact
-  db.exec(`
-    DELETE FROM pnl_snapshots
-    WHERE id NOT IN (
-      SELECT id FROM pnl_snapshots ORDER BY timestamp_ms DESC LIMIT 720
-    );
-  `);
+  // Retain at most 720 recent points in SQLite using indexed cutoff lookup
+  const cutoff = db
+    .prepare('SELECT id, timestamp_ms FROM pnl_snapshots ORDER BY timestamp_ms DESC, id DESC LIMIT 1 OFFSET 719')
+    .get() as { id: number; timestamp_ms: number } | undefined;
+  if (cutoff) {
+    db.prepare(
+      'DELETE FROM pnl_snapshots WHERE timestamp_ms < ? OR (timestamp_ms = ? AND id < ?)',
+    ).run(cutoff.timestamp_ms, cutoff.timestamp_ms, cutoff.id);
+  }
 }
 
 export function getLatestPnlSnapshot(): PnlHistoryPoint | null {
@@ -1938,6 +2000,7 @@ function createPreMigrationBackupIfNeeded(versionTarget: number): void {
     checkpointDatabase('TRUNCATE');
     const backupPath = `${DB_PATH}.bak.v${versionTarget}.${Date.now()}`;
     fs.copyFileSync(DB_PATH, backupPath);
+    pruneOldDbSidecars(DB_PATH, `.bak.v${versionTarget}.`, 2);
   } catch (err) {
     console.warn(
       '[DB] Pre-migration backup skipped:',

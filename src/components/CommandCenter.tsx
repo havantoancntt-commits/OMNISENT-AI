@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   Cpu,
@@ -26,8 +26,11 @@ import type {
 } from '../engine/types';
 import { ActivePositionsPanel } from './ActivePositionsPanel';
 import { CompanyProfileBoard } from './CompanyProfileBoard';
-import { Workspace3D } from './Workspace3D';
 import { useI18n } from '../i18n/I18nContext';
+
+const Workspace3D = React.lazy(() =>
+  import('./Workspace3D').then((m) => ({ default: m.Workspace3D })),
+);
 
 function formatHtfLabel(
   htf: HtfAlignment | undefined,
@@ -221,16 +224,27 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
               </p>
             </div>
           </div>
-          <Workspace3D
-            agents={agents}
-            selectedTicker={selectedTicker}
-            orderBook={orderBook}
-            portfolio={portfolio}
-            tradingMode={tradingMode}
-            latestSignal={activeSignal}
-            compact
-            onExpandFull={() => onNavigate('workspace3d')}
-          />
+          <Suspense
+            fallback={
+              <div
+                aria-busy="true"
+                className="flex h-[320px] items-center justify-center rounded-xl border border-slate-800/90 bg-[#090F1A] text-xs text-slate-400 animate-pulse sm:h-[400px]"
+              >
+                {t('cmd.room3d.title')}...
+              </div>
+            }
+          >
+            <Workspace3D
+              agents={agents}
+              selectedTicker={selectedTicker}
+              orderBook={orderBook}
+              portfolio={portfolio}
+              tradingMode={tradingMode}
+              latestSignal={activeSignal}
+              compact
+              onExpandFull={() => onNavigate('workspace3d')}
+            />
+          </Suspense>
         </div>
 
         {/* Right Column: Full-Market Signal Pulse & Quick Multi-Agent Signal */}

@@ -4426,6 +4426,114 @@ test('Full-Market Screener rejects crossed books and wild mid-price skew, comput
   const onlyApp = rankDeepOpportunities([rejectedSetup, approvedAPlus], 'ALL', true);
   assert.equal(onlyApp.length, 1);
   assert.equal(onlyApp[0].qualityTier, 'INSTITUTIONAL_A_PLUS');
+
+  // Higher empirical backtest win rate + profit factor outranks lower-win-rate peer within same tier
+  const lowWinOpp = buildDeepVerifiedOpportunity({
+    stage1: { ...baseStage1, symbol: 'LOWWIN/USDT', exchange: 'Binance' },
+    liveTicker,
+    signal: { ...approvedSignal, symbol: 'LOWWIN/USDT' },
+    backtest: {
+      config: {
+        symbol: 'LOWWIN/USDT',
+        timeframe: '1h',
+        strategyId: 'ADAPTIVE_CONFLUENCE_ALPHA',
+        marketType: 'PERPETUAL',
+        initialCapitalUsd: 10_000,
+        riskPerTradePct: 0.5,
+        leverage: 2,
+        feeRateBps: 5,
+        slippageBps: 3,
+        fundingRatePer8hPct: 0.01,
+        stopLossAtrMult: 1.5,
+        takeProfitAtrMult: 2.5,
+        monteCarloRuns: 20,
+      },
+      dataSourceLabel: 'test',
+      candleCount: 160,
+      totalTrades: 12,
+      winRatePct: 42,
+      profitFactor: 1.15,
+      expectancyUsd: 18,
+      sharpeRatio: 1.1,
+      sortinoRatio: 1.4,
+      maxDrawdownPct: 4.2,
+      totalReturnPct: 2.1,
+      netProfitUsd: 210,
+      grossProfitUsd: 610,
+      grossLossUsd: 400,
+      averageWinUsd: 122,
+      averageLossUsd: 57,
+      maxConsecutiveLosses: 3,
+      totalFeesUsd: 12,
+      totalFundingUsd: 2,
+      monteCarlo: {
+        runs: 20,
+        p5FinalEquityUsd: 9500,
+        p50FinalEquityUsd: 10200,
+        p95FinalEquityUsd: 10800,
+        p95MaxDrawdownPct: 7.0,
+      },
+      equityCurve: [],
+      trades: [],
+      disclaimer: 'test',
+    },
+  });
+
+  const highWinOpp = buildDeepVerifiedOpportunity({
+    stage1: { ...baseStage1, symbol: 'HIGHWIN/USDT', exchange: 'Binance' },
+    liveTicker,
+    signal: { ...approvedSignal, symbol: 'HIGHWIN/USDT' },
+    backtest: {
+      config: {
+        symbol: 'HIGHWIN/USDT',
+        timeframe: '1h',
+        strategyId: 'ADAPTIVE_CONFLUENCE_ALPHA',
+        marketType: 'PERPETUAL',
+        initialCapitalUsd: 10_000,
+        riskPerTradePct: 0.5,
+        leverage: 2,
+        feeRateBps: 5,
+        slippageBps: 3,
+        fundingRatePer8hPct: 0.01,
+        stopLossAtrMult: 1.5,
+        takeProfitAtrMult: 2.5,
+        monteCarloRuns: 20,
+      },
+      dataSourceLabel: 'test',
+      candleCount: 160,
+      totalTrades: 12,
+      winRatePct: 74,
+      profitFactor: 2.6,
+      expectancyUsd: 95,
+      sharpeRatio: 2.4,
+      sortinoRatio: 3.1,
+      maxDrawdownPct: 2.1,
+      totalReturnPct: 14.5,
+      netProfitUsd: 1450,
+      grossProfitUsd: 1950,
+      grossLossUsd: 500,
+      averageWinUsd: 216,
+      averageLossUsd: 166,
+      maxConsecutiveLosses: 1,
+      totalFeesUsd: 12,
+      totalFundingUsd: 2,
+      monteCarlo: {
+        runs: 20,
+        p5FinalEquityUsd: 10400,
+        p50FinalEquityUsd: 11400,
+        p95FinalEquityUsd: 12400,
+        p95MaxDrawdownPct: 3.5,
+      },
+      equityCurve: [],
+      trades: [],
+      disclaimer: 'test',
+    },
+  });
+
+  const rankedByWinRate = rankDeepOpportunities([lowWinOpp, highWinOpp], 'ALL', true);
+  assert.equal(rankedByWinRate.length, 2);
+  assert.equal(rankedByWinRate[0].symbol, 'HIGHWIN/USDT');
+  assert.ok(rankedByWinRate[0].compositeAlphaScore > rankedByWinRate[1].compositeAlphaScore);
 });
 
 

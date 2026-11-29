@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import express from 'express';
 import dotenv from 'dotenv';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -231,7 +232,8 @@ app.use('/api/auto-trade/proposals', requireTrader);
 app.use('/api/agents/:id/action', requireSystemAdmin);
 app.use('/api/market/scan', scanBacktestRateLimiter);
 app.use('/api/backtest', scanBacktestRateLimiter);
-app.use('/api/audit-logs', scanBacktestRateLimiter);
+app.use('/api/audit-logs', scanBacktestRateLimiter, requireTrader);
+app.use('/api/portfolio', requireTrader);
 
 let initialBenchmarkCandlesWarmed = false;
 async function ensureFreshServerFeed(options?: { allowStaleRefresh?: boolean }): Promise<void> {
@@ -265,10 +267,56 @@ async function ensureFreshServerFeed(options?: { allowStaleRefresh?: boolean }):
   }
 }
 
+const PUBLIC_CACHEABLE_API_PATHS = new Set([
+  '/health',
+  '/market/tickers',
+  '/market/scan',
+  '/market/candles',
+  '/market/orderbook',
+  '/market/quote',
+  '/market/search',
+]);
+
 app.use('/api', async (req, res, next) => {
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-  res.setHeader('Pragma', 'no-cache');
-  res.setHeader('Expires', '0');
+  const isPublicGet = req.method === 'GET' && PUBLIC_CACHEABLE_API_PATHS.has(req.path);
+  if (isPublicGet) {
+    res.setHeader('Cache-Control', 'public, max-age=3, s-maxage=5, stale-while-revalidate=15');
+    res.setHeader('Vary', 'Accept-Encoding');
+  } else {
+    res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    res.setHeader('Vary', 'Accept-Encoding, Authorization');
+  }
+
+  // Fast gzip compression for JSON payloads >= 1536 bytes on Node runtimes when client accepts gzip
+  const acceptEnc = String(req.headers['accept-encoding'] || '');
+  if (
+    !process.env.VERCEL &&
+    acceptEnc.includes('gzip') &&
+    req.path !== '/ai/copilot/stream'
+  ) {
+    const originalJson = res.json.bind(res);
+    res.json = ((body: unknown) => {
+      if (res.headersSent || res.getHeader('Content-Encoding')) {
+        return originalJson(body);
+      }
+      const serialized = JSON.stringify(body);
+      if (serialized === undefined || Buffer.byteLength(serialized, 'utf8') < 1536) {
+        return originalJson(body);
+      }
+      try {
+        const compressed = zlib.gzipSync(Buffer.from(serialized, 'utf8'), { level: 1 });
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Content-Length', String(compressed.length));
+        return res.send(compressed);
+      } catch {
+        return originalJson(body);
+      }
+    }) as typeof res.json;
+  }
+
   const allowStaleRefresh =
     req.path === '/sync/bootstrap' || req.path === '/market/tickers';
   await ensureFreshServerFeed({ allowStaleRefresh });
@@ -703,18 +751,107 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
-app.get('/api/sync/bootstrap', (_req, res) => {
+app.get('/api/sync/bootstrap', async (req, res) => {
+  const auth = resolveAuthFromHeaders(req.headers, hasClaimedAuthCredential);
+  const authEnforced = isAuthEnforced(hasClaimedAuthCredential);
+  const allowPrivate = !authEnforced || auth.authenticated;
+  const full =
+    String(req.query.full || '') === '1' ||
+    String(req.query.full || '').toLowerCase() === 'true';
+
   const tickers = marketFeed.getTickers();
+  const serverUtc = new Date().toISOString();
+
+  if (!allowPrivate) {
+    res.json({
+      stateRevision: getStateRevision(),
+      ledgerEpoch: getLedgerEpoch(),
+      tradingMode: null,
+      liveFeedActive: marketFeed.isLiveFeedActive(),
+      liveExecutionEnabled: isLiveExecutionEnabled(),
+      authEnforced,
+      authenticated: false,
+      emergencyStop: getEmergencyStopState(),
+      wsSupported: !isVercelRuntime,
+      feedAgeMs: Number.isFinite(marketFeed.getFeedAgeMs()) ? marketFeed.getFeedAgeMs() : null,
+      feedHealth: computeFeedHealthMetrics(tickers),
+      tickers,
+      totalDirectoryCount: marketFeed.getDirectoryCount(),
+      portfolio: null,
+      positions: [],
+      autoExecutionStatus: null,
+      ...(full
+        ? {
+            agents: getAgents(),
+            signals: getSignals(20),
+          }
+        : {}),
+      serverUtc,
+    });
+    return;
+  }
+
   const { portfolio, positions } = syncPortfolioAndPositions({
     skipSnapshotWriteIfUnchanged: true,
   });
+
+  if (!full) {
+    res.json({
+      stateRevision: getStateRevision(),
+      ledgerEpoch: getLedgerEpoch(),
+      tradingMode: getTradingMode(),
+      liveFeedActive: marketFeed.isLiveFeedActive(),
+      liveExecutionEnabled: isLiveExecutionEnabled(),
+      authEnforced,
+      authenticated: auth.authenticated,
+      emergencyStop: getEmergencyStopState(),
+      wsSupported: !isVercelRuntime,
+      feedAgeMs: Number.isFinite(marketFeed.getFeedAgeMs()) ? marketFeed.getFeedAgeMs() : null,
+      feedHealth: computeFeedHealthMetrics(tickers),
+      tickers,
+      totalDirectoryCount: marketFeed.getDirectoryCount(),
+      portfolio,
+      positions,
+      autoExecutionStatus: buildAutoExecutionStatus(),
+      serverUtc,
+    });
+    return;
+  }
+
+  const targetSymbols = Array.from(
+    new Set([
+      ...positions.map((p) => p.symbol),
+      'BTC/USDT',
+      'ETH/USDT',
+      'SOL/USDT',
+    ]),
+  ).slice(0, 5);
+  const candlesBySymbol: Record<string, Candle[]> = {};
+  await Promise.all(
+    targetSymbols.map(async (sym) => {
+      const pos = positions.find((p) => p.symbol === sym);
+      const tkr = marketFeed.getTicker(sym, pos?.marketType ?? 'PERPETUAL', pos?.exchange);
+      const resCandles = await marketFeed
+        .getCandles(sym, pos?.marketType ?? tkr?.marketType ?? 'PERPETUAL', '1h', pos?.exchange ?? tkr?.exchange)
+        .catch(() => ({ candles: [] as Candle[] }));
+      if (resCandles.candles.length > 0) {
+        candlesBySymbol[sym] = resCandles.candles;
+      }
+    }),
+  );
+  const correlationGuard = computePortfolioCorrelationGuard({
+    positions,
+    candlesBySymbol,
+  });
+
   res.json({
     stateRevision: getStateRevision(),
     ledgerEpoch: getLedgerEpoch(),
     tradingMode: getTradingMode(),
     liveFeedActive: marketFeed.isLiveFeedActive(),
     liveExecutionEnabled: isLiveExecutionEnabled(),
-    authEnforced: isAuthEnforced(hasClaimedAuthCredential),
+    authEnforced,
+    authenticated: auth.authenticated,
     emergencyStop: getEmergencyStopState(),
     wsSupported: !isVercelRuntime,
     feedAgeMs: Number.isFinite(marketFeed.getFeedAgeMs()) ? marketFeed.getFeedAgeMs() : null,
@@ -723,8 +860,17 @@ app.get('/api/sync/bootstrap', (_req, res) => {
     totalDirectoryCount: marketFeed.getDirectoryCount(),
     portfolio,
     positions,
+    pnlHistory: getPnlHistory(360),
+    orders: getOrders(50),
+    riskConfig: getRiskConfig(),
+    correlationGuard,
+    agents: getAgents(),
+    agentLogs: getAgentLogs(undefined, 40),
+    signals: getSignals(20),
+    exchanges: buildMergedExchanges(),
+    auditLogs: getAuditLogs(80),
     autoExecutionStatus: buildAutoExecutionStatus(),
-    serverUtc: new Date().toISOString(),
+    serverUtc,
   });
 });
 
@@ -963,6 +1109,19 @@ function directoryEntryToSyntheticTicker(entry: MarketDirectoryEntry, spreadBps:
   };
 }
 
+interface FullMarketScanResultBundle {
+  response: FullMarketScanResponse;
+  bestRaw?: { ticker: MarketTicker; signal: TradingSignal };
+  rankedRaw?: Array<{ opp: FullMarketOpportunity; ticker: MarketTicker; signal: TradingSignal }>;
+}
+
+const fullMarketScanCache = new Map<
+  string,
+  { expiresAtMs: number; data: FullMarketScanResultBundle }
+>();
+const inFlightFullMarketScans = new Map<string, Promise<FullMarketScanResultBundle>>();
+const MAX_FULL_SCAN_CACHE_ENTRIES = 24;
+
 async function runFullMarketAlphaScan(params: {
   scanMode: 'FAST' | 'DEEP';
   marketType?: MarketType | 'ALL';
@@ -973,11 +1132,76 @@ async function runFullMarketAlphaScan(params: {
   assetUniverse?: ScannerAssetUniverse;
   onlyApproved?: boolean;
   limit?: number;
-}): Promise<{
-  response: FullMarketScanResponse;
-  bestRaw?: { ticker: MarketTicker; signal: TradingSignal };
-  rankedRaw?: Array<{ opp: FullMarketOpportunity; ticker: MarketTicker; signal: TradingSignal }>;
-}> {
+  forceRefresh?: boolean;
+}): Promise<FullMarketScanResultBundle> {
+  const marketType = params.marketType ?? 'ALL';
+  const exchange = params.exchange ?? 'ALL';
+  const minVolumeUsd = Number.isFinite(params.minVolumeUsd) ? Math.max(0, Number(params.minVolumeUsd)) : 1_000_000;
+  const strategyFocus = params.strategyFocus ?? 'HIGH_PROFIT_ALPHA';
+  const direction = params.direction ?? 'ALL';
+  const assetUniverse: ScannerAssetUniverse = params.assetUniverse === 'ALL' ? 'ALL' : 'CRYPTO';
+  const onlyApproved = Boolean(params.onlyApproved);
+  const requestedLimit = Math.min(40, Math.max(6, params.limit ?? (params.scanMode === 'DEEP' ? 24 : 24)));
+  const cacheKey = `${params.scanMode}|${marketType}|${exchange}|${minVolumeUsd}|${strategyFocus}|${direction}|${assetUniverse}|${onlyApproved}|${requestedLimit}|rev:${getStateRevision()}|mode:${getTradingMode()}`;
+
+  const now = Date.now();
+  if (!params.forceRefresh) {
+    const cached = fullMarketScanCache.get(cacheKey);
+    if (cached && cached.expiresAtMs > now) {
+      return cached.data;
+    }
+    const active = inFlightFullMarketScans.get(cacheKey);
+    if (active) {
+      return active;
+    }
+  }
+
+  const execPromise = runFullMarketAlphaScanUncached({
+    scanMode: params.scanMode,
+    marketType,
+    exchange,
+    minVolumeUsd,
+    strategyFocus,
+    direction,
+    assetUniverse,
+    onlyApproved,
+    requestedLimit,
+  }).then((result) => {
+    const ttlMs = params.scanMode === 'FAST' ? 8_000 : 25_000;
+    if (fullMarketScanCache.has(cacheKey)) {
+      fullMarketScanCache.delete(cacheKey);
+    }
+    fullMarketScanCache.set(cacheKey, {
+      expiresAtMs: Date.now() + ttlMs,
+      data: result,
+    });
+    while (fullMarketScanCache.size > MAX_FULL_SCAN_CACHE_ENTRIES) {
+      const oldest = fullMarketScanCache.keys().next().value;
+      if (oldest === undefined) break;
+      fullMarketScanCache.delete(oldest);
+    }
+    return result;
+  });
+
+  inFlightFullMarketScans.set(cacheKey, execPromise);
+  try {
+    return await execPromise;
+  } finally {
+    inFlightFullMarketScans.delete(cacheKey);
+  }
+}
+
+async function runFullMarketAlphaScanUncached(params: {
+  scanMode: 'FAST' | 'DEEP';
+  marketType: MarketType | 'ALL';
+  exchange: string;
+  minVolumeUsd: number;
+  strategyFocus: ScannerStrategyFocus;
+  direction: OrderSide | 'ALL';
+  assetUniverse: ScannerAssetUniverse;
+  onlyApproved: boolean;
+  requestedLimit: number;
+}): Promise<FullMarketScanResultBundle> {
   const t0 = Date.now();
   let directory = marketFeed.getMarketDirectory();
   if (directory.length === 0) {
@@ -1019,14 +1243,16 @@ async function runFullMarketAlphaScan(params: {
       }));
   }
 
-  const marketType = params.marketType ?? 'ALL';
-  const exchange = params.exchange ?? 'ALL';
-  const minVolumeUsd = Number.isFinite(params.minVolumeUsd) ? Math.max(0, Number(params.minVolumeUsd)) : 1_000_000;
-  const strategyFocus = params.strategyFocus ?? 'HIGH_PROFIT_ALPHA';
-  const direction = params.direction ?? 'ALL';
-  const assetUniverse: ScannerAssetUniverse = params.assetUniverse === 'ALL' ? 'ALL' : 'CRYPTO';
-  const onlyApproved = Boolean(params.onlyApproved);
-  const requestedLimit = Math.min(40, Math.max(6, params.limit ?? (params.scanMode === 'DEEP' ? 18 : 20)));
+  const {
+    marketType,
+    exchange,
+    minVolumeUsd,
+    strategyFocus,
+    direction,
+    assetUniverse,
+    onlyApproved,
+    requestedLimit,
+  } = params;
 
   const breadth = computeMarketBreadth(directory);
   const stage1 = preScreenMarketDirectory(directory, {
@@ -1284,6 +1510,36 @@ async function runFullMarketAlphaScan(params: {
           });
 
           if (sig15m.state === 'APPROVED' && sig15m.direction !== 'NO_TRADE') {
+            let bt15m = null;
+            if (res15m.candles.length >= 45) {
+              try {
+                bt15m = runBacktest(
+                  live15m,
+                  {
+                    symbol: item.ticker.symbol,
+                    timeframe: '15m',
+                    strategyId: 'ADAPTIVE_CONFLUENCE_ALPHA',
+                    marketType: item.ticker.marketType,
+                    initialCapitalUsd: 10_000,
+                    riskPerTradePct: riskConfig.riskPerTradePct,
+                    leverage:
+                      item.ticker.marketType === 'SPOT'
+                        ? 1
+                        : Math.min(riskConfig.defaultLeverage, item.ticker.maxLeverage),
+                    feeRateBps: 5,
+                    slippageBps: 3,
+                    fundingRatePer8hPct: item.ticker.marketType === 'PERPETUAL' ? 0.01 : 0,
+                    stopLossAtrMult: 1.55,
+                    takeProfitAtrMult: 2.6,
+                    monteCarloRuns: 20,
+                    useTrailingProfitLock: true,
+                  },
+                  `${item.ticker.exchange} 15m Live`,
+                );
+              } catch {
+                bt15m = null;
+              }
+            }
             const tacticalSignal: TradingSignal = {
               ...sig15m,
               timeHorizon: '15m + 1H HTF',
@@ -1291,16 +1547,16 @@ async function runFullMarketAlphaScan(params: {
             const tacticalOpp = buildDeepVerifiedOpportunity({
               stage1: item.cand,
               signal: tacticalSignal,
-              backtest: null,
+              backtest: bt15m,
               liveTicker: item.ticker,
             });
             item.signal = tacticalSignal;
             item.opp = {
               ...tacticalOpp,
-              backtestWinRatePct: item.opp.backtestWinRatePct,
-              backtestProfitFactor: item.opp.backtestProfitFactor,
-              backtestReturnPct: item.opp.backtestReturnPct,
-              backtestTradesCount: item.opp.backtestTradesCount,
+              backtestWinRatePct: bt15m ? tacticalOpp.backtestWinRatePct : item.opp.backtestWinRatePct,
+              backtestProfitFactor: bt15m ? tacticalOpp.backtestProfitFactor : item.opp.backtestProfitFactor,
+              backtestReturnPct: bt15m ? tacticalOpp.backtestReturnPct : item.opp.backtestReturnPct,
+              backtestTradesCount: bt15m ? tacticalOpp.backtestTradesCount : item.opp.backtestTradesCount,
               reasoningSummary: `[15m+1H] ${sig15m.reasoningSummary}`,
             };
           }
@@ -1412,7 +1668,8 @@ app.post('/api/market/scan', async (req, res) => {
     const assetUniverse: ScannerAssetUniverse =
       String(req.body?.assetUniverse || 'CRYPTO').toUpperCase() === 'ALL' ? 'ALL' : 'CRYPTO';
     const onlyApproved = Boolean(req.body?.onlyApproved);
-    const limit = Number(req.body?.limit ?? (scanMode === 'DEEP' ? 18 : 24));
+    const limit = Number(req.body?.limit ?? (scanMode === 'DEEP' ? 24 : 24));
+    const forceRefresh = Boolean(req.body?.force);
 
     const { response } = await runFullMarketAlphaScan({
       scanMode,
@@ -1424,6 +1681,7 @@ app.post('/api/market/scan', async (req, res) => {
       assetUniverse,
       onlyApproved,
       limit,
+      forceRefresh,
     });
 
     if (scanMode === 'DEEP') {
@@ -2453,7 +2711,7 @@ async function runAutonomousExecutionCycle(
   return buildAutoExecutionStatus();
 }
 
-app.get('/api/auto-trade/status', (_req, res) => {
+app.get('/api/auto-trade/status', requireTrader, (_req, res) => {
   res.json({ ...buildAutoExecutionStatus(), stateRevision: getStateRevision(), ledgerEpoch: getLedgerEpoch() });
 });
 
@@ -3981,7 +4239,7 @@ function buildMergedExchanges() {
   });
 }
 
-app.get('/api/exchanges', (_req, res) => {
+app.get('/api/exchanges', requireTrader, (_req, res) => {
   res.json({ exchanges: buildMergedExchanges() });
 });
 

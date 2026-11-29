@@ -398,3 +398,96 @@ test('External PostgreSQL & Redis live adapter status reflects honest unprovisio
   assert.equal(rlStatus.redisConfigured, false);
   assert.equal(rlStatus.store.backendName, 'in_memory');
 });
+
+test('Sensitive read routes enforce TRADER auth, bootstrap redacts unauthenticated state, and Cache-Control separates public vs private routes', async () => {
+  process.env.OMNISENT_ADMIN_TOKEN = 'admin-token-read-audit';
+  process.env.OMNISENT_TRADER_TOKEN = 'trader-token-read-audit';
+
+  try {
+    // Public market routes return public CDN SWR Cache-Control
+    const mktRes = await fetch(`${baseUrl}/api/market/tickers`);
+    assert.equal(mktRes.status, 200);
+    const mktCc = mktRes.headers.get('cache-control') || '';
+    assert.ok(mktCc.includes('public'));
+    assert.ok(mktCc.includes('s-maxage=5'));
+
+    // Private read endpoints return 401 when auth is enforced and caller is unauthenticated
+    for (const privPath of [
+      '/api/portfolio',
+      '/api/exchanges',
+      '/api/audit-logs',
+      '/api/auto-trade/status',
+    ]) {
+      const unauthRes = await fetch(`${baseUrl}${privPath}`);
+      assert.equal(unauthRes.status, 401, `Expected 401 for unauthenticated ${privPath}`);
+    }
+
+    // Bootstrap unauthenticated omits private portfolio/orders/exchanges/auditLogs and sends private no-store
+    const unauthBoot = await fetch(`${baseUrl}/api/sync/bootstrap?full=1`);
+    assert.equal(unauthBoot.status, 200);
+    const bootCc = unauthBoot.headers.get('cache-control') || '';
+    assert.ok(bootCc.includes('private'));
+    assert.ok(bootCc.includes('no-store'));
+    const unauthBootJson = (await unauthBoot.json()) as {
+      authenticated: boolean;
+      portfolio: unknown;
+      exchanges?: unknown;
+      auditLogs?: unknown;
+      tickers: unknown[];
+    };
+    assert.equal(unauthBootJson.authenticated, false);
+    assert.equal(unauthBootJson.portfolio, null);
+    assert.equal(unauthBootJson.exchanges, undefined);
+    assert.equal(unauthBootJson.auditLogs, undefined);
+    assert.ok(Array.isArray(unauthBootJson.tickers));
+
+    // Authenticated TRADER gets 200 on sensitive read endpoints & hydrated bootstrap?full=1
+    const traderBoot = await fetch(`${baseUrl}/api/sync/bootstrap?full=1`, {
+      headers: { Authorization: 'Bearer trader-token-read-audit' },
+    });
+    assert.equal(traderBoot.status, 200);
+    const traderBootJson = (await traderBoot.json()) as {
+      authenticated: boolean;
+      portfolio: { initialEquityUsd: number } | null;
+      exchanges: unknown[];
+      riskConfig: unknown;
+    };
+    assert.equal(traderBootJson.authenticated, true);
+    assert.ok(traderBootJson.portfolio && traderBootJson.portfolio.initialEquityUsd > 0);
+    assert.ok(Array.isArray(traderBootJson.exchanges));
+    assert.ok(traderBootJson.riskConfig);
+
+    const traderEx = await fetch(`${baseUrl}/api/exchanges`, {
+      headers: { Authorization: 'Bearer trader-token-read-audit' },
+    });
+    assert.equal(traderEx.status, 200);
+  } finally {
+    delete process.env.OMNISENT_ADMIN_TOKEN;
+    delete process.env.OMNISENT_TRADER_TOKEN;
+  }
+});
+
+test('openDatabaseWithRecovery recovers cleanly from corrupt SQLite headers and orphaned WAL sidecars', () => {
+  const recDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnisent-db-recovery-'));
+  const targetDb = path.join(recDir, 'broken.db');
+  try {
+    // Case 1: Orphaned WAL without primary DB
+    fs.writeFileSync(`${targetDb}-wal`, Buffer.from('corrupted-orphan-wal-frame-data'));
+    fs.writeFileSync(`${targetDb}-shm`, Buffer.from('corrupted-orphan-shm'));
+    const db1 = dbModule.openDatabaseWithRecovery(targetDb);
+    const check1 = db1.prepare('PRAGMA quick_check;').get() as { quick_check?: string };
+    assert.equal(check1.quick_check, 'ok');
+    db1.close();
+
+    // Case 2: Non-database garbage bytes in main file + WAL
+    fs.writeFileSync(targetDb, Buffer.from('this-is-definitely-not-a-sqlite-database-header'));
+    fs.writeFileSync(`${targetDb}-wal`, Buffer.from('garbage-wal-bytes'));
+    const db2 = dbModule.openDatabaseWithRecovery(targetDb);
+    db2.exec('CREATE TABLE IF NOT EXISTS probe (id INTEGER PRIMARY KEY);');
+    const check2 = db2.prepare('PRAGMA quick_check;').get() as { quick_check?: string };
+    assert.equal(check2.quick_check, 'ok');
+    db2.close();
+  } finally {
+    fs.rmSync(recDir, { recursive: true, force: true });
+  }
+});

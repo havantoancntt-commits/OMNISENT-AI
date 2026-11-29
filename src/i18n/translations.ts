@@ -77,7 +77,6 @@ const vi = {
   'app.room3d.title': 'Phòng Trading 3D — Hội Đồng Robot Phản Biện',
   'app.room3d.subtitle':
     '19 nhân viên robot tranh luận đa chiều quanh bàn hologram 3D, hiển thị tín hiệu đã kiểm duyệt Risk Engine.',
-  'app.room3d.selectAria': 'Chọn cặp hiển thị phòng trading 3D',
   'app.drawer.title': 'Công cụ & Bảo mật',
   'app.drawer.closeAria': 'Đóng menu',
   'app.error.updateSlTpFailed': 'Không thể cập nhật SL/TP.',
@@ -993,7 +992,6 @@ const en: Record<keyof typeof vi, string> = {
   'app.room3d.title': '3D Trading Floor — Multi-Agent Investment Council',
   'app.room3d.subtitle':
     '19 specialized autonomous agents debating across the 3D holographic desk under deterministic Risk Engine governance.',
-  'app.room3d.selectAria': 'Select pair for 3D Trading Floor',
   'app.drawer.title': 'Tools & Security',
   'app.drawer.closeAria': 'Close menu',
   'app.error.updateSlTpFailed': 'Unable to update SL/TP levels.',

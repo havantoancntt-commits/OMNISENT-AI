@@ -110,9 +110,15 @@ export const FullMarketRadar: React.FC<FullMarketRadarProps> = ({
   const [activatingKey, setActivatingKey] = useState<string | null>(null);
   const scanSeqRef = useRef(0);
   const deepInFlightRef = useRef(false);
+  const scanResultRef = useRef<FullMarketScanResponse | null>(externalScanResult);
+
+  useEffect(() => {
+    scanResultRef.current = scanResult;
+  }, [scanResult]);
 
   useEffect(() => {
     if (externalScanResult) {
+      scanResultRef.current = externalScanResult;
       setScanResult(externalScanResult);
     }
   }, [externalScanResult]);
@@ -187,13 +193,14 @@ export const FullMarketRadar: React.FC<FullMarketRadarProps> = ({
         if (!res.ok) return;
         const data = (await res.json()) as FullMarketScanResponse;
         if (!cancelled && reqId === scanSeqRef.current && !deepInFlightRef.current) {
-          setScanResult((prev) => {
-            if (prev?.scanMode === 'DEEP' && prev.filters?.assetUniverse === assetUniverse) {
-              return prev;
-            }
+          const prev = scanResultRef.current;
+          const keepExistingDeep =
+            prev?.scanMode === 'DEEP' && prev.filters?.assetUniverse === assetUniverse;
+          if (!keepExistingDeep) {
+            scanResultRef.current = data;
+            setScanResult(data);
             onScanComplete?.(data);
-            return data;
-          });
+          }
         }
       } catch {
         // non-fatal background sync

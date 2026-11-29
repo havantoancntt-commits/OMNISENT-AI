@@ -1,6 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Activity,
   Box,
   Cpu,
   FlaskConical,
@@ -50,16 +49,10 @@ import type {
 } from './engine/types';
 import { appendPnlPoint } from './engine/pnlHistory';
 import {
-  dedupeTickersByPair,
   findMatchingSignal,
   findMatchingTicker,
-  parsePairSelection,
-  serializePairSelection,
 } from './engine/pairSelection';
-import { AgentControlCenter } from './components/AgentControlCenter';
 import { CommandCenter } from './components/CommandCenter';
-import { ExchangeSecurityHub } from './components/ExchangeSecurityHub';
-import { MarketScanner } from './components/MarketScanner';
 import { usePWA } from './pwa/PWAContext';
 import {
   PWA_DATA_SNAPSHOT_STORAGE_KEY,
@@ -81,14 +74,30 @@ import {
   PWAInstallModal,
   PWASmartBanner,
 } from './components/PWAControls';
-import { PortfolioRisk } from './components/PortfolioRisk';
-import { QuantLab } from './components/QuantLab';
 import {
   SmartRunControl,
   type SmartRunMode,
   type SmartRunSummary,
 } from './components/SmartRunControl';
-import { Workspace3D } from './components/Workspace3D';
+
+const Workspace3D = React.lazy(() =>
+  import('./components/Workspace3D').then((m) => ({ default: m.Workspace3D })),
+);
+const MarketScanner = React.lazy(() =>
+  import('./components/MarketScanner').then((m) => ({ default: m.MarketScanner })),
+);
+const AgentControlCenter = React.lazy(() =>
+  import('./components/AgentControlCenter').then((m) => ({ default: m.AgentControlCenter })),
+);
+const QuantLab = React.lazy(() =>
+  import('./components/QuantLab').then((m) => ({ default: m.QuantLab })),
+);
+const PortfolioRisk = React.lazy(() =>
+  import('./components/PortfolioRisk').then((m) => ({ default: m.PortfolioRisk })),
+);
+const ExchangeSecurityHub = React.lazy(() =>
+  import('./components/ExchangeSecurityHub').then((m) => ({ default: m.ExchangeSecurityHub })),
+);
 
 type NavTab =
   | 'command'
@@ -408,86 +417,68 @@ export default function App() {
   const fetchAllState = useCallback(async () => {
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
     try {
-      const noStoreInit: RequestInit = { cache: 'no-store' };
-      const [mktRes, portRes, agRes, sigRes, exRes, audRes, autoRes] = await Promise.all([
-        apiFetch('/api/market/tickers', noStoreInit),
-        apiFetch('/api/portfolio', noStoreInit),
-        apiFetch('/api/agents', noStoreInit),
-        apiFetch('/api/signals', noStoreInit),
-        apiFetch('/api/exchanges', noStoreInit),
-        apiFetch('/api/audit-logs', noStoreInit),
-        apiFetch('/api/auto-trade/status', noStoreInit),
-      ]);
-
-      let incomingTickers: MarketTicker[] | undefined;
-      let latestUtc = '';
-      let incomingPortfolio: PortfolioSummary | undefined;
-      let incomingPositions: Position[] | undefined;
-      let incomingRevision: number | null = null;
-      let incomingEpoch: string | null = null;
-      let latestMode: TradingMode | null = null;
-
-      if (mktRes.ok) {
-        const mkt = await mktRes.json();
-        const parsedTickers: MarketTicker[] = Array.isArray(mkt.tickers) ? mkt.tickers : [];
-        incomingTickers = parsedTickers;
-        latestUtc = mkt.serverUtc ?? '';
-        const mergedTickers = mergeTickerFeedSnapshots(tickersRef.current, parsedTickers);
-        setLiveFeedActive(Boolean(mkt.liveFeedActive) || hasAnyLiveTickerPrice(mergedTickers));
-        if (latestUtc) setServerUtc(latestUtc);
+      const res = await apiFetch('/api/sync/bootstrap?full=1', { cache: 'no-store' });
+      if (!res.ok) {
+        reportDataSync({
+          transport: navigator.onLine ? 'SYNCING' : 'OFFLINE_CACHED',
+        });
+        return;
       }
-      if (portRes.ok) {
-        const pt = await portRes.json();
-        if (typeof pt.stateRevision === 'number') {
-          incomingRevision = pt.stateRevision;
-        }
-        if (typeof pt.ledgerEpoch === 'string') {
-          incomingEpoch = pt.ledgerEpoch;
-        }
-        if (pt.portfolio) {
-          incomingPortfolio = pt.portfolio as PortfolioSummary;
-          latestMode = pt.portfolio.mode;
-        }
-        if (Array.isArray(pt.positions)) {
-          incomingPositions = pt.positions as Position[];
-        }
-        if (Array.isArray(pt.pnlHistory)) setPnlHistory(pt.pnlHistory);
-        setOrders(pt.orders ?? []);
-        if (pt.riskConfig) setRiskConfig(pt.riskConfig);
-        if (pt.correlationGuard) setCorrelationGuard(pt.correlationGuard);
+      const data = await res.json();
+      if (typeof data.wsSupported === 'boolean') {
+        wsSupportedRef.current = data.wsSupported;
       }
+
+      const parsedTickers: MarketTicker[] | undefined = Array.isArray(data.tickers)
+        ? (data.tickers as MarketTicker[])
+        : undefined;
+      const latestUtc = typeof data.serverUtc === 'string' ? data.serverUtc : '';
+      const mergedTickers = parsedTickers
+        ? mergeTickerFeedSnapshots(tickersRef.current, parsedTickers)
+        : tickersRef.current;
+
+      if (typeof data.liveFeedActive === 'boolean' || parsedTickers) {
+        setLiveFeedActive(Boolean(data.liveFeedActive) || hasAnyLiveTickerPrice(mergedTickers));
+      }
+      if (latestUtc) setServerUtc(latestUtc);
+
+      const incomingRevision =
+        typeof data.stateRevision === 'number' ? data.stateRevision : null;
+      const incomingEpoch =
+        typeof data.ledgerEpoch === 'string' ? data.ledgerEpoch : null;
+      const hasPrivatePortfolio = Boolean(data.portfolio);
+      const incomingPortfolio = hasPrivatePortfolio
+        ? (data.portfolio as PortfolioSummary)
+        : undefined;
+      const incomingPositions = Array.isArray(data.positions)
+        ? (data.positions as Position[])
+        : undefined;
+      const latestMode = (data.tradingMode ?? incomingPortfolio?.mode ?? null) as TradingMode | null;
+
+      if (Array.isArray(data.pnlHistory)) setPnlHistory(data.pnlHistory);
+      if (Array.isArray(data.orders)) setOrders(data.orders);
+      if (data.riskConfig) setRiskConfig(data.riskConfig);
+      if (data.correlationGuard) setCorrelationGuard(data.correlationGuard);
 
       const reconciled = reconcileMarketPortfolioPositions({
-        incomingTickers,
+        incomingTickers: parsedTickers,
         incomingPortfolio,
         incomingPositions,
         incomingRevision,
         incomingEpoch,
-        forceAuthoritative: portRes.ok,
+        forceAuthoritative: hasPrivatePortfolio,
       });
       if (latestMode && reconciled.acceptedStructuralState) {
         setTradingMode(latestMode);
       }
 
-      if (agRes.ok) {
-        const ag = await agRes.json();
-        setAgents(ag.agents ?? []);
-        setAgentLogs(ag.logs ?? []);
-      }
-      if (sigRes.ok) {
-        const sig = await sigRes.json();
-        setSignals(sig.signals ?? []);
-      }
-      if (exRes.ok) {
-        const ex = await exRes.json();
-        setExchanges(ex.exchanges ?? []);
-      }
-      if (audRes.ok) {
-        const aud = await audRes.json();
-        setAuditLogs(aud.logs ?? []);
-      }
-      if (autoRes.ok) {
-        const autoData = (await autoRes.json()) as AutoExecutionEngineStatus;
+      if (Array.isArray(data.agents)) setAgents(data.agents);
+      if (Array.isArray(data.agentLogs)) setAgentLogs(data.agentLogs);
+      if (Array.isArray(data.signals)) setSignals(data.signals);
+      if (Array.isArray(data.exchanges)) setExchanges(data.exchanges);
+      if (Array.isArray(data.auditLogs)) setAuditLogs(data.auditLogs);
+      if (data.autoExecutionStatus && reconciled.acceptedStructuralState) {
+        const autoData = data.autoExecutionStatus as AutoExecutionEngineStatus;
         autoExecutionStatusRef.current = autoData;
         setAutoExecutionStatus(autoData);
       }
@@ -496,13 +487,12 @@ export default function App() {
         1,
         Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0),
       );
-      if (mktRes.ok || portRes.ok) {
-        reportDataSync({
-          transport: 'HTTP_FAST',
-          syncedAtMs: Date.now(),
-          latencyMs,
-        });
-      }
+      reportDataSync({
+        transport: 'HTTP_FAST',
+        syncedAtMs: Date.now(),
+        latencyMs,
+      });
+
       if (reconciled.tickers.length > 0 && reconciled.portfolio) {
         persistTelemetrySnapshotThrottled({
           stateRevision: lastKnownRevisionRef.current,
@@ -512,7 +502,7 @@ export default function App() {
           tickers: reconciled.tickers,
           portfolio: reconciled.portfolio,
           positions: reconciled.positions,
-          force: portRes.ok,
+          force: hasPrivatePortfolio,
         });
       }
     } catch {
@@ -1151,7 +1141,6 @@ export default function App() {
         rawSelectedTicker ??
         null;
   const selectedSignal = findMatchingSignal(signals, selectedTicker);
-  const uniquePairTickers = dedupeTickersByPair(tickers);
 
   const handleSelectSymbol = (
     symbol: string,
@@ -1934,9 +1923,16 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'workspace3d' && (
-            <div className="space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
+          <Suspense
+            fallback={
+              <div
+                aria-busy="true"
+                className="min-h-[360px] rounded-xl border border-slate-800/80 bg-[#0E1522] p-6 animate-pulse"
+              />
+            }
+          >
+            {activeTab === 'workspace3d' && (
+              <div className="space-y-4">
                 <div>
                   <h1 className="font-display text-lg font-semibold text-slate-50 sm:text-xl">
                     {t('app.room3d.title')}
@@ -1945,139 +1941,111 @@ export default function App() {
                     {t('app.room3d.subtitle')}
                   </p>
                 </div>
-                <div className="flex items-center gap-2">
-                  <select
-                    value={
-                      selectedTicker
-                        ? serializePairSelection(selectedTicker)
-                        : serializePairSelection({
-                            symbol: selectedSymbol,
-                            marketType: selectedMarketType,
-                            exchange: selectedExchange,
-                          })
-                    }
-                    onChange={(e) => {
-                      const parsed = parsePairSelection(e.target.value);
-                      if (parsed) handleSelectSymbol(parsed.symbol, parsed.marketType, parsed.exchange);
-                    }}
-                    aria-label={t('app.room3d.selectAria')}
-                    className="min-h-[42px] rounded-lg border border-slate-800 bg-[#0E1522] px-3 text-xs text-slate-100"
-                  >
-                    {uniquePairTickers.map((tk) => {
-                      const val = serializePairSelection(tk);
-                      return (
-                        <option key={val} value={val}>
-                          {tk.symbol} · {tk.marketType} · {tk.exchange}
-                        </option>
-                      );
-                    })}
-                  </select>
-                </div>
+                <Workspace3D
+                  agents={agents}
+                  selectedTicker={selectedTicker}
+                  orderBook={orderBook}
+                  portfolio={portfolio}
+                  tradingMode={tradingMode}
+                  latestSignal={selectedSignal}
+                  openPositionsCount={positions.length}
+                  debateRunning={pipelineLoading}
+                  onRunDebate={() =>
+                    selectedTicker &&
+                    handleRunPipeline(
+                      selectedTicker.symbol,
+                      selectedTicker.marketType,
+                      selectedTicker.exchange,
+                    )
+                  }
+                />
               </div>
-              <Workspace3D
-                agents={agents}
+            )}
+
+            {activeTab === 'scanner' && (
+              <MarketScanner
+                tickers={tickers}
                 selectedTicker={selectedTicker}
                 orderBook={orderBook}
-                portfolio={portfolio}
+                positions={positions}
+                riskConfig={riskConfig}
                 tradingMode={tradingMode}
                 latestSignal={selectedSignal}
-                openPositionsCount={positions.length}
-                debateRunning={pipelineLoading}
-                onRunDebate={() =>
-                  selectedTicker &&
-                  handleRunPipeline(
-                    selectedTicker.symbol,
-                    selectedTicker.marketType,
-                    selectedTicker.exchange,
-                  )
-                }
+                externalScanResult={fullMarketScan}
+                onScanComplete={setFullMarketScan}
+                onSelectSymbol={handleSelectSymbol}
+                onSelectRemotePair={handleSelectRemotePair}
+                onRunPipeline={handleRunPipeline}
+                pipelineLoading={pipelineLoading}
+                onOrderPlaced={async () => {
+                  await fetchAllState();
+                  broadcastSyncEvent('DATA_MUTATED');
+                }}
+                onClosePosition={handleClosePosition}
+                onUpdateSlTp={handleUpdatePositionSlTp}
               />
-            </div>
-          )}
+            )}
 
-          {activeTab === 'scanner' && (
-            <MarketScanner
-              tickers={tickers}
-              selectedTicker={selectedTicker}
-              orderBook={orderBook}
-              positions={positions}
-              riskConfig={riskConfig}
-              tradingMode={tradingMode}
-              latestSignal={selectedSignal}
-              externalScanResult={fullMarketScan}
-              onScanComplete={setFullMarketScan}
-              onSelectSymbol={handleSelectSymbol}
-              onSelectRemotePair={handleSelectRemotePair}
-              onRunPipeline={handleRunPipeline}
-              pipelineLoading={pipelineLoading}
-              onOrderPlaced={async () => {
-                await fetchAllState();
-                broadcastSyncEvent('DATA_MUTATED');
-              }}
-              onClosePosition={handleClosePosition}
-              onUpdateSlTp={handleUpdatePositionSlTp}
-            />
-          )}
+            {activeTab === 'agents' && (
+              <AgentControlCenter
+                agents={agents}
+                agentLogs={agentLogs}
+                tickers={tickers}
+                selectedTicker={selectedTicker}
+                selectedSignal={selectedSignal}
+                signals={signals}
+                onSelectSymbol={handleSelectSymbol}
+                onAgentAction={handleAgentAction}
+                onRunPipeline={handleRunPipeline}
+                onRefreshState={fetchAllState}
+                pipelineLoading={pipelineLoading}
+              />
+            )}
 
-          {activeTab === 'agents' && (
-            <AgentControlCenter
-              agents={agents}
-              agentLogs={agentLogs}
-              tickers={tickers}
-              selectedTicker={selectedTicker}
-              selectedSignal={selectedSignal}
-              signals={signals}
-              onSelectSymbol={handleSelectSymbol}
-              onAgentAction={handleAgentAction}
-              onRunPipeline={handleRunPipeline}
-              onRefreshState={fetchAllState}
-              pipelineLoading={pipelineLoading}
-            />
-          )}
+            {activeTab === 'quant' && (
+              <QuantLab
+                tickers={tickers}
+                selectedTicker={selectedTicker}
+                onSelectSymbol={handleSelectSymbol}
+                onSelectRemotePair={handleSelectRemotePair}
+              />
+            )}
 
-          {activeTab === 'quant' && (
-            <QuantLab
-              tickers={tickers}
-              selectedTicker={selectedTicker}
-              onSelectSymbol={handleSelectSymbol}
-              onSelectRemotePair={handleSelectRemotePair}
-            />
-          )}
+            {activeTab === 'portfolio' && (
+              <PortfolioRisk
+                portfolio={portfolio}
+                positions={positions}
+                pnlHistory={pnlHistory}
+                orders={orders}
+                riskConfig={riskConfig}
+                correlationGuard={correlationGuard}
+                tradingMode={tradingMode}
+                onClosePosition={handleClosePosition}
+                onUpdateSlTp={handleUpdatePositionSlTp}
+                onInspectSymbol={(sym, mkt, ex) => {
+                  handleSelectSymbol(sym, mkt, ex);
+                  setActiveTab('scanner');
+                }}
+                onSaveRiskConfig={handleSaveRiskConfig}
+                onChangeMode={handleChangeMode}
+                onEmergencyStop={handleEmergencyStop}
+                autoExecutionStatus={autoExecutionStatus}
+                onUpdateAutoConfig={handleUpdateAutoConfig}
+                onRunAutoCycle={handleRunAutoCycle}
+                onApproveAutoProposal={handleApproveAutoProposal}
+                onRejectAutoProposal={handleRejectAutoProposal}
+              />
+            )}
 
-          {activeTab === 'portfolio' && (
-            <PortfolioRisk
-              portfolio={portfolio}
-              positions={positions}
-              pnlHistory={pnlHistory}
-              orders={orders}
-              riskConfig={riskConfig}
-              correlationGuard={correlationGuard}
-              tradingMode={tradingMode}
-              onClosePosition={handleClosePosition}
-              onUpdateSlTp={handleUpdatePositionSlTp}
-              onInspectSymbol={(sym, mkt, ex) => {
-                handleSelectSymbol(sym, mkt, ex);
-                setActiveTab('scanner');
-              }}
-              onSaveRiskConfig={handleSaveRiskConfig}
-              onChangeMode={handleChangeMode}
-              onEmergencyStop={handleEmergencyStop}
-              autoExecutionStatus={autoExecutionStatus}
-              onUpdateAutoConfig={handleUpdateAutoConfig}
-              onRunAutoCycle={handleRunAutoCycle}
-              onApproveAutoProposal={handleApproveAutoProposal}
-              onRejectAutoProposal={handleRejectAutoProposal}
-            />
-          )}
-
-          {activeTab === 'exchanges' && (
-            <ExchangeSecurityHub
-              exchanges={exchanges}
-              auditLogs={auditLogs}
-              liveFeedActive={liveFeedActive}
-              onRefreshExchanges={fetchAllState}
-            />
-          )}
+            {activeTab === 'exchanges' && (
+              <ExchangeSecurityHub
+                exchanges={exchanges}
+                auditLogs={auditLogs}
+                liveFeedActive={liveFeedActive}
+                onRefreshExchanges={fetchAllState}
+              />
+            )}
+          </Suspense>
         </main>
       </div>
 

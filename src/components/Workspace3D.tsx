@@ -274,11 +274,13 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
     if (!container) return;
 
     const isSoftwareGl = detectSoftwareGl();
+    const isMobileViewport = typeof window !== 'undefined' && window.innerWidth < 768;
+    const isLowPowerMode = isSoftwareGl || isMobileViewport;
     let renderer: THREE.WebGLRenderer;
     try {
       renderer = new THREE.WebGLRenderer({
-        antialias: !isSoftwareGl,
-        powerPreference: 'high-performance',
+        antialias: !isLowPowerMode,
+        powerPreference: isMobileViewport ? 'low-power' : 'high-performance',
       });
     } catch {
       setWebglUnavailable(true);
@@ -288,8 +290,10 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.15;
-    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
-    renderer.shadowMap.enabled = !isSoftwareGl;
+    renderer.setPixelRatio(
+      isSoftwareGl ? 1 : isMobileViewport ? 1 : Math.min(window.devicePixelRatio, 1.5),
+    );
+    renderer.shadowMap.enabled = !isLowPowerMode;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
     const initW = Math.max(container.clientWidth, 320);
@@ -329,7 +333,7 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
 
     const keyLight = new THREE.DirectionalLight(0xfff1e0, 2.1);
     keyLight.position.set(8, 13, 9);
-    if (!isSoftwareGl) {
+    if (!isLowPowerMode) {
       keyLight.castShadow = true;
       keyLight.shadow.mapSize.set(1024, 1024);
       keyLight.shadow.camera.left = -11;
@@ -480,9 +484,21 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
       frameId = window.setTimeout(poll, 6);
     }
 
+    let lastMobileDrawMs = 0;
+    const minFrameIntervalMs = isMobileViewport || compact ? 33 : 0;
+
     const tick = () => {
       if (disposed) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        frameId = window.setTimeout(tick, 450);
+        return;
+      }
       const nowMs = performance.now();
+      if (minFrameIntervalMs > 0 && nowMs - lastMobileDrawMs < minFrameIntervalMs) {
+        frameId = requestAnimationFrame(tick);
+        return;
+      }
+      lastMobileDrawMs = nowMs;
       const dt = Math.min((nowMs - lastMs) / 1000, 0.1);
       lastMs = nowMs;
       const elapsed = (nowMs - startMs) / 1000;

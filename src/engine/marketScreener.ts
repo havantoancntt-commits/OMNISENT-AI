@@ -480,24 +480,34 @@ export function buildDeepVerifiedOpportunity(params: {
   const isApproved = signal.state === 'APPROVED' && signal.direction !== 'NO_TRADE';
   const hasActionableDir = signal.direction !== 'NO_TRADE';
   const htfAligned = htfAlignment === 'ALIGNED_BULL' || htfAlignment === 'ALIGNED_BEAR';
-  const htfPts = htfAligned ? 28 : htfAlignment === 'COUNTER_TREND' ? -22 : 0;
+  const htfPts = htfAligned ? 34 : htfAlignment === 'COUNTER_TREND' ? -28 : 0;
 
-  const btCredibility = btTrades >= 3 ? Math.min(1, btTrades / 5) : 0;
+  const modelWinPct = signal.quantIntel
+    ? Number((signal.quantIntel.kelly.winProbabilityUsed * 100).toFixed(1))
+    : null;
+
+  // Calibrated win-rate edge from both empirical backtest & quant Kelly win probability
+  const btCredibility = btTrades >= 3 ? Math.min(1, btTrades / 6) : btTrades > 0 ? 0.35 : 0;
   const cappedPf = btPf !== null ? Math.min(btPf, 3.5) : 0;
   const btBonus =
-    btTrades >= 3 && btWin !== null && btPf !== null
+    btTrades > 0 && btWin !== null && btPf !== null
       ? btCredibility *
-        ((btWin - 45) * 0.45 + cappedPf * 8 + Math.max(-10, Math.min(18, btRet ?? 0)))
+        ((btWin - 48) * 0.75 + cappedPf * 9.5 + Math.max(-10, Math.min(20, btRet ?? 0)))
+      : 0;
+  const winProbBonus =
+    modelWinPct !== null
+      ? (modelWinPct - 50) * 2.1 + (modelWinPct >= 58 ? 14 : modelWinPct < 45 ? -18 : 0)
       : 0;
 
   const compositeAlphaScore = Number(
     (
-      (isApproved ? 1000 : hasActionableDir ? 320 : 0) +
-      expectedValueR * 75 +
-      confluenceScore * 1.65 +
+      (isApproved ? 1000 : hasActionableDir ? 300 : 0) +
+      expectedValueR * 90 +
+      confluenceScore * 1.7 +
       signal.confidenceScore * 1.45 +
-      stage1.preScreenScore * 0.6 +
+      stage1.preScreenScore * 0.5 +
       htfPts +
+      winProbBonus +
       btBonus
     ).toFixed(1),
   );
@@ -534,9 +544,7 @@ export function buildDeepVerifiedOpportunity(params: {
     qualityTier,
     timeHorizon: signal.timeHorizon,
     stopHuntRiskScore: signal.quantIntel?.liquidationRadar?.stopHuntRiskScore ?? null,
-    winProbabilityPct: signal.quantIntel
-      ? Number((signal.quantIntel.kelly.winProbabilityUsed * 100).toFixed(1))
-      : null,
+    winProbabilityPct: modelWinPct,
     confluenceScore,
     htfAlignment,
     expectedValueR,
@@ -570,13 +578,22 @@ export function rankDeepOpportunities(
     );
   }
 
+  const tierRank = (t?: SignalQualityTier): number =>
+    t === 'INSTITUTIONAL_A_PLUS' ? 3 : t === 'VALIDATED_A' ? 2 : t === 'WATCHLIST_B' ? 1 : 0;
+
   const sorted = [...filtered].sort((a, b) => {
     const aApp = a.signalState === 'APPROVED' && a.direction !== 'NO_TRADE' ? 1 : 0;
     const bApp = b.signalState === 'APPROVED' && b.direction !== 'NO_TRADE' ? 1 : 0;
     if (aApp !== bApp) return bApp - aApp;
-    if (b.compositeAlphaScore !== a.compositeAlphaScore) {
+    const aTier = tierRank(a.qualityTier);
+    const bTier = tierRank(b.qualityTier);
+    if (aApp === 1 && aTier !== bTier) return bTier - aTier;
+    if (Math.abs(b.compositeAlphaScore - a.compositeAlphaScore) > 0.5) {
       return b.compositeAlphaScore - a.compositeAlphaScore;
     }
+    const aWin = a.backtestWinRatePct ?? a.winProbabilityPct ?? 0;
+    const bWin = b.backtestWinRatePct ?? b.winProbabilityPct ?? 0;
+    if (bWin !== aWin) return bWin - aWin;
     if (b.expectedValueR !== a.expectedValueR) {
       return b.expectedValueR - a.expectedValueR;
     }

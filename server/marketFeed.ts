@@ -79,19 +79,66 @@ const MARKET_UNIVERSE: UniversePairConfig[] = [
   { symbol: 'LTC/USD', base: 'LTC', quote: 'USD', exchange: 'Coinbase Advanced', exchangeId: 'coinbase', marketType: 'SPOT', nativeSymbol: 'LTC-USD', maxLeverage: 1 },
 ];
 
+const MAX_CANDLE_CACHE_ENTRIES = 160;
+const MAX_ORDERBOOK_CACHE_ENTRIES = 120;
+const hostCircuitState = new Map<string, { consecutiveFailures: number; openUntilMs: number }>();
+
+function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
+  if (map.has(key)) {
+    map.delete(key);
+  }
+  map.set(key, value);
+  while (map.size > maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
+}
+
 async function fetchJsonWithTimeout<T>(url: string, timeoutMs = 6500): Promise<{ ok: boolean; data: T | null; latencyMs: number }> {
   const t0 = Date.now();
+  let host = '';
+  try {
+    host = new URL(url).hostname;
+  } catch {
+    host = '';
+  }
+  const now = Date.now();
+  const circuit = host ? hostCircuitState.get(host) : undefined;
+  if (circuit && circuit.openUntilMs > now) {
+    return { ok: false, data: null, latencyMs: 1 };
+  }
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, { signal: controller.signal });
     const latencyMs = Date.now() - t0;
     if (!res.ok) {
+      if (host && (res.status === 429 || res.status === 451 || res.status >= 500)) {
+        const nextFails = (circuit?.consecutiveFailures ?? 0) + 1;
+        const threshold = res.status === 451 ? 2 : 4;
+        const cooldownMs = res.status === 451 ? 30_000 : 15_000;
+        hostCircuitState.set(host, {
+          consecutiveFailures: nextFails,
+          openUntilMs: nextFails >= threshold ? Date.now() + cooldownMs : 0,
+        });
+      }
       return { ok: false, data: null, latencyMs };
+    }
+    if (host && circuit) {
+      hostCircuitState.delete(host);
     }
     const data = (await res.json()) as T;
     return { ok: true, data, latencyMs };
   } catch {
+    if (host) {
+      const nextFails = (circuit?.consecutiveFailures ?? 0) + 1;
+      hostCircuitState.set(host, {
+        consecutiveFailures: nextFails,
+        openUntilMs: nextFails >= 4 ? Date.now() + 15_000 : 0,
+      });
+    }
     return { ok: false, data: null, latencyMs: Date.now() - t0 };
   } finally {
     clearTimeout(timer);
@@ -155,7 +202,12 @@ export class MarketFeedManager {
     string,
     { candles: Candle[]; fetchedAt: number; status: DataSourceStatus; source: string }
   >();
+  private inFlightCandles = new Map<
+    string,
+    Promise<{ candles: Candle[]; status: DataSourceStatus; source: string }>
+  >();
   private orderBookCache = new Map<string, { book: OrderBookSnapshot; fetchedAt: number }>();
+  private inFlightOrderBooks = new Map<string, Promise<OrderBookSnapshot>>();
   private coinbaseStatsCache = new Map<string, { open: string; high: string; low: string; last: string; volume: string; fetchedAt: number }>();
   private exchangeTelemetry = new Map<string, ExchangeProbeTelemetry>();
   private wsSockets = new Map<string, WebSocket>();
@@ -2314,6 +2366,12 @@ export class MarketFeedManager {
       return { candles: stitched, status: cached.status, source: cached.source };
     }
 
+    const activeFetch = this.inFlightCandles.get(key);
+    if (activeFetch) {
+      return activeFetch;
+    }
+
+    const fetchTask = (async (): Promise<{ candles: Candle[]; status: DataSourceStatus; source: string }> => {
     let candles: Candle[] = [];
     let sourceLabel = cfg ? `${cfg.exchange} Klines` : 'Exchange Klines';
 
@@ -2630,12 +2688,17 @@ export class MarketFeedManager {
         liveTicker && liveTicker.dataStatus === 'LIVE_EXCHANGE' && liveTicker.lastPrice > 0
           ? mergeLiveTickIntoCandles(cleanCandles, liveTicker.lastPrice, liveTicker.timestampUtc, safeInterval)
           : cleanCandles;
-      this.candleCache.set(key, {
-        candles: stitchedCandles,
-        fetchedAt: Date.now(),
-        status: 'LIVE_EXCHANGE',
-        source: sourceLabel,
-      });
+      setBoundedMapEntry(
+        this.candleCache,
+        key,
+        {
+          candles: stitchedCandles,
+          fetchedAt: Date.now(),
+          status: 'LIVE_EXCHANGE',
+          source: sourceLabel,
+        },
+        MAX_CANDLE_CACHE_ENTRIES,
+      );
 
       // Keep ticker RSI(14) & Market Regime synchronized with live 1h OHLCV
       if (safeInterval === '1h' && cfg) {
@@ -2659,6 +2722,14 @@ export class MarketFeedManager {
       status: 'UNAVAILABLE',
       source: `${cfg?.exchange ?? 'Exchange'} OHLCV Unavailable`,
     };
+    })();
+
+    this.inFlightCandles.set(key, fetchTask);
+    try {
+      return await fetchTask;
+    } finally {
+      this.inFlightCandles.delete(key);
+    }
   }
 
   /**
@@ -2692,6 +2763,12 @@ export class MarketFeedManager {
       return cached.book;
     }
 
+    const activeOb = this.inFlightOrderBooks.get(cacheKey);
+    if (activeOb) {
+      return activeOb;
+    }
+
+    const fetchObTask = (async (): Promise<OrderBookSnapshot> => {
     const rawBids: Array<[number, number]> = [];
     const rawAsks: Array<[number, number]> = [];
 
@@ -2793,7 +2870,12 @@ export class MarketFeedManager {
         imbalanceRatio,
         dataStatus: 'LIVE_EXCHANGE',
       };
-      this.orderBookCache.set(cacheKey, { book: snapshot, fetchedAt: Date.now() });
+      setBoundedMapEntry(
+        this.orderBookCache,
+        cacheKey,
+        { book: snapshot, fetchedAt: Date.now() },
+        MAX_ORDERBOOK_CACHE_ENTRIES,
+      );
       return snapshot;
     }
 
@@ -2811,6 +2893,14 @@ export class MarketFeedManager {
       imbalanceRatio: 0,
       dataStatus: 'UNAVAILABLE',
     };
+    })();
+
+    this.inFlightOrderBooks.set(cacheKey, fetchObTask);
+    try {
+      return await fetchObTask;
+    } finally {
+      this.inFlightOrderBooks.delete(cacheKey);
+    }
   }
 
   public isLiveFeedActive(): boolean {
