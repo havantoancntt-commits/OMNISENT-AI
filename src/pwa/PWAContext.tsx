@@ -32,6 +32,7 @@ import {
   endSyncPulseState,
   expireSyncPulseHoldState,
   isSyncPulseVisible,
+  type DataFreshnessMetrics,
   type SyncPulseState,
 } from './syncReconciliation';
 
@@ -315,6 +316,7 @@ export interface PWAContextValue {
   syncLatencyMs: number | null;
   syncingNow: boolean;
   backgroundSyncPulsing: boolean;
+  dataFreshness: DataFreshnessMetrics | null;
   dismissBanner: () => void;
   openModal: () => void;
   closeModal: () => void;
@@ -327,6 +329,7 @@ export interface PWAContextValue {
     transport: PWADataSyncTransport;
     syncedAtMs?: number;
     latencyMs?: number | null;
+    dataFreshness?: DataFreshnessMetrics;
   }) => void;
   beginSyncPulse: () => void;
   endSyncPulse: () => void;
@@ -359,6 +362,7 @@ const DEFAULT_PWA_VALUE: PWAContextValue = {
   syncLatencyMs: null,
   syncingNow: false,
   backgroundSyncPulsing: false,
+  dataFreshness: null,
   dismissBanner: () => {},
   openModal: () => {},
   closeModal: () => {},
@@ -391,6 +395,7 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [syncLatencyMs, setSyncLatencyMs] = useState<number | null>(null);
   const [syncingNow, setSyncingNow] = useState(false);
   const [backgroundSyncPulsing, setBackgroundSyncPulsing] = useState(false);
+  const [dataFreshness, setDataFreshness] = useState<DataFreshnessMetrics | null>(null);
   const syncPulseStateRef = useRef<SyncPulseState>(createInitialSyncPulseState());
   const syncPulseHoldTimerRef = useRef<number | null>(null);
 
@@ -598,6 +603,7 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       transport: PWADataSyncTransport;
       syncedAtMs?: number;
       latencyMs?: number | null;
+      dataFreshness?: DataFreshnessMetrics;
     }) => {
       setDataSyncTransport(meta.transport);
       if (typeof meta.syncedAtMs === 'number') {
@@ -605,6 +611,9 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       if (meta.latencyMs !== undefined) {
         setSyncLatencyMs(meta.latencyMs);
+      }
+      if (meta.dataFreshness !== undefined) {
+        setDataFreshness(meta.dataFreshness);
       }
     },
     [],
@@ -700,6 +709,7 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       syncLatencyMs,
       syncingNow,
       backgroundSyncPulsing,
+      dataFreshness,
       dismissBanner,
       openModal,
       closeModal,
@@ -735,6 +745,7 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       syncLatencyMs,
       syncingNow,
       backgroundSyncPulsing,
+      dataFreshness,
       dismissBanner,
       openModal,
       closeModal,

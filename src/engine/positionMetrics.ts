@@ -1,5 +1,60 @@
 import { getSmartPriceDecimals } from './symbolSearch.ts';
-import type { Position } from './types.ts';
+import type { MarketTicker, MarketType, Position } from './types.ts';
+
+export function isCrossedBookTicker(
+  ticker: Pick<MarketTicker, 'bidPrice' | 'askPrice'>,
+): boolean {
+  return ticker.bidPrice > 0 && ticker.askPrice > 0 && ticker.bidPrice > ticker.askPrice * 1.0001;
+}
+
+export function matchTickerForPosition(
+  pos: Pick<Position, 'symbol' | 'marketType' | 'exchange'>,
+  tickers: readonly MarketTicker[],
+): MarketTicker | undefined {
+  const symUpper = pos.symbol.toUpperCase();
+  const exUpper = pos.exchange.toUpperCase();
+  const eligible = tickers.filter(
+    (t) =>
+      t.symbol.toUpperCase() === symUpper &&
+      t.marketType === pos.marketType &&
+      Number.isFinite(t.lastPrice) &&
+      t.lastPrice > 0 &&
+      t.dataStatus !== 'UNAVAILABLE' &&
+      !isCrossedBookTicker(t),
+  );
+  if (eligible.length === 0) return undefined;
+
+  return (
+    eligible.find(
+      (t) => t.exchange.toUpperCase() === exUpper && t.dataStatus === 'LIVE_EXCHANGE',
+    ) ??
+    eligible.find((t) => t.dataStatus === 'LIVE_EXCHANGE') ??
+    eligible.find((t) => t.exchange.toUpperCase() === exUpper) ??
+    eligible[0]
+  );
+}
+
+export function makePositionPairKey(symbol: string, marketType: MarketType): string {
+  return `${symbol.trim().toUpperCase()}|${marketType}`;
+}
+
+export function evictDynamicPairConfigsPreservingPinned<
+  T extends { symbol: string; marketType: MarketType; exchangeId?: string },
+>(
+  configs: readonly T[],
+  pinnedPairKeys: ReadonlySet<string>,
+  maxTotalConfigs = 35,
+): T[] {
+  const next = [...configs];
+  while (next.length > maxTotalConfigs) {
+    const evictIdx = next.findIndex(
+      (cfg) => !pinnedPairKeys.has(makePositionPairKey(cfg.symbol, cfg.marketType)),
+    );
+    if (evictIdx < 0) break;
+    next.splice(evictIdx, 1);
+  }
+  return next;
+}
 
 export type PositionHealthState = 'NEAR_TP' | 'IN_PROFIT' | 'MONITORING' | 'NEAR_SL';
 

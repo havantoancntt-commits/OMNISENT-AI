@@ -121,6 +121,7 @@ import {
   computeCrossVenueBasisBps,
   computeFeedHealthMetrics,
   mergeLiveTickIntoCandles,
+  validateLiveQuoteTick,
 } from './src/engine/priceFeedGuard.ts';
 import { transitionOrderState } from './src/engine/orderStateMachine.ts';
 import {
@@ -142,6 +143,7 @@ import { getExchangeSpec } from './src/engine/exchangeCatalog.ts';
 import { runMultiAgentDecisionPipeline } from './src/engine/multiAgentPipeline.ts';
 import {
   evaluateLivePositionLifecycle,
+  matchTickerForPosition,
   validatePositionSlTpUpdate,
 } from './src/engine/positionMetrics.ts';
 import { findMatchingSignal } from './src/engine/pairSelection.ts';
@@ -385,6 +387,7 @@ function syncPortfolioAndPositions(options?: {
   const initialPortfolio = getPortfolioSummary();
   const portfolio = { ...initialPortfolio };
   const positions = getOpenPositions();
+  marketFeed.setPinnedPairs(positions);
   const tickers = marketFeed.getTickers();
   const riskConfig = getRiskConfig();
   const nowCheckMs = Date.now();
@@ -396,32 +399,25 @@ function syncPortfolioAndPositions(options?: {
   const updatedPositions: Position[] = [];
 
   for (const pos of positions) {
-    const ticker =
-      tickers.find(
-        (t) =>
-          t.symbol === pos.symbol &&
-          t.marketType === pos.marketType &&
-          t.exchange.toUpperCase() === pos.exchange.toUpperCase() &&
-          t.lastPrice > 0,
-      ) ??
-      tickers.find(
-        (t) => t.symbol === pos.symbol && t.marketType === pos.marketType && t.lastPrice > 0,
-      ) ??
-      tickers.find((t) => t.symbol === pos.symbol && t.lastPrice > 0);
+    const ticker = matchTickerForPosition(pos, tickers);
     const hasLiveMark = Boolean(ticker && ticker.lastPrice > 0);
     const markPrice = hasLiveMark && ticker ? ticker.lastPrice : pos.markPrice;
     const isFreshQuote = Boolean(
       ticker && ticker.timestampUtc > 0 && nowCheckMs - ticker.timestampUtc <= 45_000,
     );
-    const isNonCrossedBook = Boolean(
-      ticker && (ticker.bidPrice <= 0 || ticker.askPrice <= 0 || ticker.askPrice >= ticker.bidPrice),
-    );
+    const quoteHealth = ticker
+      ? validateLiveQuoteTick({
+          lastPrice: ticker.lastPrice,
+          bidPrice: ticker.bidPrice,
+          askPrice: ticker.askPrice,
+          timestampMs: ticker.timestampUtc,
+        })
+      : { valid: false };
     const canEvaluateTriggers = Boolean(
       ticker &&
         ticker.dataStatus === 'LIVE_EXCHANGE' &&
-        ticker.lastPrice > 0 &&
         isFreshQuote &&
-        isNonCrossedBook,
+        quoteHealth.valid,
     );
 
     const lifecycle = evaluateLivePositionLifecycle({
@@ -609,6 +605,10 @@ function syncPortfolioAndPositions(options?: {
     ) {
       scheduleAutonomousReplenishment(2200);
     }
+  }
+
+  if (autoClosed) {
+    marketFeed.setPinnedPairs(updatedPositions);
   }
 
   return { portfolio, positions: updatedPositions, latestPnlPoint };
@@ -2203,6 +2203,7 @@ function executeRiskVerifiedPaperOrder(params: {
   for (const evt of fill.events) {
     appendOrderStateEvent(evt);
   }
+  marketFeed.setPinnedPairs(getOpenPositions());
 
   return {
     orderId: fill.orderId,
@@ -3534,14 +3535,26 @@ app.get('/api/orders/:id/events', (req, res) => {
 app.get('/api/execution/reconcile', (_req, res) => {
   const { portfolio, positions } = syncPortfolioAndPositions({ skipSnapshotWriteIfUnchanged: true });
   const orders = getOrders(100);
-  res.json(reconcileExecutionState({ portfolio, positions, orders }));
+  res.json(
+    reconcileExecutionState({
+      portfolio,
+      positions,
+      orders,
+      tickers: marketFeed.getTickers(),
+    }),
+  );
 });
 
 app.post('/api/execution/reconcile', (req, res) => {
   const actor = (req as AuthenticatedRequest).auth?.actor ?? 'RISK_OFFICER';
   const { portfolio, positions } = syncPortfolioAndPositions({ forceRecord: false });
   const orders = getOrders(100);
-  const report = reconcileExecutionState({ portfolio, positions, orders });
+  const report = reconcileExecutionState({
+    portfolio,
+    positions,
+    orders,
+    tickers: marketFeed.getTickers(),
+  });
   appendAuditLog({
     category: 'RISK',
     severity: report.status === 'CLEAN' ? 'INFO' : 'WARNING',
@@ -3561,6 +3574,20 @@ app.post('/api/orders', async (req, res) => {
     return;
   }
 
+  const quoteHealth = validateLiveQuoteTick({
+    lastPrice: ticker.lastPrice,
+    bidPrice: ticker.bidPrice,
+    askPrice: ticker.askPrice,
+    timestampMs: ticker.timestampUtc,
+  });
+  if (!quoteHealth.valid) {
+    res.status(503).json({
+      error: `Từ chối khớp lệnh: nguồn giá ${ticker.symbol} (${ticker.marketType}) không đạt chuẩn (${quoteHealth.reason ?? 'UNSAFE_QUOTE'}).`,
+      ticker,
+    });
+    return;
+  }
+
   const mode = getTradingMode();
   const { portfolio, positions } = syncPortfolioAndPositions();
   const riskConfig = getRiskConfig();
@@ -3572,6 +3599,18 @@ app.post('/api/orders', async (req, res) => {
 
   const orderType = body.orderType === 'LIMIT' || body.orderType === 'STOP' ? body.orderType : 'MARKET';
   const rawEntry = Number(body.entryPrice);
+  if (orderType === 'MARKET' && Number.isFinite(rawEntry) && rawEntry > 0 && ticker.lastPrice > 0) {
+    const driftPct = (Math.abs(ticker.lastPrice - rawEntry) / rawEntry) * 100;
+    if (driftPct > 2.5) {
+      res.status(409).json({
+        error: `Giá thị trường ${ticker.symbol} đã biến động ${driftPct.toFixed(2)}% ($${rawEntry} -> $${ticker.lastPrice}). Vui lòng xác nhận lại mức giá mới nhất.`,
+        latestPrice: ticker.lastPrice,
+        driftPct: Number(driftPct.toFixed(2)),
+        ticker,
+      });
+      return;
+    }
+  }
   const entryPrice =
     orderType === 'MARKET'
       ? ticker.lastPrice
@@ -3714,16 +3753,18 @@ app.post('/api/orders', async (req, res) => {
     isSimulated: true,
     lifecycleState: filled.lifecycleState,
     position: filled.position,
+    ticker,
     riskCheck,
     portfolio: synced.portfolio,
     positions: synced.positions,
+    orders: getOrders(50),
     pnlPoint: synced.latestPnlPoint,
     stateRevision: getStateRevision(),
     ledgerEpoch: getLedgerEpoch(),
   });
 });
 
-app.patch('/api/positions/:id', (req, res) => {
+app.patch('/api/positions/:id', async (req, res) => {
   const { id } = req.params;
   const positions = getOpenPositions();
   const pos = positions.find((p) => p.id === id);
@@ -3732,7 +3773,7 @@ app.patch('/api/positions/:id', (req, res) => {
     return;
   }
 
-  const ticker = marketFeed.getTicker(pos.symbol, pos.marketType, pos.exchange);
+  const ticker = await refreshFreshTickerForExecution(pos.symbol, pos.marketType, pos.exchange);
   const currentPos: Position =
     ticker && ticker.lastPrice > 0 ? { ...pos, markPrice: ticker.lastPrice } : pos;
 
@@ -3761,9 +3802,10 @@ app.patch('/api/positions/:id', (req, res) => {
   });
 
   const synced = syncPortfolioAndPositions();
+  const syncedPosition = synced.positions.find((p) => p.id === id) ?? updated;
   autoExecRuntime.broadcastAutoStatus?.();
   res.json({
-    position: updated,
+    position: syncedPosition,
     portfolio: synced.portfolio,
     positions: synced.positions,
     stateRevision: getStateRevision(),
@@ -3775,34 +3817,18 @@ app.post('/api/positions/:id/close', async (req, res) => {
   const { id } = req.params;
   const existingPos = getOpenPositions().find((p) => p.id === id);
   if (existingPos) {
-    const currentTicker =
-      marketFeed.getTicker(existingPos.symbol, existingPos.marketType, existingPos.exchange) ??
-      marketFeed
-        .getTickers()
-        .find((t) => t.symbol === existingPos.symbol && t.marketType === existingPos.marketType);
-    const isMissingOrStale =
-      !currentTicker ||
-      currentTicker.lastPrice <= 0 ||
-      Date.now() - currentTicker.timestampUtc > 2500;
-    if (isMissingOrStale) {
-      await Promise.race([
-        marketFeed
-          .activatePair(existingPos.symbol, existingPos.marketType, existingPos.exchange)
-          .catch(() => null),
-        new Promise<void>((resolve) => setTimeout(resolve, 2200)),
-      ]);
-    }
+    await refreshFreshTickerForExecution(
+      existingPos.symbol,
+      existingPos.marketType,
+      existingPos.exchange,
+    );
   }
 
   const closeResult = closePositionAtomically({
     positionId: id,
     resolveClosePrice: (pos) => {
-      const exact = marketFeed.getTicker(pos.symbol, pos.marketType, pos.exchange);
-      if (exact && exact.lastPrice > 0) return exact.lastPrice;
-      const peer = marketFeed
-        .getTickers()
-        .find((t) => t.symbol === pos.symbol && t.marketType === pos.marketType && t.lastPrice > 0);
-      return peer ? peer.lastPrice : pos.markPrice;
+      const matched = matchTickerForPosition(pos, marketFeed.getTickers());
+      return matched && matched.lastPrice > 0 ? matched.lastPrice : pos.markPrice;
     },
     closeReason: 'MANUAL_CLOSE',
     idempotencyPrefix: 'CLOSE-MANUAL',
@@ -4892,6 +4918,7 @@ async function startServer() {
   void (async () => {
     try {
       await marketFeed.refreshFeed();
+      await marketFeed.ensurePinnedPairsActivated(getOpenPositions());
       marketFeed.startRealtimeStreams();
       broadcastTick();
       await marketFeed.warmTopCandles();

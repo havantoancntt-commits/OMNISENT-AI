@@ -13,7 +13,9 @@ import {
   validateContractFilters,
 } from '../src/engine/precision.ts';
 import { evaluateOrderRisk } from '../src/engine/riskEngine.ts';
+import { matchTickerForPosition } from '../src/engine/positionMetrics.ts';
 import type {
+  MarketTicker,
   OrderRecord,
   OrderRequest,
   PortfolioSummary,
@@ -48,6 +50,8 @@ export interface ExecutionReconciliationReport {
   expectedEquityUsd: number;
   recordedEquityUsd: number;
   equityDeltaUsd: number;
+  usedMarginDeltaUsd: number;
+  unsyncedPositionIds: string[];
   reconciliationRequiredOrderIds: string[];
   notes: string[];
 }
@@ -314,42 +318,90 @@ export function reconcileExecutionState(params: {
   portfolio: PortfolioSummary;
   positions: Position[];
   orders: OrderRecord[];
+  tickers?: readonly MarketTicker[];
 }): ExecutionReconciliationReport {
-  const { portfolio, positions, orders } = params;
+  const { portfolio, positions, orders, tickers } = params;
   const notes: string[] = [];
+  let hasDiscrepancy = false;
+
   const unrealizedSum = positions.reduce((s, p) => s + p.unrealizedPnlUsd, 0);
+  const usedMarginSum = positions.reduce((s, p) => s + p.marginUsd, 0);
   const expectedEquityUsd = roundDecimal(
     portfolio.initialEquityUsd + portfolio.realizedPnlUsd + unrealizedSum,
     2,
   );
   const equityDeltaUsd = roundDecimal(Math.abs(portfolio.totalEquityUsd - expectedEquityUsd), 2);
   if (equityDeltaUsd > 0.05) {
+    hasDiscrepancy = true;
     notes.push(
       `Chênh lệch Equity $${equityDeltaUsd.toFixed(2)} (Expected $${expectedEquityUsd.toFixed(2)} vs Recorded $${portfolio.totalEquityUsd.toFixed(2)}).`,
     );
+  }
+
+  const usedMarginDeltaUsd = roundDecimal(Math.abs(portfolio.usedMarginUsd - usedMarginSum), 2);
+  if (usedMarginDeltaUsd > 0.05) {
+    hasDiscrepancy = true;
+    notes.push(
+      `Chênh lệch Used Margin $${usedMarginDeltaUsd.toFixed(2)} (Sum $${usedMarginSum.toFixed(2)} vs Recorded $${portfolio.usedMarginUsd.toFixed(2)}).`,
+    );
+  }
+
+  const unsyncedPositionIds: string[] = [];
+  const hasLiveFeed = Boolean(
+    tickers && tickers.some((t) => t.dataStatus === 'LIVE_EXCHANGE' && t.lastPrice > 0),
+  );
+
+  for (const pos of positions) {
+    const dir = pos.side === 'LONG' ? 1 : -1;
+    const formulaPnl = roundDecimal((pos.markPrice - pos.entryPrice) * dir * pos.quantity, 2);
+    if (Math.abs(formulaPnl - pos.unrealizedPnlUsd) > 0.1) {
+      hasDiscrepancy = true;
+      unsyncedPositionIds.push(pos.id);
+      notes.push(
+        `PnL chưa khớp công thức tại ${pos.symbol} (${pos.marketType}): Recorded $${pos.unrealizedPnlUsd.toFixed(2)} vs Computed $${formulaPnl.toFixed(2)}.`,
+      );
+    }
+
+    if (hasLiveFeed && tickers) {
+      const matched = matchTickerForPosition(pos, tickers);
+      if (!matched || matched.dataStatus !== 'LIVE_EXCHANGE') {
+        hasDiscrepancy = true;
+        if (!unsyncedPositionIds.includes(pos.id)) unsyncedPositionIds.push(pos.id);
+        notes.push(
+          `Vị thế ${pos.symbol} (${pos.marketType}) thiếu nguồn giá Live đồng bộ.`,
+        );
+      } else if (Math.abs(pos.markPrice - matched.lastPrice) > Math.max(1e-6, matched.lastPrice * 0.005)) {
+        hasDiscrepancy = true;
+        if (!unsyncedPositionIds.includes(pos.id)) unsyncedPositionIds.push(pos.id);
+        notes.push(
+          `Giá Mark ${pos.symbol} (${pos.marketType}) lệch nguồn Live ($${pos.markPrice} vs $${matched.lastPrice}).`,
+        );
+      }
+    }
   }
 
   const reconciliationRequiredOrderIds = orders
     .filter((o) => o.lifecycleState === 'RECONCILIATION_REQUIRED' || o.status === 'OPEN')
     .map((o) => o.id);
   if (reconciliationRequiredOrderIds.length > 0) {
+    hasDiscrepancy = true;
     notes.push(`${reconciliationRequiredOrderIds.length} lệnh đang chờ đối soát trạng thái.`);
   }
 
-  if (notes.length === 0) {
-    notes.push('Sổ cái Paper Simulator, vị thế mở và Equity khớp chính xác 100%.');
+  if (!hasDiscrepancy && notes.length === 0) {
+    notes.push('Sổ cái Paper Simulator, giá Mark Live, vị thế mở và Equity khớp chính xác 100%.');
   }
 
   return {
-    status: notes.length > 1 || equityDeltaUsd > 0.05 || reconciliationRequiredOrderIds.length > 0
-      ? 'DISCREPANCY_FOUND'
-      : 'CLEAN',
+    status: hasDiscrepancy ? 'DISCREPANCY_FOUND' : 'CLEAN',
     checkedAtUtc: new Date().toISOString(),
     openPositionsCount: positions.length,
     ordersCount: orders.length,
     expectedEquityUsd,
     recordedEquityUsd: portfolio.totalEquityUsd,
     equityDeltaUsd,
+    usedMarginDeltaUsd,
+    unsyncedPositionIds,
     reconciliationRequiredOrderIds,
     notes,
   };

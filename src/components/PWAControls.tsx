@@ -20,6 +20,7 @@ import {
 import { useI18n } from '../i18n/I18nContext';
 import type { PWAGuideTab } from '../pwa/pwaHelpers';
 import { usePWA } from '../pwa/PWAContext';
+import { formatFreshnessDuration } from '../pwa/syncReconciliation';
 import { useOnlineStatus } from '../pwa/useOnlineStatus';
 
 interface PWAInstallControlProps {
@@ -42,6 +43,7 @@ export const PWAInstallControl: React.FC<PWAInstallControlProps> = ({
     syncLatencyMs,
     syncingNow,
     backgroundSyncPulsing,
+    dataFreshness,
     openModal,
     install,
     applyUpdate,
@@ -223,6 +225,28 @@ export const PWAInstallControl: React.FC<PWAInstallControlProps> = ({
               </span>
             </span>
           </div>
+          {dataFreshness && (
+            <div
+              data-testid="pwa-data-freshness-row"
+              className="flex items-center justify-between gap-1.5"
+            >
+              <span className="shrink-0 whitespace-nowrap">{t('pwa.freshnessLabel')}</span>
+              <span
+                className={`truncate text-right font-mono tabular-nums ${
+                  dataFreshness.grade === 'REALTIME_SYNCED'
+                    ? 'text-emerald-400'
+                    : dataFreshness.grade === 'WARM_CACHE_RECOVERED'
+                      ? 'text-cyan-300'
+                      : 'text-amber-300'
+                }`}
+              >
+                {formatFreshnessDuration(dataFreshness.liveAgeMs)}
+                {dataFreshness.cacheToLiveDeltaMs !== null
+                  ? ` · Δ${formatFreshnessDuration(dataFreshness.cacheToLiveDeltaMs)}`
+                  : ''}
+              </span>
+            </div>
+          )}
           <button
             type="button"
             onClick={() => void syncNow()}
@@ -347,6 +371,21 @@ export const PWAInstallControl: React.FC<PWAInstallControlProps> = ({
           <span>{syncingNow ? t('pwa.syncingBtn') : t('pwa.syncNowBtn')}</span>
         </button>
       </div>
+      {dataFreshness && (
+        <div
+          data-testid="pwa-data-freshness-drawer-row"
+          className="mt-2 flex items-center justify-between gap-2 border-t border-slate-800/60 pt-2 text-[11px]"
+        >
+          <span className="text-slate-400">{t('pwa.freshnessLabel')}</span>
+          <span className="font-mono tabular-nums text-cyan-300">
+            {t(`cmd.freshness.grade.${dataFreshness.grade}`)} ·{' '}
+            {formatFreshnessDuration(dataFreshness.liveAgeMs)}
+            {dataFreshness.cacheToLiveDeltaMs !== null
+              ? ` · Δ ${formatFreshnessDuration(dataFreshness.cacheToLiveDeltaMs)}`
+              : ''}
+          </span>
+        </div>
+      )}
     </div>
   );
 };
@@ -454,6 +493,7 @@ export const PWAInstallModal: React.FC = () => {
     dataSyncTransport,
     syncLatencyMs,
     syncingNow,
+    dataFreshness,
     closeModal,
     install,
     checkForUpdate,
@@ -605,6 +645,25 @@ export const PWAInstallModal: React.FC = () => {
             </p>
           </div>
         </div>
+        {dataFreshness && (
+          <div
+            data-testid="pwa-modal-freshness-strip"
+            className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#070B12] px-3 py-2 text-[11px]"
+          >
+            <span className="text-slate-400">{t('pwa.freshnessLabel')}</span>
+            <span className="font-mono tabular-nums text-cyan-300">
+              {t(`cmd.freshness.grade.${dataFreshness.grade}`)} ·{' '}
+              {t('cmd.freshness.liveAge', {
+                age: formatFreshnessDuration(dataFreshness.liveAgeMs),
+              })}
+              {dataFreshness.cacheToLiveDeltaMs !== null
+                ? ` · ${t('cmd.freshness.cacheDelta', {
+                    delta: formatFreshnessDuration(dataFreshness.cacheToLiveDeltaMs),
+                  })}`
+                : ''}
+            </span>
+          </div>
+        )}
 
         {/* New Service Worker Update CTA */}
         {needRefresh && (

@@ -3,6 +3,7 @@ import {
   Bot,
   CheckCircle2,
   ChevronDown,
+  Clock,
   Pause,
   Play,
   Radar,
@@ -19,10 +20,10 @@ import type {
   AutoExecutionConfig,
   AutoExecutionEngineStatus,
   MarketTicker,
-  MarketType,
   TradingMode,
 } from '../engine/types';
 import { useI18n } from '../i18n/I18nContext';
+import { computeAutoCycleCountdown } from '../pwa/syncReconciliation';
 
 export type SmartRunMode = 'SMART_SCAN_BEST' | 'ANALYZE_AND_PAPER_EXECUTE';
 
@@ -84,6 +85,114 @@ const MODE_DEFS: Array<{
   },
 ];
 
+const RING_RADIUS = 6;
+const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
+
+export interface NextExecutionCountdownProps {
+  autoExecutionStatus: AutoExecutionEngineStatus | null;
+  tradingMode: TradingMode;
+  onInspectQueue?: () => void;
+}
+
+export const NextExecutionCountdown: React.FC<NextExecutionCountdownProps> = ({
+  autoExecutionStatus,
+  tradingMode,
+  onInspectQueue,
+}) => {
+  const { t } = useI18n();
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const isQueued = Boolean(
+    autoExecutionStatus?.engineRunning && tradingMode !== 'EMERGENCY_STOP',
+  );
+
+  useEffect(() => {
+    setNowMs(Date.now());
+    if (!isQueued) return;
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isQueued, autoExecutionStatus?.nextCycleAtUtc, autoExecutionStatus?.lastCycleAtUtc]);
+
+  const countdown = computeAutoCycleCountdown(autoExecutionStatus, tradingMode, nowMs);
+  if (!countdown.visible) return null;
+
+  const dashOffset =
+    RING_CIRCUMFERENCE * (1 - Math.min(100, Math.max(0, countdown.progressPct)) / 100);
+
+  const statusLabel =
+    countdown.status === 'RUNNING_NOW'
+      ? t('smartRun.nextExecRunning')
+      : countdown.status === 'DUE'
+        ? t('smartRun.nextExecDue')
+        : countdown.formatted;
+
+  const containerCls =
+    countdown.status === 'RUNNING_NOW'
+      ? 'border-cyan-400/50 bg-cyan-500/15 text-cyan-200'
+      : countdown.status === 'DUE'
+        ? 'border-amber-400/50 bg-amber-500/15 text-amber-200'
+        : 'border-emerald-500/35 bg-[#0B1424] text-emerald-300';
+
+  const ringStrokeCls =
+    countdown.status === 'RUNNING_NOW'
+      ? 'text-cyan-400'
+      : countdown.status === 'DUE'
+        ? 'text-amber-400'
+        : 'text-emerald-400';
+
+  return (
+    <button
+      type="button"
+      onClick={onInspectQueue}
+      data-testid="smart-run-next-exec-timer"
+      aria-label={`${t('smartRun.nextExecTitle')}: ${statusLabel}`}
+      title={`${t('smartRun.nextExecTitle')}: ${statusLabel}`}
+      className={`flex min-h-[38px] shrink-0 items-center gap-1 rounded-lg border px-1.5 sm:gap-1.5 sm:px-2.5 transition-colors hover:border-cyan-400/60 ${containerCls}`}
+    >
+      <svg
+        width="16"
+        height="16"
+        viewBox="0 0 16 16"
+        aria-hidden="true"
+        className={`h-3.5 w-3.5 shrink-0 -rotate-90 ${countdown.status === 'RUNNING_NOW' ? 'animate-spin' : ''}`}
+      >
+        <circle
+          cx="8"
+          cy="8"
+          r={RING_RADIUS}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          className="text-slate-700"
+        />
+        <circle
+          cx="8"
+          cy="8"
+          r={RING_RADIUS}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeDasharray={RING_CIRCUMFERENCE}
+          strokeDashoffset={dashOffset}
+          className={ringStrokeCls}
+        />
+      </svg>
+      <span className="hidden text-[10px] font-medium text-slate-400 xl:inline whitespace-nowrap">
+        {t('smartRun.nextExecShort')}
+      </span>
+      <span
+        data-testid="smart-run-next-exec-value"
+        className="font-mono text-[10px] font-semibold tabular-nums sm:text-[11px] whitespace-nowrap"
+      >
+        {statusLabel}
+      </span>
+    </button>
+  );
+};
+
 export const SmartRunControl: React.FC<SmartRunControlProps> = ({
   tickers,
   tradingMode,
@@ -111,6 +220,7 @@ export const SmartRunControl: React.FC<SmartRunControlProps> = ({
   const [autoCycleBusy, setAutoCycleBusy] = useState(false);
   const [proposalBusyId, setProposalBusyId] = useState<string | null>(null);
   const [autoErr, setAutoErr] = useState<string | null>(null);
+  const [popoverNowMs, setPopoverNowMs] = useState(() => Date.now());
 
   const modeOptions = MODE_DEFS.map((m) => ({
     ...m,
@@ -151,6 +261,19 @@ export const SmartRunControl: React.FC<SmartRunControlProps> = ({
   const isAutoArmed = Boolean(autoExecutionStatus?.engineRunning && !isEmergency);
   const autoMode = autoExecutionStatus?.config.executionMode ?? 'FULL_AUTO';
   const pendingProposals = autoExecutionStatus?.pendingProposals ?? [];
+
+  useEffect(() => {
+    if (!open || !isAutoArmed) return;
+    setPopoverNowMs(Date.now());
+    const timer = window.setInterval(() => setPopoverNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [open, isAutoArmed, autoExecutionStatus?.nextCycleAtUtc]);
+
+  const popoverCountdown = computeAutoCycleCountdown(
+    autoExecutionStatus,
+    tradingMode,
+    popoverNowMs,
+  );
 
   const autoStateLabel = isEmergency
     ? t('auto.state.emergency')
@@ -241,7 +364,7 @@ export const SmartRunControl: React.FC<SmartRunControlProps> = ({
           onClick={() => onExecuteRun()}
           aria-label={t('smartRun.ariaExecute')}
           data-testid="smart-run-execute-btn"
-          className="flex min-h-[38px] items-center gap-1.5 bg-gradient-to-r from-cyan-500 to-emerald-500 px-3 py-1.5 text-xs font-bold tracking-wide text-slate-950 transition-opacity hover:opacity-95 disabled:opacity-50 whitespace-nowrap"
+          className="flex min-h-[38px] items-center gap-1 bg-gradient-to-r from-cyan-500 to-emerald-500 px-2 py-1.5 text-xs font-bold tracking-wide text-slate-950 transition-opacity hover:opacity-95 disabled:opacity-50 sm:gap-1.5 sm:px-3 whitespace-nowrap"
         >
           {running ? (
             <>
@@ -272,16 +395,16 @@ export const SmartRunControl: React.FC<SmartRunControlProps> = ({
           aria-expanded={open}
           aria-label={t('smartRun.ariaConfig')}
           data-testid="smart-run-dropdown-btn"
-          className="flex min-h-[38px] items-center gap-1.5 border-l border-slate-800 bg-[#0E182B] px-2.5 text-cyan-300 transition-colors hover:bg-slate-800 whitespace-nowrap"
+          className="flex min-h-[38px] items-center gap-1 border-l border-slate-800 bg-[#0E182B] px-1.5 text-cyan-300 transition-colors hover:bg-slate-800 sm:gap-1.5 sm:px-2.5 whitespace-nowrap"
         >
           {autoExecutionStatus && (
             <span
               data-testid="smart-run-auto-pill"
-              className="flex items-center gap-1 font-mono text-[10px] font-semibold"
+              className="flex items-center gap-1 font-mono text-[9px] font-semibold sm:text-[10px]"
             >
               <span
                 aria-hidden="true"
-                className={`h-2 w-2 rounded-full ${
+                className={`h-1.5 w-1.5 rounded-full sm:h-2 sm:w-2 ${
                   isEmergency
                     ? 'bg-rose-400'
                     : isAutoArmed
@@ -299,7 +422,7 @@ export const SmartRunControl: React.FC<SmartRunControlProps> = ({
               )}
             </span>
           )}
-          <ChevronDown className={`h-4 w-4 transition-transform ${open ? 'rotate-180' : ''}`} />
+          <ChevronDown className={`h-3.5 w-3.5 transition-transform sm:h-4 sm:w-4 ${open ? 'rotate-180' : ''}`} />
         </button>
       </div>
 
@@ -412,6 +535,25 @@ export const SmartRunControl: React.FC<SmartRunControlProps> = ({
                   </p>
                 </div>
               </div>
+
+              {popoverCountdown.visible && (
+                <div
+                  data-testid="smart-run-popover-next-exec"
+                  className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-emerald-500/25 bg-[#0B111D] px-2.5 py-1.5 text-[11px]"
+                >
+                  <span className="flex items-center gap-1.5 text-slate-300">
+                    <Clock className="h-3.5 w-3.5 text-emerald-400" />
+                    <span>{t('smartRun.nextExecTitle')}</span>
+                  </span>
+                  <span className="font-mono font-semibold tabular-nums text-emerald-300">
+                    {popoverCountdown.status === 'RUNNING_NOW'
+                      ? t('smartRun.nextExecRunning')
+                      : popoverCountdown.status === 'DUE'
+                        ? t('smartRun.nextExecDue')
+                        : popoverCountdown.formatted}
+                  </span>
+                </div>
+              )}
 
               <div className="mt-2.5 grid grid-cols-2 gap-2 sm:flex sm:flex-wrap">
                 {onUpdateAutoConfig && (

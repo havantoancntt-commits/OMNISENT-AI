@@ -1,4 +1,5 @@
 import { validateLiveQuoteTick } from '../engine/priceFeedGuard.ts';
+import { matchTickerForPosition } from '../engine/positionMetrics.ts';
 import type {
   MarketTicker,
   MarketType,
@@ -60,6 +61,7 @@ export function mergeTickerFeedSnapshots(
       !options?.preferIncomingSnapshot &&
       prevLive &&
       nextLive &&
+      prev.timestampUtc <= Math.max(Date.now(), next.timestampUtc) + 15_000 &&
       prev.timestampUtc > next.timestampUtc + 120
     ) {
       merged.push({
@@ -305,21 +307,7 @@ export function repricePortfolioAndPositions(
 
   const updatedPositions = positions.map((pos) => {
     usedMarginSum += pos.marginUsd;
-    const matched =
-      tickers.find(
-        (t) =>
-          t.symbol.toUpperCase() === pos.symbol.toUpperCase() &&
-          t.marketType === pos.marketType &&
-          t.exchange.toUpperCase() === pos.exchange.toUpperCase() &&
-          t.lastPrice > 0,
-      ) ??
-      tickers.find(
-        (t) =>
-          t.symbol.toUpperCase() === pos.symbol.toUpperCase() &&
-          t.marketType === pos.marketType &&
-          t.lastPrice > 0,
-      ) ??
-      tickers.find((t) => t.symbol.toUpperCase() === pos.symbol.toUpperCase() && t.lastPrice > 0);
+    const matched = matchTickerForPosition(pos, tickers);
 
     const markPrice = matched && matched.lastPrice > 0 ? matched.lastPrice : pos.markPrice;
     const direction = pos.side === 'LONG' ? 1 : -1;
@@ -407,9 +395,27 @@ export function repricePortfolioAndPositions(
   };
 }
 
-export function buildOkxSubscriptionArgs(tickers: readonly MarketTicker[]): Array<{ channel: 'tickers'; instId: string }> {
+export function buildOkxSubscriptionArgs(
+  tickers: readonly MarketTicker[],
+  positions: readonly Pick<Position, 'symbol' | 'marketType'>[] = [],
+): Array<{ channel: 'tickers'; instId: string }> {
   const seen = new Set<string>();
   const args: Array<{ channel: 'tickers'; instId: string }> = [];
+
+  const pushSymbol = (symbol: string, marketType: MarketType) => {
+    if (args.length >= 30) return;
+    const [base, quote = 'USDT'] = symbol.toUpperCase().split('/');
+    if (!base || quote === 'USD') return;
+    const instId = marketType === 'PERPETUAL' ? `${base}-${quote}-SWAP` : `${base}-${quote}`;
+    if (!seen.has(instId)) {
+      seen.add(instId);
+      args.push({ channel: 'tickers', instId });
+    }
+  };
+
+  for (const pos of positions) {
+    pushSymbol(pos.symbol, pos.marketType);
+  }
 
   const defaults = [
     'BTC-USDT-SWAP',
@@ -430,19 +436,16 @@ export function buildOkxSubscriptionArgs(tickers: readonly MarketTicker[]): Arra
   ];
 
   for (const id of defaults) {
-    seen.add(id);
-    args.push({ channel: 'tickers', instId: id });
+    if (args.length >= 30) break;
+    if (!seen.has(id)) {
+      seen.add(id);
+      args.push({ channel: 'tickers', instId: id });
+    }
   }
 
   for (const tk of tickers) {
     if (args.length >= 30) break;
-    const [base, quote = 'USDT'] = tk.symbol.toUpperCase().split('/');
-    if (!base || quote === 'USD') continue;
-    const instId = tk.marketType === 'PERPETUAL' ? `${base}-${quote}-SWAP` : `${base}-${quote}`;
-    if (!seen.has(instId)) {
-      seen.add(instId);
-      args.push({ channel: 'tickers', instId });
-    }
+    pushSymbol(tk.symbol, tk.marketType);
   }
 
   return args;

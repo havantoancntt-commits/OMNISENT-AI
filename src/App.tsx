@@ -68,9 +68,13 @@ import {
   repricePortfolioAndPositions,
 } from './pwa/directPriceSync';
 import {
+  createInitialDataFreshnessMetrics,
   createInitialSyncTracker,
+  markDataFreshnessOffline,
   reconcileTelemetryState,
+  recordReconciliationFreshness,
   shouldTriggerFullHydration,
+  type DataFreshnessMetrics,
   type ReconcileTelemetryOutput,
   type SyncTrackerState,
 } from './pwa/syncReconciliation';
@@ -81,6 +85,7 @@ import {
   PWASmartBanner,
 } from './components/PWAControls';
 import {
+  NextExecutionCountdown,
   SmartRunControl,
   type SmartRunMode,
   type SmartRunSummary,
@@ -286,6 +291,22 @@ export default function App() {
       hasCachedHydration: Boolean(cachedHydration),
     }),
   );
+  const initialCachedTsMs =
+    typeof cachedHydration?.savedAtMs === 'number' && Number.isFinite(cachedHydration.savedAtMs)
+      ? cachedHydration.savedAtMs
+      : cachedHydration?.serverUtc && Number.isFinite(Date.parse(cachedHydration.serverUtc))
+        ? Date.parse(cachedHydration.serverUtc)
+        : null;
+  const [dataFreshness, setDataFreshness] = useState<DataFreshnessMetrics>(() =>
+    createInitialDataFreshnessMetrics({
+      cachedTimestampMs: initialCachedTsMs,
+      nowMs: Date.now(),
+    }),
+  );
+  const freshnessMetricsRef = useRef<DataFreshnessMetrics>(dataFreshness);
+  const offlineStartedAtMsRef = useRef<number | null>(
+    typeof navigator !== 'undefined' && !navigator.onLine ? Date.now() : null,
+  );
   const wsSupportedRef = useRef<boolean>(true);
   const tickersRef = useRef<MarketTicker[]>(tickers);
   const portfolioRef = useRef<PortfolioSummary>(portfolio);
@@ -375,9 +396,21 @@ export default function App() {
       incomingPositions?: Position[];
       incomingRevision?: number | null;
       incomingEpoch?: string | null;
+      incomingServerUtc?: string | null;
       forceAuthoritative?: boolean;
       clearStaleRecovery?: boolean;
     }): ReconcileTelemetryOutput => {
+      const perfNow = () =>
+        typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const tStart = perfNow();
+      const wasBootCachePending =
+        syncTrackerRef.current.staleCacheRecoveryPending &&
+        freshnessMetricsRef.current.cachedTimestampMs !== null &&
+        offlineStartedAtMsRef.current === null &&
+        freshnessMetricsRef.current.lastTransition !== 'BOOT_CACHE_TO_LIVE' &&
+        freshnessMetricsRef.current.lastTransition !== 'LIVE_TICK';
+      const wasOfflinePending = offlineStartedAtMsRef.current !== null;
+
       const result = reconcileTelemetryState({
         currentTickers: tickersRef.current,
         currentPortfolio: portfolioRef.current,
@@ -407,6 +440,31 @@ export default function App() {
         setPositions(result.positions);
       }
 
+      const reconcileDurationMs = Math.max(0.01, perfNow() - tStart);
+      const transition = wasOfflinePending
+        ? 'OFFLINE_TO_LIVE'
+        : wasBootCachePending
+          ? 'BOOT_CACHE_TO_LIVE'
+          : 'LIVE_TICK';
+
+      const nextFreshness = recordReconciliationFreshness(freshnessMetricsRef.current, {
+        nowMs: Date.now(),
+        incomingServerUtc: params.incomingServerUtc,
+        incomingTickers: params.incomingTickers,
+        reconcileDurationMs,
+        transition,
+        offlineStartedAtMs: offlineStartedAtMsRef.current,
+      });
+      freshnessMetricsRef.current = nextFreshness;
+      setDataFreshness(nextFreshness);
+
+      if (transition === 'OFFLINE_TO_LIVE' || transition === 'BOOT_CACHE_TO_LIVE') {
+        offlineStartedAtMsRef.current = null;
+        console.info(
+          `[SyncFreshness] transition=${transition} deltaCacheToLiveMs=${nextFreshness.cacheToLiveDeltaMs ?? 'n/a'} recoveryElapsedMs=${nextFreshness.recoveryElapsedMs ?? 'n/a'} reconcileMs=${nextFreshness.reconcileDurationMs} grade=${nextFreshness.grade}`,
+        );
+      }
+
       return result;
     },
     [],
@@ -419,7 +477,19 @@ export default function App() {
           ...syncTrackerRef.current,
           staleCacheRecoveryPending: true,
         };
-        reportDataSync({ transport: 'OFFLINE_CACHED' });
+        if (offlineStartedAtMsRef.current === null) {
+          offlineStartedAtMsRef.current = Date.now();
+        }
+        const nextOfflineFreshness = markDataFreshnessOffline(
+          freshnessMetricsRef.current,
+          Date.now(),
+        );
+        freshnessMetricsRef.current = nextOfflineFreshness;
+        setDataFreshness(nextOfflineFreshness);
+        reportDataSync({
+          transport: 'OFFLINE_CACHED',
+          dataFreshness: nextOfflineFreshness,
+        });
         return false;
       }
 
@@ -520,6 +590,7 @@ export default function App() {
             incomingPositions,
             incomingRevision,
             incomingEpoch,
+            incomingServerUtc: latestUtc,
             forceAuthoritative: shouldForceAuthoritative,
             clearStaleRecovery: true,
           });
@@ -574,6 +645,7 @@ export default function App() {
             transport: 'HTTP_FAST',
             syncedAtMs: Date.now(),
             latencyMs,
+            dataFreshness: freshnessMetricsRef.current,
           });
 
           if (reconciled.tickers.length > 0 && reconciled.portfolio) {
@@ -667,6 +739,7 @@ export default function App() {
         incomingPositions: Array.isArray(data.positions) ? (data.positions as Position[]) : undefined,
         incomingRevision,
         incomingEpoch,
+        incomingServerUtc: typeof data.serverUtc === 'string' ? data.serverUtc : null,
         forceAuthoritative: shouldForceBoot,
       });
       if (hasPrivatePortfolio) {
@@ -694,6 +767,7 @@ export default function App() {
         transport: 'HTTP_FAST',
         syncedAtMs: Date.now(),
         latencyMs,
+        dataFreshness: freshnessMetricsRef.current,
       });
 
       if (
@@ -879,7 +953,7 @@ export default function App() {
             sock.send(
               JSON.stringify({
                 op: 'subscribe',
-                args: buildOkxSubscriptionArgs(tickersRef.current),
+                args: buildOkxSubscriptionArgs(tickersRef.current, positionsRef.current),
               }),
             );
           } catch {
@@ -908,7 +982,19 @@ export default function App() {
           setLiveFeedActive(true);
           const utc = new Date(parsedTick.timestampUtc).toISOString();
           setServerUtc(utc);
-          reportDataSync({ transport: 'WS_LIVE', syncedAtMs: Date.now() });
+          const nextFreshness = recordReconciliationFreshness(freshnessMetricsRef.current, {
+            nowMs: Date.now(),
+            incomingServerUtc: utc,
+            reconcileDurationMs: 0.25,
+            transition: 'LIVE_TICK',
+          });
+          freshnessMetricsRef.current = nextFreshness;
+          setDataFreshness(nextFreshness);
+          reportDataSync({
+            transport: 'WS_LIVE',
+            syncedAtMs: Date.now(),
+            dataFreshness: nextFreshness,
+          });
 
           const repriced = repricePortfolioAndPositions(
             portfolioRef.current,
@@ -1040,6 +1126,7 @@ export default function App() {
                 incomingPositions: Array.isArray(msg.positions) ? (msg.positions as Position[]) : undefined,
                 incomingRevision: incomingRev,
                 incomingEpoch,
+                incomingServerUtc: typeof msg.serverUtc === 'string' ? msg.serverUtc : null,
               });
               if (msg.pnlPoint) {
                 setPnlHistory((prev) => appendPnlPoint(prev, msg.pnlPoint as PnlHistoryPoint));
@@ -1048,7 +1135,11 @@ export default function App() {
                 setLiveFeedActive(msg.liveFeedActive || hasAnyLiveTickerPrice(reconciled.tickers));
               }
               if (msg.serverUtc) setServerUtc(msg.serverUtc);
-              reportDataSync({ transport: 'WS_LIVE', syncedAtMs: Date.now() });
+              reportDataSync({
+                transport: 'WS_LIVE',
+                syncedAtMs: Date.now(),
+                dataFreshness: freshnessMetricsRef.current,
+              });
 
               if (reconciled.tickers.length > 0 && reconciled.portfolio) {
                 persistTelemetrySnapshotThrottled({
@@ -1087,13 +1178,19 @@ export default function App() {
                 prevEventTs = eventTs;
                 prevStateRevision = nextRevision;
                 if (needFullSync) {
-                  scheduleFullRefresh(wasPendingRecovery || reconciled.epochChanged);
+                  scheduleFullRefresh(true);
                 }
               } else if (needFullSync || nextPosCount !== prevPosCount || isTradeEvent) {
                 prevPosCount = nextPosCount;
                 prevEventTs = eventTs;
                 prevStateRevision = nextRevision;
-                scheduleFullRefresh(wasPendingRecovery || reconciled.epochChanged);
+                scheduleFullRefresh(
+                  wasPendingRecovery ||
+                    reconciled.epochChanged ||
+                    isTradeEvent ||
+                    nextPosCount !== prevPosCount ||
+                    needFullSync,
+                );
               }
               return;
             }
@@ -1109,6 +1206,7 @@ export default function App() {
                 incomingPositions: Array.isArray(msg.positions) ? (msg.positions as Position[]) : undefined,
                 incomingRevision: incomingRev,
                 incomingEpoch,
+                incomingServerUtc: typeof msg.serverUtc === 'string' ? msg.serverUtc : null,
               });
               if (msg.pnlPoint) {
                 setPnlHistory((prev) => appendPnlPoint(prev, msg.pnlPoint as PnlHistoryPoint));
@@ -1125,7 +1223,11 @@ export default function App() {
                 setAutoExecutionStatus(autoData);
               }
               if (msg.serverUtc) setServerUtc(msg.serverUtc);
-              reportDataSync({ transport: 'WS_LIVE', syncedAtMs: Date.now() });
+              reportDataSync({
+                transport: 'WS_LIVE',
+                syncedAtMs: Date.now(),
+                dataFreshness: freshnessMetricsRef.current,
+              });
 
               if (reconciled.tickers.length > 0 && reconciled.portfolio) {
                 persistTelemetrySnapshotThrottled({
@@ -1171,7 +1273,7 @@ export default function App() {
                 prevEventTs = eventTs;
                 prevStateRevision = nextRevision;
                 if (needFullSync) {
-                  scheduleFullRefresh(wasPendingRecovery || reconciled.epochChanged);
+                  scheduleFullRefresh(true);
                 }
               } else if (
                 needFullSync ||
@@ -1185,7 +1287,7 @@ export default function App() {
                 prevTradingMode = nextMode;
                 prevEventTs = eventTs;
                 prevStateRevision = nextRevision;
-                scheduleFullRefresh(wasPendingRecovery || reconciled.epochChanged);
+                scheduleFullRefresh(true);
               }
             }
           } catch {
@@ -1276,6 +1378,9 @@ export default function App() {
 
     const handleOffline = () => {
       wsConnected = false;
+      if (offlineStartedAtMsRef.current === null) {
+        offlineStartedAtMsRef.current = Date.now();
+      }
       syncTrackerRef.current = {
         ...syncTrackerRef.current,
         staleCacheRecoveryPending: true,
@@ -1289,7 +1394,17 @@ export default function App() {
         inFlightFullAbortRef.current = null;
       }
       stopDirectExchangeWs();
-      reportDataSync({ transport: 'OFFLINE_CACHED' });
+      const nextOfflineFreshness = markDataFreshnessOffline(
+        freshnessMetricsRef.current,
+        Date.now(),
+        initialCachedTsMs,
+      );
+      freshnessMetricsRef.current = nextOfflineFreshness;
+      setDataFreshness(nextOfflineFreshness);
+      reportDataSync({
+        transport: 'OFFLINE_CACHED',
+        dataFreshness: nextOfflineFreshness,
+      });
     };
 
     document.addEventListener('visibilitychange', handleResumeSync);
@@ -1530,7 +1645,7 @@ export default function App() {
             forceAuthoritative: true,
           });
         }
-        await fetchAllState();
+        await fetchAllState({ forceAuthoritative: true });
         broadcastSyncEvent('DATA_MUTATED');
       } else {
         setActionError(extractActionErrorMessage(res, data, t('app.error.actionFailed')));
@@ -1571,7 +1686,7 @@ export default function App() {
             forceAuthoritative: true,
           });
         }
-        await fetchAllState();
+        await fetchAllState({ forceAuthoritative: true });
         broadcastSyncEvent('DATA_MUTATED');
       } else {
         setActionError(extractActionErrorMessage(res, data, t('app.error.actionFailed')));
@@ -1597,7 +1712,7 @@ export default function App() {
         setActionError(extractActionErrorMessage(res, data, t('app.error.actionFailed')));
         return;
       }
-      await fetchAllState();
+      await fetchAllState({ forceAuthoritative: true });
       broadcastSyncEvent('DATA_MUTATED');
     } catch (err) {
       setActionError(formatNetworkErrorMessage(err, t('app.error.actionFailed')));
@@ -1622,7 +1737,7 @@ export default function App() {
           });
         }
         if (alreadyClosed) {
-          await fetchAllState();
+          await fetchAllState({ forceAuthoritative: true });
           broadcastSyncEvent('DATA_MUTATED');
         } else {
           setActionError(errMsg);
@@ -1639,7 +1754,7 @@ export default function App() {
       if (data.pnlPoint) {
         setPnlHistory((prev) => appendPnlPoint(prev, data.pnlPoint as PnlHistoryPoint));
       }
-      await fetchAllState();
+      await fetchAllState({ forceAuthoritative: true });
       broadcastSyncEvent('DATA_MUTATED');
       return {
         ok: true,
@@ -1668,7 +1783,16 @@ export default function App() {
       if (!res.ok) {
         return { ok: false, error: extractActionErrorMessage(res, data, t('app.error.updateSlTpFailed')) };
       }
-      await fetchAllState();
+      if (data.portfolio || Array.isArray(data.positions)) {
+        reconcileMarketPortfolioPositions({
+          incomingPortfolio: data.portfolio as PortfolioSummary | undefined,
+          incomingPositions: Array.isArray(data.positions) ? (data.positions as Position[]) : undefined,
+          incomingRevision: typeof data.stateRevision === 'number' ? data.stateRevision : null,
+          incomingEpoch: typeof data.ledgerEpoch === 'string' ? data.ledgerEpoch : null,
+          forceAuthoritative: true,
+        });
+      }
+      await fetchAllState({ forceAuthoritative: true });
       broadcastSyncEvent('DATA_MUTATED');
       return { ok: true };
     } catch (err) {
@@ -1692,7 +1816,7 @@ export default function App() {
       if (data.autoExecutionStatus) {
         setAutoExecutionStatus(data.autoExecutionStatus as AutoExecutionEngineStatus);
       }
-      await fetchAllState();
+      await fetchAllState({ forceAuthoritative: true });
       broadcastSyncEvent('DATA_MUTATED');
       return true;
     } catch (err) {
@@ -1740,7 +1864,7 @@ export default function App() {
       setEmergencyConfirmOpen(false);
       setUnlockReasonInput('');
       setUnlockErrorMsg(null);
-      await fetchAllState();
+      await fetchAllState({ forceAuthoritative: true });
       broadcastSyncEvent('DATA_MUTATED');
     } catch (err) {
       setActionError(formatNetworkErrorMessage(err, t('app.error.actionFailed')));
@@ -1757,7 +1881,7 @@ export default function App() {
         return;
       }
       setEmergencyConfirmOpen(false);
-      await fetchAllState();
+      await fetchAllState({ forceAuthoritative: true });
       broadcastSyncEvent('DATA_MUTATED');
     } catch (err) {
       setActionError(formatNetworkErrorMessage(err, t('app.error.actionFailed')));
@@ -1797,7 +1921,7 @@ export default function App() {
       });
       setAuthSecretInput('');
       setAuthModalOpen(false);
-      await fetchAllState();
+      await fetchAllState({ forceAuthoritative: true });
     } catch (err) {
       setAuthErrorMsg(formatNetworkErrorMessage(err, t('app.error.actionFailed')));
     } finally {
@@ -1832,7 +1956,7 @@ export default function App() {
       if (data.tradingMode) {
         setTradingMode(data.tradingMode as TradingMode);
       }
-      await fetchAllState();
+      await fetchAllState({ forceAuthoritative: true });
       broadcastSyncEvent('DATA_MUTATED');
       return { ok: true };
     } catch {
@@ -1857,7 +1981,7 @@ export default function App() {
           forceAuthoritative: true,
         });
       }
-      await fetchAllState();
+      await fetchAllState({ forceAuthoritative: true });
       broadcastSyncEvent('DATA_MUTATED');
       return { ok: true };
     } catch {
@@ -1895,7 +2019,7 @@ export default function App() {
           forceAuthoritative: true,
         });
       }
-      await fetchAllState();
+      await fetchAllState({ forceAuthoritative: true });
       broadcastSyncEvent('DATA_MUTATED');
       return { ok: true };
     } catch {
@@ -1915,7 +2039,7 @@ export default function App() {
         return { ok: false, error: data.error || t('auto.err.actionFailed') };
       }
       if (data.status) setAutoExecutionStatus(data.status as AutoExecutionEngineStatus);
-      await fetchAllState();
+      await fetchAllState({ forceAuthoritative: true });
       broadcastSyncEvent('DATA_MUTATED');
       return { ok: true };
     } catch {
@@ -1927,12 +2051,12 @@ export default function App() {
     <div className="min-h-screen bg-[#070B12] text-slate-100">
       {/* Top Bar Contract: [Brand] — [5 single-line nav links] — [1 Primary CTA] */}
       <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-[#070B12]/95 pt-safe">
-        <div className="mx-auto flex h-12 max-w-[1440px] items-center justify-between gap-2 px-3 sm:h-14 sm:gap-4 sm:px-6 lg:gap-8">
+        <div className="mx-auto flex h-12 max-w-[1440px] items-center justify-between gap-1.5 px-2.5 sm:h-14 sm:gap-4 sm:px-6 lg:gap-8">
           {/* Zone 1: Single text element wordmark */}
           <button
             type="button"
             onClick={() => setActiveTab('command')}
-            className="font-display text-base font-bold tracking-tight text-slate-50 whitespace-nowrap shrink-0 sm:text-lg"
+            className="font-display text-sm font-bold tracking-tight text-slate-50 whitespace-nowrap shrink-0 sm:text-lg"
           >
             OMNISENT AI
           </button>
@@ -1958,8 +2082,13 @@ export default function App() {
             ))}
           </nav>
 
-          {/* Zone 3: Smart Run Command Control & Emergency Stop */}
-          <div className="flex items-center gap-2 shrink-0">
+          {/* Zone 3: Next Execution Countdown, Smart Run Command Control & Emergency Stop */}
+          <div className="flex items-center gap-1 sm:gap-2 shrink-0">
+            <NextExecutionCountdown
+              autoExecutionStatus={autoExecutionStatus}
+              tradingMode={tradingMode}
+              onInspectQueue={() => setActiveTab('portfolio')}
+            />
             <SmartRunControl
               tickers={tickers}
               tradingMode={tradingMode}
@@ -1988,7 +2117,7 @@ export default function App() {
                   ? t('app.emergency.ariaStopped')
                   : t('app.emergencyStop')
               }
-              className={`flex min-h-[38px] items-center gap-1.5 rounded-lg px-2.5 sm:px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+              className={`flex min-h-[38px] items-center gap-1 sm:gap-1.5 rounded-lg px-2 sm:px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
                 tradingMode === 'EMERGENCY_STOP'
                   ? 'bg-rose-600 text-white'
                   : 'border border-rose-500/40 bg-rose-500/15 text-rose-300 hover:bg-rose-500/25'
@@ -2159,8 +2288,9 @@ export default function App() {
               </button>
             </div>
           )}
-          {activeTab === 'command' && (
-            <CommandCenter
+          <div key={activeTab} className="animate-view-enter">
+            {activeTab === 'command' && (
+              <CommandCenter
               tickers={tickers}
               selectedTicker={selectedTicker}
               selectedSignal={selectedSignal}
@@ -2172,6 +2302,7 @@ export default function App() {
               tradingMode={tradingMode}
               liveFeedActive={liveFeedActive}
               serverUtc={serverUtc}
+              dataFreshness={dataFreshness}
               onSelectSymbol={handleSelectSymbol}
               onNavigate={(tab) => setActiveTab(tab as NavTab)}
               onRunPipeline={handleRunPipeline}
@@ -2237,8 +2368,28 @@ export default function App() {
                 onSelectRemotePair={handleSelectRemotePair}
                 onRunPipeline={handleRunPipeline}
                 pipelineLoading={pipelineLoading}
-                onOrderPlaced={async () => {
-                  await fetchAllState();
+                onOrderPlaced={async (orderResult) => {
+                  if (orderResult) {
+                    if (orderResult.portfolio || Array.isArray(orderResult.positions) || orderResult.ticker) {
+                      reconcileMarketPortfolioPositions({
+                        incomingTickers: orderResult.ticker ? [orderResult.ticker] : undefined,
+                        incomingPortfolio: orderResult.portfolio,
+                        incomingPositions: Array.isArray(orderResult.positions) ? orderResult.positions : undefined,
+                        incomingRevision:
+                          typeof orderResult.stateRevision === 'number' ? orderResult.stateRevision : null,
+                        incomingEpoch:
+                          typeof orderResult.ledgerEpoch === 'string' ? orderResult.ledgerEpoch : null,
+                        forceAuthoritative: true,
+                      });
+                    }
+                    if (Array.isArray(orderResult.orders)) {
+                      setOrders(orderResult.orders);
+                    }
+                    if (orderResult.pnlPoint) {
+                      setPnlHistory((prev) => appendPnlPoint(prev, orderResult.pnlPoint!));
+                    }
+                  }
+                  await fetchAllState({ forceAuthoritative: true });
                   broadcastSyncEvent('DATA_MUTATED');
                 }}
                 onClosePosition={handleClosePosition}
@@ -2310,6 +2461,7 @@ export default function App() {
               />
             )}
           </Suspense>
+          </div>
         </main>
       </div>
 

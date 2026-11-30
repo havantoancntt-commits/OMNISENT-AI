@@ -108,6 +108,11 @@ const vi = {
   'smartRun.manualSectionTitle': 'Chế độ Quét & Thực thi Thủ công',
   'smartRun.autoActiveBadge': 'AUTO',
   'smartRun.autoStandbyBadge': 'CHỜ',
+  'smartRun.nextExecTitle': 'Thời gian tới chu kỳ thực thi kế tiếp',
+  'smartRun.nextExecShort': 'Chu kỳ tới',
+  'smartRun.nextExecRunning': 'ĐANG QUÉT',
+  'smartRun.nextExecDue': 'ĐẾN HẠN',
+  'smartRun.nextExecStandby': 'ĐANG CHỜ',
 
   // CommandCenter
   'cmd.ariaOverview': 'Tổng quan tài khoản và hệ thống',
@@ -122,6 +127,13 @@ const vi = {
   'cmd.kpi.dataFeed': 'Nguồn dữ liệu',
   'cmd.kpi.liveExchange': 'LIVE EXCHANGE',
   'cmd.kpi.offline': 'OFFLINE',
+  'cmd.freshness.label': 'Độ tươi dữ liệu',
+  'cmd.freshness.grade.REALTIME_SYNCED': 'ĐỒNG BỘ THỰC',
+  'cmd.freshness.grade.WARM_CACHE_RECOVERED': 'KHÔI PHỤC CACHE',
+  'cmd.freshness.grade.CACHED_OFFLINE': 'ĐỆM OFFLINE',
+  'cmd.freshness.grade.STALE_RECOVERY': 'ĐANG LÀM MỚI',
+  'cmd.freshness.cacheDelta': 'Lệch Cache→Live {delta}',
+  'cmd.freshness.liveAge': 'Tuổi gói {age}',
   'cmd.room3d.title': 'Phòng Trading 3D & Hội đồng Robot Phản Biện',
   'cmd.room3d.desc':
     '19 nhân viên robot phân tích, phản biện chéo quanh bàn hội đồng 3D và kiểm duyệt qua Risk Enforcer.',
@@ -398,6 +410,20 @@ const vi = {
   'scanner.runAi': 'RUN AI',
   'scanner.chart.loading': 'Đang chờ dữ liệu nến OHLCV...',
   'scanner.chart.aria': 'Biểu đồ nến OHLCV và vùng Entry/SL/TP',
+  'scanner.chart.candlesCount': '{count} nến',
+  'scanner.chart.zoomIn': 'Phóng to nến',
+  'scanner.chart.zoomOut': 'Thu nhỏ nến',
+  'scanner.chart.zoomReset': 'Đặt lại khung nến',
+  'scanner.chart.expand': 'Mở rộng chiều cao',
+  'scanner.chart.collapse': 'Thu gọn chiều cao',
+  'scanner.chart.toggleEma': 'EMA 9/21',
+  'scanner.chart.toggleVwap': 'VWAP',
+  'scanner.chart.toggleVol': 'Khối lượng',
+  'scanner.chart.toggleLiq': 'Vùng Thanh lý',
+  'scanner.chart.toggleLevels': 'Entry/SL/TP',
+  'scanner.chart.liveBar': 'Nến hiện tại',
+  'scanner.chart.hoverBar': 'Nến đang soi',
+  'scanner.chart.rangeHl': 'Biên độ H/L',
   'scanner.ticket.title': 'Đặt lệnh Spot / Futures ({mode})',
   'scanner.ticket.paperBadge': 'Paper Execution',
   'scanner.ticket.longBtn': 'LONG / MUA',
@@ -427,6 +453,8 @@ const vi = {
   'scanner.ob.price': 'Giá',
   'scanner.ob.qty': 'KL',
   'scanner.ob.usd': 'USD',
+  'scanner.ob.clickHint': 'Chạm để nạp giá Limit',
+  'scanner.ticket.rrPresetAria': 'Đặt Take Profit theo tỷ lệ R:R {rr}',
   'scanner.ob.unavailable':
     'Dữ liệu Order Book L2 từ {exchange} tạm thời không khả dụng.',
   'scanner.ob.loading': 'Đang tải Order Book thực tế từ sàn...',
@@ -600,8 +628,15 @@ const vi = {
   'd3.footerBaseline':
     'Đang ghi nhận đường cơ sở $0.00 theo thời gian thực — mở lệnh Paper hoặc bật Smart RUN để theo dõi đường cong Realized & Unrealized PnL.',
   'd3.footerInteractive':
-    'Rê chuột hoặc chạm lên biểu đồ để đối chiếu chính xác Realized, Unrealized và Net PnL theo từng mốc thời gian.',
+    'Cuộn chuột hoặc chụm ngón tay để phóng to, kéo ngang để trượt khung giờ, nhấp đúp để đặt lại.',
   'd3.footerOpenPos': 'Vị thế mở: {count}',
+  'd3.zoomIn': 'Phóng to biểu đồ PnL',
+  'd3.zoomOut': 'Thu nhỏ biểu đồ PnL',
+  'd3.panLeft': 'Trượt sang trái (quá khứ)',
+  'd3.panRight': 'Trượt sang phải (gần nhất)',
+  'd3.resetZoom': 'Đặt lại khung giờ',
+  'd3.resetBtnLabel': 'Đặt lại',
+  'd3.inspectedRange': 'Khung soi',
 
   // ExchangeSecurityHub
   'sec.status.publicFeed': 'PUBLIC FEED',
@@ -831,6 +866,7 @@ const vi = {
   'pwa.syncPulseLabel': 'Đang làm mới...',
   'pwa.syncDoneToast': 'Đã đồng bộ ({ms}ms)',
   'pwa.standaloneUpdateMsg': 'Có phiên bản App mới — chạm để đồng bộ ngay',
+  'pwa.freshnessLabel': 'Độ tươi dữ liệu',
 
   // Autonomous 9-Gate Auto-Execution Engine
   'auto.title': 'Động Cơ Vào Lệnh Tự Động 9 Cổng (Autonomous Execution)',
@@ -1024,6 +1060,11 @@ const en: Record<keyof typeof vi, string> = {
   'smartRun.manualSectionTitle': 'Manual Market Scan & Execution',
   'smartRun.autoActiveBadge': 'AUTO',
   'smartRun.autoStandbyBadge': 'STBY',
+  'smartRun.nextExecTitle': 'Time to Next Execution',
+  'smartRun.nextExecShort': 'Next Exec',
+  'smartRun.nextExecRunning': 'SCANNING',
+  'smartRun.nextExecDue': 'DUE NOW',
+  'smartRun.nextExecStandby': 'STANDBY',
 
   // CommandCenter
   'cmd.ariaOverview': 'Portfolio and system telemetry overview',
@@ -1038,6 +1079,13 @@ const en: Record<keyof typeof vi, string> = {
   'cmd.kpi.dataFeed': 'Market Feed',
   'cmd.kpi.liveExchange': 'LIVE EXCHANGE',
   'cmd.kpi.offline': 'OFFLINE',
+  'cmd.freshness.label': 'Data Freshness',
+  'cmd.freshness.grade.REALTIME_SYNCED': 'LIVE SYNCED',
+  'cmd.freshness.grade.WARM_CACHE_RECOVERED': 'CACHE RECOVERED',
+  'cmd.freshness.grade.CACHED_OFFLINE': 'OFFLINE CACHE',
+  'cmd.freshness.grade.STALE_RECOVERY': 'STALE SYNC',
+  'cmd.freshness.cacheDelta': 'Δ Cache→Live {delta}',
+  'cmd.freshness.liveAge': 'Age {age}',
   'cmd.room3d.title': '3D Trading Floor & Adversarial AI Council',
   'cmd.room3d.desc':
     '19 specialized autonomous agents debating across the 3D conference table with deterministic Risk Enforcer oversight.',
@@ -1316,6 +1364,20 @@ const en: Record<keyof typeof vi, string> = {
   'scanner.runAi': 'RUN AI',
   'scanner.chart.loading': 'Awaiting live OHLCV candle stream...',
   'scanner.chart.aria': 'OHLCV Candlestick Chart with Entry, Stop Loss, and Take Profit overlays',
+  'scanner.chart.candlesCount': '{count} bars',
+  'scanner.chart.zoomIn': 'Zoom in candles',
+  'scanner.chart.zoomOut': 'Zoom out candles',
+  'scanner.chart.zoomReset': 'Reset candle window',
+  'scanner.chart.expand': 'Expand height',
+  'scanner.chart.collapse': 'Compact height',
+  'scanner.chart.toggleEma': 'EMA 9/21',
+  'scanner.chart.toggleVwap': 'VWAP',
+  'scanner.chart.toggleVol': 'Volume',
+  'scanner.chart.toggleLiq': 'Liq Zones',
+  'scanner.chart.toggleLevels': 'Entry/SL/TP',
+  'scanner.chart.liveBar': 'Latest Bar',
+  'scanner.chart.hoverBar': 'Inspected Bar',
+  'scanner.chart.rangeHl': 'Range H/L',
   'scanner.ticket.title': 'Spot / Futures Execution Ticket ({mode})',
   'scanner.ticket.paperBadge': 'Paper Execution',
   'scanner.ticket.longBtn': 'LONG / BUY',
@@ -1346,6 +1408,8 @@ const en: Record<keyof typeof vi, string> = {
   'scanner.ob.price': 'Price',
   'scanner.ob.qty': 'Size',
   'scanner.ob.usd': 'USD',
+  'scanner.ob.clickHint': 'Tap row to stage Limit price',
+  'scanner.ticket.rrPresetAria': 'Set Take Profit at {rr} Risk-to-Reward',
   'scanner.ob.unavailable':
     'L2 Order Book stream from {exchange} is temporarily unavailable.',
   'scanner.ob.loading': 'Loading live L2 Order Book depth...',
@@ -1519,8 +1583,15 @@ const en: Record<keyof typeof vi, string> = {
   'd3.footerBaseline':
     'Tracking $0.00 real-time baseline — open a Paper trade or run Smart RUN to chart Realized & Unrealized PnL curves.',
   'd3.footerInteractive':
-    'Hover or touch anywhere on the chart to inspect exact Realized, Unrealized, and Net PnL at each timestamp.',
+    'Scroll or pinch to zoom, drag to pan across time-frames, hover to inspect, double-click to reset.',
   'd3.footerOpenPos': 'Open positions: {count}',
+  'd3.zoomIn': 'Zoom in PnL chart',
+  'd3.zoomOut': 'Zoom out PnL chart',
+  'd3.panLeft': 'Pan earlier in PnL history',
+  'd3.panRight': 'Pan later in PnL history',
+  'd3.resetZoom': 'Reset PnL chart zoom',
+  'd3.resetBtnLabel': 'Reset',
+  'd3.inspectedRange': 'Inspected',
 
   // ExchangeSecurityHub
   'sec.status.publicFeed': 'PUBLIC FEED',
@@ -1750,6 +1821,7 @@ const en: Record<keyof typeof vi, string> = {
   'pwa.syncPulseLabel': 'Syncing...',
   'pwa.syncDoneToast': 'Synced ({ms}ms)',
   'pwa.standaloneUpdateMsg': 'App update ready — tap to sync',
+  'pwa.freshnessLabel': 'Data Freshness',
 
   // Autonomous 9-Gate Auto-Execution Engine
   'auto.title': '9-Gate Autonomous Execution Engine',

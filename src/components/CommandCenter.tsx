@@ -12,6 +12,10 @@ import { formatAssetPrice } from '../engine/symbolSearch';
 import { isSameTickerSelection } from '../engine/pairSelection';
 import { computeFeedHealthMetrics } from '../engine/priceFeedGuard';
 import { pickBestBenchmarkTicker } from '../pwa/directPriceSync';
+import {
+  formatFreshnessDuration,
+  type DataFreshnessMetrics,
+} from '../pwa/syncReconciliation';
 import type {
   AgentState,
   ClosePositionResponse,
@@ -60,6 +64,7 @@ interface CommandCenterProps {
   tradingMode: TradingMode;
   liveFeedActive: boolean;
   serverUtc: string;
+  dataFreshness?: DataFreshnessMetrics | null;
   onSelectSymbol: (symbol: string, marketType: MarketTicker['marketType'], exchange?: string) => void;
   onNavigate: (tab: string) => void;
   onRunPipeline: (symbol: string, marketType: MarketTicker['marketType'], exchange?: string) => void;
@@ -82,6 +87,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
   tradingMode,
   liveFeedActive,
   serverUtc,
+  dataFreshness = null,
   onSelectSymbol,
   onNavigate,
   onRunPipeline,
@@ -193,8 +199,24 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
             </p>
           </div>
 
-          <div className="rounded-xl border border-slate-800/90 bg-[#0E1522] p-4">
-            <p className="truncate text-xs text-slate-400">{t('cmd.kpi.dataFeed')}</p>
+          <div className="min-w-0 rounded-xl border border-slate-800/90 bg-[#0E1522] p-4">
+            <div className="flex flex-wrap items-center justify-between gap-1">
+              <p className="text-xs text-slate-400">{t('cmd.kpi.dataFeed')}</p>
+              {dataFreshness && (
+                <span
+                  data-testid="data-freshness-grade"
+                  className={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[9px] font-semibold whitespace-nowrap ${
+                    dataFreshness.grade === 'REALTIME_SYNCED'
+                      ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
+                      : dataFreshness.grade === 'WARM_CACHE_RECOVERED'
+                        ? 'border-cyan-500/35 bg-cyan-500/10 text-cyan-300'
+                        : 'border-amber-500/35 bg-amber-500/10 text-amber-300'
+                  }`}
+                >
+                  {t(`cmd.freshness.grade.${dataFreshness.grade}`)}
+                </span>
+              )}
+            </div>
             <p
               className={`mt-1.5 truncate font-display text-base font-semibold sm:text-xl ${
                 liveFeedActive ? 'text-emerald-400' : 'text-amber-400'
@@ -202,11 +224,34 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
             >
               {liveFeedActive ? t('cmd.kpi.liveExchange') : t('cmd.kpi.offline')}
             </p>
-            <p className="mt-1 truncate font-mono text-[11px] tabular-nums text-slate-400">
+            <p className="mt-1 font-mono text-[11px] tabular-nums leading-snug text-slate-400">
               {feedHealth.realtimeWsCount > 0
                 ? `${t(`feed.tier.${feedHealth.freshness}`)} · WS ${feedHealth.realtimeWsCount}/${feedHealth.liveCount} · ${t('feed.latencyLabel', { ms: feedHealth.medianLatencyMs })}`
                 : `${t(`feed.tier.${feedHealth.freshness}`)} · UTC ${serverUtc ? serverUtc.slice(11, 19) : '--:--:--'}`}
             </p>
+            {dataFreshness && (
+              <div
+                data-testid="data-freshness-indicator"
+                title={
+                  dataFreshness.cacheToLiveDeltaMs !== null
+                    ? `${t('cmd.freshness.label')} · ${t('cmd.freshness.cacheDelta', {
+                        delta: formatFreshnessDuration(dataFreshness.cacheToLiveDeltaMs),
+                      })}`
+                    : t('cmd.freshness.label')
+                }
+                className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[10px] tabular-nums text-slate-400"
+              >
+                <span className="font-sans text-slate-500">{t('cmd.freshness.label')}:</span>
+                <span className="text-slate-200">
+                  {formatFreshnessDuration(dataFreshness.liveAgeMs)}
+                </span>
+                {dataFreshness.cacheToLiveDeltaMs !== null && (
+                  <span className="text-cyan-300">
+                    · Δ Cache {formatFreshnessDuration(dataFreshness.cacheToLiveDeltaMs)}
+                  </span>
+                )}
+              </div>
+            )}
           </div>
         </div>
       </section>

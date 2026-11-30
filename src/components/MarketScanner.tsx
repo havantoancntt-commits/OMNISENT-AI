@@ -13,6 +13,10 @@ import {
   formatCompactUsd,
   getSmartPriceDecimals,
 } from '../engine/symbolSearch';
+import {
+  computeOrderBookDepthLevels,
+  computeRMultipleTpPrice,
+} from '../engine/chartGeometry';
 import { isSameTickerSelection } from '../engine/pairSelection';
 import {
   classifyFeedFreshness,
@@ -28,8 +32,11 @@ import type {
   MarketTicker,
   MarketType,
   OrderBookSnapshot,
+  OrderRecord,
   OrderSide,
   OrderType,
+  PnlHistoryPoint,
+  PortfolioSummary,
   Position,
   QuantIntelligenceSnapshot,
   RiskCheckResult,
@@ -63,7 +70,15 @@ interface MarketScannerProps {
   ) => Promise<void>;
   onRunPipeline?: (symbol: string, marketType: MarketType, exchange?: string) => void;
   pipelineLoading?: boolean;
-  onOrderPlaced: () => void;
+  onOrderPlaced: (orderResult?: {
+    portfolio?: PortfolioSummary;
+    positions?: Position[];
+    orders?: OrderRecord[];
+    ticker?: MarketTicker;
+    pnlPoint?: PnlHistoryPoint | null;
+    stateRevision?: number;
+    ledgerEpoch?: string;
+  }) => void | Promise<void>;
   onClosePosition?: (id: string) => Promise<ClosePositionResponse | void> | void;
   onUpdateSlTp?: (id: string, stopLoss: number, takeProfit: number) => Promise<{ ok: boolean; error?: string }>;
 }
@@ -411,7 +426,7 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
             price: data.position.entryPrice,
           }),
         });
-        onOrderPlaced();
+        await onOrderPlaced(data);
       }
     } catch {
       setOrderFeedback({ ok: false, text: t('scanner.ticket.networkErr') });
@@ -806,11 +821,11 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
                       {active.symbol}
                     </h2>
                     <span
-                      className={`font-mono text-lg font-bold tabular-nums transition-colors duration-200 ${
+                      className={`rounded-md px-1.5 py-0.5 font-mono text-lg font-bold tabular-nums transition-colors duration-200 ${
                         tickDir === 'UP'
-                          ? 'text-emerald-400'
+                          ? 'animate-tick-up text-emerald-400'
                           : tickDir === 'DOWN'
-                            ? 'text-rose-400'
+                            ? 'animate-tick-down text-rose-400'
                             : 'text-slate-100'
                       }`}
                     >
@@ -901,6 +916,7 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
                 <CandlestickChart
                   candles={liveCandles}
                   indicators={indicators}
+                  interval={interval}
                   livePrice={active.lastPrice}
                   entryPrice={chartEntryPrice}
                   stopLoss={chartStopLoss}
@@ -1052,10 +1068,10 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
                   <button
                     type="button"
                     onClick={() => setSide('LONG')}
-                    className={`min-h-[44px] rounded-lg text-sm font-semibold transition-colors ${
+                    className={`btn-tactile min-h-[44px] rounded-lg text-sm font-semibold ${
                       side === 'LONG'
                         ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/50'
-                        : 'bg-slate-900 text-slate-400 border border-slate-800'
+                        : 'bg-slate-900 text-slate-400 border border-slate-800 hover:border-slate-700 hover:text-slate-200'
                     }`}
                   >
                     {t('scanner.ticket.longBtn')}
@@ -1064,10 +1080,10 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
                     type="button"
                     disabled={active.marketType === 'SPOT'}
                     onClick={() => setSide('SHORT')}
-                    className={`min-h-[44px] rounded-lg text-sm font-semibold transition-colors disabled:opacity-40 ${
+                    className={`btn-tactile min-h-[44px] rounded-lg text-sm font-semibold disabled:opacity-40 ${
                       side === 'SHORT'
                         ? 'bg-rose-500/20 text-rose-300 border border-rose-500/50'
-                        : 'bg-slate-900 text-slate-400 border border-slate-800'
+                        : 'bg-slate-900 text-slate-400 border border-slate-800 hover:border-slate-700 hover:text-slate-200'
                     }`}
                   >
                     {t('scanner.ticket.shortBtn')}
@@ -1091,9 +1107,31 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
                   </div>
 
                   <div>
-                    <label className="mb-1 block text-xs text-slate-400" htmlFor="order-leverage">
-                      {t('scanner.ticket.leverage', { max: riskConfig.maxLeverage })}
-                    </label>
+                    <div className="mb-1 flex items-center justify-between gap-2">
+                      <label className="block text-xs text-slate-400" htmlFor="order-leverage">
+                        {t('scanner.ticket.leverage', { max: riskConfig.maxLeverage })}
+                      </label>
+                      {active.marketType !== 'SPOT' && (
+                        <div className="flex items-center gap-1">
+                          {[1, 2, 3]
+                            .filter((lv) => lv <= Math.max(1, riskConfig.maxLeverage))
+                            .map((lv) => (
+                              <button
+                                key={lv}
+                                type="button"
+                                onClick={() => setLeverage(lv)}
+                                className={`btn-tactile rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                                  leverage === lv
+                                    ? 'bg-cyan-500/25 text-cyan-300 border border-cyan-500/40'
+                                    : 'bg-slate-900 text-slate-400 border border-slate-800 hover:text-slate-200'
+                                }`}
+                              >
+                                {lv}x
+                              </button>
+                            ))}
+                        </div>
+                      )}
+                    </div>
                     <input
                       id="order-leverage"
                       type="number"
@@ -1108,24 +1146,59 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
                   </div>
                 </div>
 
-                {/* Explicit Optional Price Fill Helpers (Zero Auto-Defaults) */}
-                <div className="mt-3 flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={applyMarketAtrLevels}
-                    className="min-h-[34px] rounded-lg border border-slate-700 bg-slate-900 px-2.5 text-[11px] font-medium text-slate-200 hover:border-cyan-500/50 hover:text-cyan-300"
-                  >
-                    {t('scanner.ticket.fillMarketAtr')}
-                  </button>
-                  {matchedSignal && matchedSignal.direction !== 'NO_TRADE' && (
+                {/* Explicit Optional Price Fill Helpers + 1-Tap R:R Multipliers */}
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={applyMarketAtrLevels}
+                      className="btn-tactile min-h-[34px] rounded-lg border border-slate-700 bg-slate-900 px-2.5 text-[11px] font-medium text-slate-200 hover:border-cyan-500/50 hover:text-cyan-300"
+                    >
+                      {t('scanner.ticket.fillMarketAtr')}
+                    </button>
+                    {matchedSignal && matchedSignal.direction !== 'NO_TRADE' && (
                       <button
                         type="button"
                         onClick={applyAiSignalLevels}
-                        className="min-h-[34px] rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-2.5 text-[11px] font-medium text-cyan-300 hover:bg-cyan-500/25"
+                        className="btn-tactile min-h-[34px] rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-2.5 text-[11px] font-medium text-cyan-300 hover:bg-cyan-500/25"
                       >
                         {t('scanner.ticket.fillAiSignal', { dir: matchedSignal.direction })}
                       </button>
                     )}
+                  </div>
+
+                  {/* Quick R:R Target Calculators (when Entry + SL are populated) */}
+                  {Number(stopLoss) > 0 && (orderType === 'MARKET' ? active.lastPrice > 0 : Number(entryPrice) > 0) && (
+                    <div className="flex items-center gap-1">
+                      {[1.5, 2, 3].map((rr) => {
+                        const baseEntry = orderType === 'MARKET' ? active.lastPrice : Number(entryPrice);
+                        const computedTp = computeRMultipleTpPrice({
+                          entryPrice: baseEntry,
+                          stopLoss: Number(stopLoss),
+                          side,
+                          rrMultiplier: rr,
+                        });
+                        if (computedTp === null) return null;
+                        const activeRr = Math.abs(Number(takeProfit) - computedTp) <= 1e-8;
+                        return (
+                          <button
+                            key={rr}
+                            type="button"
+                            onClick={() => setTakeProfit(String(computedTp))}
+                            aria-label={t('scanner.ticket.rrPresetAria', { rr: `1:${rr}` })}
+                            title={t('scanner.ticket.rrPresetAria', { rr: `1:${rr}` })}
+                            className={`btn-tactile min-h-[30px] rounded-md px-2 font-mono text-[10.5px] tabular-nums ${
+                              activeRr
+                                ? 'border border-emerald-500/50 bg-emerald-500/20 text-emerald-300'
+                                : 'border border-slate-800 bg-[#070B12] text-slate-300 hover:border-emerald-500/40 hover:text-emerald-300'
+                            }`}
+                          >
+                            {rr}R
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
 
                 <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -1248,7 +1321,7 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
                 <button
                   type="submit"
                   disabled={submitting}
-                  className={`mt-4 flex min-h-[46px] w-full items-center justify-center rounded-lg px-4 py-2.5 text-sm font-semibold text-white transition-colors disabled:opacity-50 ${
+                  className={`btn-tactile mt-4 flex min-h-[46px] w-full items-center justify-center rounded-lg px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50 ${
                     side === 'LONG'
                       ? 'bg-emerald-600 hover:bg-emerald-500'
                       : 'bg-rose-600 hover:bg-rose-500'
@@ -1260,57 +1333,106 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
                 </button>
               </form>
 
-              {/* L2 Order Book Depth */}
+              {/* Interactive L2 Order Book Depth with Heat-Bars & Click-to-Fill Limit */}
               <div className="rounded-xl border border-slate-800/90 bg-[#0E1522] p-4 md:col-span-5">
-                <div className="flex items-center justify-between">
-                  <h3 className="font-display text-sm font-semibold text-slate-100">
-                    Order Book Depth
-                  </h3>
-                  <span className="font-mono text-[11px] tabular-nums text-slate-400">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h3 className="font-display text-sm font-semibold text-slate-100">
+                      Order Book Depth
+                    </h3>
+                    <p className="text-[10px] text-slate-400">{t('scanner.ob.clickHint')}</p>
+                  </div>
+                  <span className="font-mono text-[11px] tabular-nums text-slate-300">
                     Imbalance {orderBook ? `${(orderBook.imbalanceRatio * 100).toFixed(1)}%` : '--'}
                   </span>
                 </div>
 
-                {orderBook && orderBook.bids.length > 0 && orderBook.asks.length > 0 ? (
-                  <div className="mt-3 space-y-2 font-mono text-xs tabular-nums">
-                    <div className="grid grid-cols-3 text-[11px] text-slate-500">
-                      <span>{t('scanner.ob.price')}</span>
-                      <span className="text-right">{t('scanner.ob.qty')}</span>
-                      <span className="text-right">{t('scanner.ob.usd')}</span>
-                    </div>
+                {orderBook && orderBook.bids.length > 0 && orderBook.asks.length > 0 ? (() => {
+                  const depthData = computeOrderBookDepthLevels(
+                    orderBook.asks,
+                    orderBook.bids,
+                    6,
+                  );
+                  return (
+                    <div className="mt-3 space-y-2 font-mono text-xs tabular-nums">
+                      <div className="grid grid-cols-3 text-[11px] text-slate-500 px-1">
+                        <span>{t('scanner.ob.price')}</span>
+                        <span className="text-right">{t('scanner.ob.qty')}</span>
+                        <span className="text-right">{t('scanner.ob.usd')}</span>
+                      </div>
 
-                    <div className="space-y-1">
-                      {orderBook.asks
-                        .slice(0, 5)
-                        .reverse()
-                        .map((a, idx) => (
-                          <div key={idx} className="grid grid-cols-3 text-rose-400">
-                            <span>{a.price.toFixed(getSmartPriceDecimals(a.price))}</span>
-                            <span className="text-right text-slate-300">{a.quantity}</span>
-                            <span className="text-right text-slate-400">
-                              ${a.totalUsd.toLocaleString('en-US')}
-                            </span>
-                          </div>
-                        ))}
-                    </div>
+                      <div className="space-y-0.5">
+                        {depthData.asks.map((a, idx) => {
+                          const pxStr = a.price.toFixed(getSmartPriceDecimals(a.price));
+                          return (
+                            <button
+                              key={`ask-${idx}`}
+                              type="button"
+                              onClick={() => {
+                                setOrderType('LIMIT');
+                                setEntryPrice(pxStr);
+                              }}
+                              title={t('scanner.ob.clickHint')}
+                              className="relative grid w-full grid-cols-3 items-center overflow-hidden rounded px-1.5 py-1 text-left transition-colors hover:bg-rose-500/15"
+                            >
+                              <span
+                                aria-hidden="true"
+                                className="pointer-events-none absolute top-0 right-0 bottom-0 bg-rose-500/15 transition-all duration-200"
+                                style={{ width: `${a.depthPct}%` }}
+                              />
+                              <span className="relative text-rose-400">{pxStr}</span>
+                              <span className="relative text-right text-slate-200">{a.quantity}</span>
+                              <span className="relative text-right text-slate-400">
+                                ${a.totalUsd.toLocaleString('en-US')}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
 
-                    <div className="border-y border-slate-800 py-1.5 text-center text-sm font-semibold text-cyan-300">
-                      {formatAssetPrice(active.lastPrice)} · Spread {orderBook.spreadBps.toFixed(2)} bps
-                    </div>
+                      <div
+                        className={`rounded border-y border-slate-800 py-1.5 text-center text-sm font-semibold ${
+                          tickDir === 'UP'
+                            ? 'animate-tick-up text-emerald-300'
+                            : tickDir === 'DOWN'
+                              ? 'animate-tick-down text-rose-300'
+                              : 'text-cyan-300'
+                        }`}
+                      >
+                        {formatAssetPrice(active.lastPrice)} · Spread {orderBook.spreadBps.toFixed(2)} bps
+                      </div>
 
-                    <div className="space-y-1">
-                      {orderBook.bids.slice(0, 5).map((b, idx) => (
-                        <div key={idx} className="grid grid-cols-3 text-emerald-400">
-                          <span>{b.price.toFixed(getSmartPriceDecimals(b.price))}</span>
-                          <span className="text-right text-slate-300">{b.quantity}</span>
-                          <span className="text-right text-slate-400">
-                            ${b.totalUsd.toLocaleString('en-US')}
-                          </span>
-                        </div>
-                      ))}
+                      <div className="space-y-0.5">
+                        {depthData.bids.map((b, idx) => {
+                          const pxStr = b.price.toFixed(getSmartPriceDecimals(b.price));
+                          return (
+                            <button
+                              key={`bid-${idx}`}
+                              type="button"
+                              onClick={() => {
+                                setOrderType('LIMIT');
+                                setEntryPrice(pxStr);
+                              }}
+                              title={t('scanner.ob.clickHint')}
+                              className="relative grid w-full grid-cols-3 items-center overflow-hidden rounded px-1.5 py-1 text-left transition-colors hover:bg-emerald-500/15"
+                            >
+                              <span
+                                aria-hidden="true"
+                                className="pointer-events-none absolute top-0 right-0 bottom-0 bg-emerald-500/15 transition-all duration-200"
+                                style={{ width: `${b.depthPct}%` }}
+                              />
+                              <span className="relative text-emerald-400">{pxStr}</span>
+                              <span className="relative text-right text-slate-200">{b.quantity}</span>
+                              <span className="relative text-right text-slate-400">
+                                ${b.totalUsd.toLocaleString('en-US')}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
-                  </div>
-                ) : (
+                  );
+                })() : (
                   <p className="mt-6 text-xs text-slate-400">
                     {orderBook?.dataStatus === 'UNAVAILABLE'
                       ? t('scanner.ob.unavailable', { exchange: active.exchange })

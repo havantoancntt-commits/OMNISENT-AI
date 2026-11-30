@@ -1,9 +1,15 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as d3 from 'd3';
+import { ChevronLeft, ChevronRight, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react';
 import {
+  computeMaxZoomScale,
   computePnlDomain,
+  computePnlTimeBounds,
+  computeZoomTransformForRange,
   filterPnlHistoryByWindow,
   formatSignedUsd,
+  formatZoomRangeLabel,
+  slicePnlPointsInRange,
   summarizePnlSeries,
   type PnlSeriesVisibility,
 } from '../engine/pnlHistory';
@@ -18,6 +24,13 @@ interface PortfolioPnlD3ChartProps {
   openPositionsCount: number;
 }
 
+interface ZoomUiState {
+  k: number;
+  startMs: number;
+  endMs: number;
+  isZoomed: boolean;
+}
+
 export const PortfolioPnlD3Chart: React.FC<PortfolioPnlD3ChartProps> = ({
   history,
   currentRealizedUsd,
@@ -28,6 +41,14 @@ export const PortfolioPnlD3Chart: React.FC<PortfolioPnlD3ChartProps> = ({
   const { t } = useI18n();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const interactionRectRef = useRef<SVGRectElement | null>(null);
+  const zoomBehaviorRef = useRef<d3.ZoomBehavior<SVGRectElement, unknown> | null>(null);
+  const currentTransformRef = useRef<d3.ZoomTransform>(d3.zoomIdentity);
+  const inspectedRangeRef = useRef<[number, number] | null>(null);
+  const isDraggingRef = useRef(false);
+  const lastHoveredClientXRef = useRef<number | null>(null);
+  const rafZoomSyncRef = useRef<number | null>(null);
+  const innerWRef = useRef<number>(640);
 
   const timeWindows: Array<{ id: PnlTimeWindow; label: string }> = [
     { id: '15m', label: '15m' },
@@ -45,6 +66,15 @@ export const PortfolioPnlD3Chart: React.FC<PortfolioPnlD3ChartProps> = ({
     net: true,
   });
   const [hoveredPoint, setHoveredPoint] = useState<PnlHistoryPoint | null>(null);
+  const [zoomUi, setZoomUi] = useState<ZoomUiState>(() => {
+    const now = Date.now();
+    return {
+      k: 1,
+      startMs: now - 60_000,
+      endMs: now,
+      isZoomed: false,
+    };
+  });
 
   // Measure container width responsively across Desktop & Mobile
   useEffect(() => {
@@ -64,6 +94,15 @@ export const PortfolioPnlD3Chart: React.FC<PortfolioPnlD3ChartProps> = ({
     }
     window.addEventListener('resize', updateWidth);
     return () => window.removeEventListener('resize', updateWidth);
+  }, []);
+
+  // Cleanup any pending animation frame on unmount
+  useEffect(() => {
+    return () => {
+      if (rafZoomSyncRef.current !== null) {
+        window.cancelAnimationFrame(rafZoomSyncRef.current);
+      }
+    };
   }, []);
 
   // Ensure live fallback point if parent portfolio updated ahead of history sync
@@ -89,16 +128,28 @@ export const PortfolioPnlD3Chart: React.FC<PortfolioPnlD3ChartProps> = ({
     [effectiveHistory, timeWindow],
   );
 
-  const summary = useMemo(() => summarizePnlSeries(visiblePoints), [visiblePoints]);
-
-  const activePoint = hoveredPoint ?? visiblePoints[visiblePoints.length - 1] ?? null;
-
-  // Clear stale hover if window changes
-  useEffect(() => {
+  // Reset zoom and hover cleanly whenever the user switches top-level timeframe tabs
+  const handleSelectTimeWindow = useCallback((nextWin: PnlTimeWindow) => {
+    inspectedRangeRef.current = null;
+    currentTransformRef.current = d3.zoomIdentity;
     setHoveredPoint(null);
-  }, [timeWindow]);
+    setTimeWindow(nextWin);
+  }, []);
 
-  // Render crisp D3.js SVG paths, scales, axes, gradients, and interactive bisector
+  const inspectedSlice = useMemo(() => {
+    if (!zoomUi.isZoomed) return visiblePoints;
+    return slicePnlPointsInRange(visiblePoints, zoomUi.startMs, zoomUi.endMs).inspectedPoints;
+  }, [visiblePoints, zoomUi.isZoomed, zoomUi.startMs, zoomUi.endMs]);
+
+  const summary = useMemo(() => summarizePnlSeries(inspectedSlice), [inspectedSlice]);
+
+  const activePoint =
+    hoveredPoint ??
+    inspectedSlice[inspectedSlice.length - 1] ??
+    visiblePoints[visiblePoints.length - 1] ??
+    null;
+
+  // Render crisp D3.js SVG paths, scales, axes, gradients, interactive zoom/pan, and bisector crosshair
   useEffect(() => {
     const svgEl = svgRef.current;
     if (!svgEl || visiblePoints.length === 0) return;
@@ -113,6 +164,7 @@ export const PortfolioPnlD3Chart: React.FC<PortfolioPnlD3ChartProps> = ({
     };
     const innerW = Math.max(120, width - margin.left - margin.right);
     const innerH = Math.max(100, height - margin.top - margin.bottom);
+    innerWRef.current = innerW;
 
     const svg = d3.select(svgEl);
     svg.selectAll('*').remove();
@@ -140,104 +192,6 @@ export const PortfolioPnlD3Chart: React.FC<PortfolioPnlD3ChartProps> = ({
     unrealizedGrad.append('stop').attr('offset', '0%').attr('stop-color', '#38bdf8').attr('stop-opacity', 0.2);
     unrealizedGrad.append('stop').attr('offset', '100%').attr('stop-color', '#38bdf8').attr('stop-opacity', 0.01);
 
-    const g = svg.append('g').attr('transform', `translate(${margin.left},${margin.top})`);
-
-    const minTs = visiblePoints[0].timestampMs;
-    const maxTs = visiblePoints[visiblePoints.length - 1].timestampMs;
-    const xDomain: [Date, Date] =
-      maxTs > minTs
-        ? [new Date(minTs), new Date(maxTs)]
-        : [new Date(minTs - 60_000), new Date(minTs + 60_000)];
-
-    const yDomain = computePnlDomain(visiblePoints, visibility);
-
-    const xScale = d3.scaleTime().domain(xDomain).range([0, innerW]);
-    const yScale = d3.scaleLinear().domain(yDomain).nice(5).range([innerH, 0]);
-
-    // Horizontal Gridlines
-    const yTicks = yScale.ticks(5);
-    g.append('g')
-      .attr('class', 'grid-lines')
-      .selectAll('line')
-      .data(yTicks)
-      .join('line')
-      .attr('x1', 0)
-      .attr('x2', innerW)
-      .attr('y1', (d) => yScale(d))
-      .attr('y2', (d) => yScale(d))
-      .attr('stroke', '#1e293b')
-      .attr('stroke-width', 1);
-
-    // Highlighted $0.00 Zero Baseline
-    const zeroY = yScale(0);
-    if (zeroY >= 0 && zeroY <= innerH) {
-      g.append('line')
-        .attr('x1', 0)
-        .attr('x2', innerW)
-        .attr('y1', zeroY)
-        .attr('y2', zeroY)
-        .attr('stroke', '#475569')
-        .attr('stroke-width', 1.25)
-        .attr('stroke-dasharray', '4 4');
-    }
-
-    // Y Axis
-    const yAxis = d3
-      .axisLeft(yScale)
-      .ticks(5)
-      .tickSize(0)
-      .tickPadding(8)
-      .tickFormat((d) => {
-        const num = Number(d);
-        const abs = Math.abs(num);
-        const formatted =
-          abs >= 1000
-            ? `$${(abs / 1000).toFixed(1)}k`
-            : `$${abs.toFixed(abs < 10 && abs !== 0 ? 1 : 0)}`;
-        if (num > 0) return `+${formatted}`;
-        if (num < 0) return `-${formatted}`;
-        return '$0';
-      });
-
-    const yAxisG = g.append('g').call(yAxis);
-    yAxisG.select('.domain').remove();
-    yAxisG
-      .selectAll('text')
-      .attr('fill', '#94a3b8')
-      .attr('font-size', isCompact ? '10px' : '11px')
-      .style('font-family', 'ui-monospace, SFMono-Regular, Menlo, monospace')
-      .style('font-variant-numeric', 'tabular-nums');
-
-    // X Axis (include seconds automatically whenever visible time span is under 20 minutes)
-    const spanMs = Math.max(0, maxTs - minTs);
-    const useSeconds = timeWindow === '15m' || spanMs < 20 * 60_000;
-    const xTickCount = isCompact ? 4 : 5;
-    const xAxis = d3
-      .axisBottom(xScale)
-      .ticks(xTickCount)
-      .tickSize(0)
-      .tickPadding(8)
-      .tickFormat((d) => {
-        const dt = d instanceof Date ? d : new Date(Number(d));
-        const hh = String(dt.getHours()).padStart(2, '0');
-        const mm = String(dt.getMinutes()).padStart(2, '0');
-        const ss = String(dt.getSeconds()).padStart(2, '0');
-        return useSeconds ? `${hh}:${mm}:${ss}` : `${hh}:${mm}`;
-      });
-
-    const xAxisG = g
-      .append('g')
-      .attr('transform', `translate(0,${innerH})`)
-      .call(xAxis);
-    xAxisG.select('.domain').attr('stroke', '#1e293b');
-    xAxisG
-      .selectAll('text')
-      .attr('fill', '#94a3b8')
-      .attr('font-size', isCompact ? '10px' : '11px')
-      .style('font-family', 'ui-monospace, SFMono-Regular, Menlo, monospace')
-      .style('font-variant-numeric', 'tabular-nums');
-
-    // Clip path so curves never bleed outside chart plot region
     defs
       .append('clipPath')
       .attr('id', 'd3-pnl-clip')
@@ -245,120 +199,90 @@ export const PortfolioPnlD3Chart: React.FC<PortfolioPnlD3ChartProps> = ({
       .attr('width', innerW)
       .attr('height', innerH);
 
+    const g = svg.append('g').attr('transform', `translate(${margin.left},${margin.top})`);
+
+    const [baseMinTs, baseMaxTs] = computePnlTimeBounds(visiblePoints);
+    const baseXScale = d3
+      .scaleTime()
+      .domain([new Date(baseMinTs), new Date(baseMaxTs)])
+      .range([0, innerW]);
+
+    const maxZoomScale = computeMaxZoomScale(baseMinTs, baseMaxTs);
+
+    const gridLinesG = g.append('g').attr('class', 'grid-lines');
+    const zeroBaselineLine = g
+      .append('line')
+      .attr('class', 'zero-baseline')
+      .attr('x1', 0)
+      .attr('x2', innerW)
+      .attr('stroke', '#475569')
+      .attr('stroke-width', 1.25)
+      .attr('stroke-dasharray', '4 4');
+
+    const yAxisG = g.append('g').attr('class', 'y-axis');
+    const xAxisG = g
+      .append('g')
+      .attr('class', 'x-axis')
+      .attr('transform', `translate(0,${innerH})`);
+
     const plotArea = g.append('g').attr('clip-path', 'url(#d3-pnl-clip)');
 
-    // Series 1: Realized PnL (Step-after area + crisp emerald line)
-    if (visibility.realized) {
-      const realizedArea = d3
-        .area<PnlHistoryPoint>()
-        .x((d) => xScale(new Date(d.timestampMs)))
-        .y0(() => yScale(0))
-        .y1((d) => yScale(d.realizedPnlUsd))
-        .curve(d3.curveStepAfter);
+    const realizedAreaPath = visibility.realized
+      ? plotArea.append('path').attr('fill', 'url(#d3-realized-area)')
+      : null;
+    const realizedLinePath = visibility.realized
+      ? plotArea
+          .append('path')
+          .attr('fill', 'none')
+          .attr('stroke', '#10b981')
+          .attr('stroke-width', 2.25)
+      : null;
 
-      const realizedLine = d3
-        .line<PnlHistoryPoint>()
-        .x((d) => xScale(new Date(d.timestampMs)))
-        .y((d) => yScale(d.realizedPnlUsd))
-        .curve(d3.curveStepAfter);
+    const unrealizedAreaPath = visibility.unrealized
+      ? plotArea.append('path').attr('fill', 'url(#d3-unrealized-area)')
+      : null;
+    const unrealizedLinePath = visibility.unrealized
+      ? plotArea
+          .append('path')
+          .attr('fill', 'none')
+          .attr('stroke', '#38bdf8')
+          .attr('stroke-width', 2.1)
+      : null;
 
-      plotArea
-        .append('path')
-        .datum(visiblePoints)
-        .attr('fill', 'url(#d3-realized-area)')
-        .attr('d', realizedArea);
+    const netLinePath = visibility.net
+      ? plotArea
+          .append('path')
+          .attr('fill', 'none')
+          .attr('stroke', '#e2e8f0')
+          .attr('stroke-width', 1.4)
+          .attr('stroke-dasharray', '4 3')
+          .attr('stroke-opacity', 0.85)
+      : null;
 
-      plotArea
-        .append('path')
-        .datum(visiblePoints)
-        .attr('fill', 'none')
-        .attr('stroke', '#10b981')
-        .attr('stroke-width', 2.25)
-        .attr('d', realizedLine);
-    }
-
-    // Series 2: Unrealized PnL (Smooth monotone curve + sky gradient)
-    if (visibility.unrealized) {
-      const unrealizedArea = d3
-        .area<PnlHistoryPoint>()
-        .x((d) => xScale(new Date(d.timestampMs)))
-        .y0(() => yScale(0))
-        .y1((d) => yScale(d.unrealizedPnlUsd))
-        .curve(d3.curveMonotoneX);
-
-      const unrealizedLine = d3
-        .line<PnlHistoryPoint>()
-        .x((d) => xScale(new Date(d.timestampMs)))
-        .y((d) => yScale(d.unrealizedPnlUsd))
-        .curve(d3.curveMonotoneX);
-
-      plotArea
-        .append('path')
-        .datum(visiblePoints)
-        .attr('fill', 'url(#d3-unrealized-area)')
-        .attr('d', unrealizedArea);
-
-      plotArea
-        .append('path')
-        .datum(visiblePoints)
-        .attr('fill', 'none')
-        .attr('stroke', '#38bdf8')
-        .attr('stroke-width', 2.1)
-        .attr('d', unrealizedLine);
-    }
-
-    // Series 3: Net Total PnL (Realized + Unrealized dashed line)
-    if (visibility.net) {
-      const netLine = d3
-        .line<PnlHistoryPoint>()
-        .x((d) => xScale(new Date(d.timestampMs)))
-        .y((d) => yScale(d.netPnlUsd))
-        .curve(d3.curveMonotoneX);
-
-      plotArea
-        .append('path')
-        .datum(visiblePoints)
-        .attr('fill', 'none')
-        .attr('stroke', '#e2e8f0')
-        .attr('stroke-width', 1.4)
-        .attr('stroke-dasharray', '4 3')
-        .attr('stroke-opacity', 0.85)
-        .attr('d', netLine);
-    }
-
-    // Latest Endpoint Markers
-    const lastPt = visiblePoints[visiblePoints.length - 1];
-    const lastX = xScale(new Date(lastPt.timestampMs));
-    if (visibility.realized) {
-      plotArea
-        .append('circle')
-        .attr('cx', lastX)
-        .attr('cy', yScale(lastPt.realizedPnlUsd))
-        .attr('r', 3.5)
-        .attr('fill', '#10b981')
-        .attr('stroke', '#0E1522')
-        .attr('stroke-width', 1.5);
-    }
-    if (visibility.unrealized) {
-      plotArea
-        .append('circle')
-        .attr('cx', lastX)
-        .attr('cy', yScale(lastPt.unrealizedPnlUsd))
-        .attr('r', 3.5)
-        .attr('fill', '#38bdf8')
-        .attr('stroke', '#0E1522')
-        .attr('stroke-width', 1.5);
-    }
-    if (visibility.net) {
-      plotArea
-        .append('circle')
-        .attr('cx', lastX)
-        .attr('cy', yScale(lastPt.netPnlUsd))
-        .attr('r', 3)
-        .attr('fill', '#e2e8f0')
-        .attr('stroke', '#0E1522')
-        .attr('stroke-width', 1.5);
-    }
+    const endDotRealized = visibility.realized
+      ? plotArea
+          .append('circle')
+          .attr('r', 3.5)
+          .attr('fill', '#10b981')
+          .attr('stroke', '#0E1522')
+          .attr('stroke-width', 1.5)
+      : null;
+    const endDotUnrealized = visibility.unrealized
+      ? plotArea
+          .append('circle')
+          .attr('r', 3.5)
+          .attr('fill', '#38bdf8')
+          .attr('stroke', '#0E1522')
+          .attr('stroke-width', 1.5)
+      : null;
+    const endDotNet = visibility.net
+      ? plotArea
+          .append('circle')
+          .attr('r', 3)
+          .attr('fill', '#e2e8f0')
+          .attr('stroke', '#0E1522')
+          .attr('stroke-width', 1.5)
+      : null;
 
     // Interactive Crosshair Layer
     const crosshairG = g.append('g').attr('class', 'crosshair-layer').style('display', 'none');
@@ -394,54 +318,362 @@ export const PortfolioPnlD3Chart: React.FC<PortfolioPnlD3ChartProps> = ({
 
     const bisectTs = d3.bisector<PnlHistoryPoint, number>((d) => d.timestampMs).center;
 
+    let activeXScale = baseXScale;
+    let activeYScale = d3.scaleLinear().domain(computePnlDomain(visiblePoints, visibility)).nice(5).range([innerH, 0]);
+    let activeSliceForCrosshair: PnlHistoryPoint[] = visiblePoints;
+
     const updateCrosshair = (clientX: number) => {
+      if (isDraggingRef.current || activeSliceForCrosshair.length === 0) return;
+      lastHoveredClientXRef.current = clientX;
       const rect = svgEl.getBoundingClientRect();
       const relX = clientX - rect.left - margin.left;
       const clampedX = Math.max(0, Math.min(innerW, relX));
-      const targetTs = xScale.invert(clampedX).getTime();
-      const idx = bisectTs(visiblePoints, targetTs);
-      const pt = visiblePoints[Math.max(0, Math.min(visiblePoints.length - 1, idx))];
+      const targetTs = activeXScale.invert(clampedX).getTime();
+      const idx = bisectTs(activeSliceForCrosshair, targetTs);
+      const pt =
+        activeSliceForCrosshair[Math.max(0, Math.min(activeSliceForCrosshair.length - 1, idx))];
       if (!pt) return;
 
-      const cx = xScale(new Date(pt.timestampMs));
+      const cx = activeXScale(new Date(pt.timestampMs));
+      if (cx < -4 || cx > innerW + 4) {
+        crosshairG.style('display', 'none');
+        return;
+      }
+
       crosshairG.style('display', 'inline');
       vLine.attr('x1', cx).attr('x2', cx);
 
       dotRealized
         .style('display', visibility.realized ? 'inline' : 'none')
         .attr('cx', cx)
-        .attr('cy', yScale(pt.realizedPnlUsd));
+        .attr('cy', activeYScale(pt.realizedPnlUsd));
 
       dotUnrealized
         .style('display', visibility.unrealized ? 'inline' : 'none')
         .attr('cx', cx)
-        .attr('cy', yScale(pt.unrealizedPnlUsd));
+        .attr('cy', activeYScale(pt.unrealizedPnlUsd));
 
       dotNet
         .style('display', visibility.net ? 'inline' : 'none')
         .attr('cx', cx)
-        .attr('cy', yScale(pt.netPnlUsd));
+        .attr('cy', activeYScale(pt.netPnlUsd));
 
       setHoveredPoint(pt);
     };
 
-    g.append('rect')
+    const overlaySelection = g
+      .append('rect')
+      .attr('class', 'zoom-pan-overlay')
       .attr('width', innerW)
       .attr('height', innerH)
-      .attr('fill', 'transparent')
-      .style('cursor', 'crosshair')
-      .on('mousemove', (event: MouseEvent) => updateCrosshair(event.clientX))
-      .on('touchstart', (event: TouchEvent) => {
-        if (event.touches[0]) updateCrosshair(event.touches[0].clientX);
+      .attr('fill', 'transparent');
+
+    interactionRectRef.current = overlaySelection.node();
+
+    const syncZoomUiState = (k: number, startMs: number, endMs: number, isZoomed: boolean) => {
+      if (rafZoomSyncRef.current !== null) {
+        window.cancelAnimationFrame(rafZoomSyncRef.current);
+      }
+      rafZoomSyncRef.current = window.requestAnimationFrame(() => {
+        rafZoomSyncRef.current = null;
+        setZoomUi({ k, startMs, endMs, isZoomed });
+      });
+    };
+
+    const renderForTransform = (transform: d3.ZoomTransform) => {
+      currentTransformRef.current = transform;
+      const zx = transform.rescaleX(baseXScale);
+      activeXScale = zx;
+
+      const [domStartDt, domEndDt] = zx.domain();
+      const startMs = domStartDt.getTime();
+      const endMs = domEndDt.getTime();
+      const isZoomed = transform.k > 1.01;
+
+      inspectedRangeRef.current = isZoomed ? [startMs, endMs] : null;
+      syncZoomUiState(transform.k, startMs, endMs, isZoomed);
+
+      const { renderPoints, inspectedPoints } = isZoomed
+        ? slicePnlPointsInRange(visiblePoints, startMs, endMs)
+        : { renderPoints: visiblePoints, inspectedPoints: visiblePoints };
+
+      activeSliceForCrosshair = inspectedPoints.length > 0 ? inspectedPoints : renderPoints;
+
+      const yDomain = computePnlDomain(
+        inspectedPoints.length > 0 ? inspectedPoints : renderPoints,
+        visibility,
+      );
+      const yScale = d3.scaleLinear().domain(yDomain).nice(5).range([innerH, 0]);
+      activeYScale = yScale;
+
+      // Gridlines
+      gridLinesG
+        .selectAll('line')
+        .data(yScale.ticks(5))
+        .join('line')
+        .attr('x1', 0)
+        .attr('x2', innerW)
+        .attr('y1', (d) => yScale(d))
+        .attr('y2', (d) => yScale(d))
+        .attr('stroke', '#1e293b')
+        .attr('stroke-width', 1);
+
+      // Zero Baseline
+      const zeroY = yScale(0);
+      if (zeroY >= 0 && zeroY <= innerH) {
+        zeroBaselineLine.style('display', 'inline').attr('y1', zeroY).attr('y2', zeroY);
+      } else {
+        zeroBaselineLine.style('display', 'none');
+      }
+
+      // Y Axis
+      const yAxis = d3
+        .axisLeft(yScale)
+        .ticks(5)
+        .tickSize(0)
+        .tickPadding(8)
+        .tickFormat((d) => {
+          const num = Number(d);
+          const abs = Math.abs(num);
+          const formatted =
+            abs >= 1000
+              ? `$${(abs / 1000).toFixed(1)}k`
+              : `$${abs.toFixed(abs < 10 && abs !== 0 ? 1 : 0)}`;
+          if (num > 0) return `+${formatted}`;
+          if (num < 0) return `-${formatted}`;
+          return '$0';
+        });
+
+      yAxisG.call(yAxis);
+      yAxisG.select('.domain').remove();
+      yAxisG
+        .selectAll('text')
+        .attr('fill', '#94a3b8')
+        .attr('font-size', isCompact ? '10px' : '11px')
+        .style('font-family', 'ui-monospace, SFMono-Regular, Menlo, monospace')
+        .style('font-variant-numeric', 'tabular-nums');
+
+      // X Axis (automatically enable :ss seconds when zoomed span < 20m, and cap tick count so labels never collide on mobile)
+      const spanMs = Math.max(0, endMs - startMs);
+      const useSeconds = timeWindow === '15m' || spanMs < 20 * 60_000;
+      const maxXLabels = isCompact ? (useSeconds ? 3 : 4) : 6;
+      const rawXTicks = zx.ticks(maxXLabels);
+      const tickStep = Math.max(1, Math.ceil(rawXTicks.length / maxXLabels));
+      const finalXTicks = rawXTicks.filter((_, idx) => idx % tickStep === 0);
+
+      const xAxis = d3
+        .axisBottom(zx)
+        .tickValues(finalXTicks)
+        .tickSize(0)
+        .tickPadding(8)
+        .tickFormat((d) => {
+          const dt = d instanceof Date ? d : new Date(Number(d));
+          const hh = String(dt.getHours()).padStart(2, '0');
+          const mm = String(dt.getMinutes()).padStart(2, '0');
+          const ss = String(dt.getSeconds()).padStart(2, '0');
+          return useSeconds ? `${hh}:${mm}:${ss}` : `${hh}:${mm}`;
+        });
+
+      xAxisG.call(xAxis);
+      xAxisG.select('.domain').attr('stroke', '#1e293b');
+      xAxisG
+        .selectAll('text')
+        .attr('fill', '#94a3b8')
+        .attr('font-size', isCompact ? '10px' : '11px')
+        .style('font-family', 'ui-monospace, SFMono-Regular, Menlo, monospace')
+        .style('font-variant-numeric', 'tabular-nums');
+
+      // Series 1: Realized PnL
+      if (realizedAreaPath && realizedLinePath) {
+        const realizedArea = d3
+          .area<PnlHistoryPoint>()
+          .x((d) => zx(new Date(d.timestampMs)))
+          .y0(() => yScale(0))
+          .y1((d) => yScale(d.realizedPnlUsd))
+          .curve(d3.curveStepAfter);
+
+        const realizedLine = d3
+          .line<PnlHistoryPoint>()
+          .x((d) => zx(new Date(d.timestampMs)))
+          .y((d) => yScale(d.realizedPnlUsd))
+          .curve(d3.curveStepAfter);
+
+        realizedAreaPath.datum(renderPoints).attr('d', realizedArea);
+        realizedLinePath.datum(renderPoints).attr('d', realizedLine);
+      }
+
+      // Series 2: Unrealized PnL
+      if (unrealizedAreaPath && unrealizedLinePath) {
+        const unrealizedArea = d3
+          .area<PnlHistoryPoint>()
+          .x((d) => zx(new Date(d.timestampMs)))
+          .y0(() => yScale(0))
+          .y1((d) => yScale(d.unrealizedPnlUsd))
+          .curve(d3.curveMonotoneX);
+
+        const unrealizedLine = d3
+          .line<PnlHistoryPoint>()
+          .x((d) => zx(new Date(d.timestampMs)))
+          .y((d) => yScale(d.unrealizedPnlUsd))
+          .curve(d3.curveMonotoneX);
+
+        unrealizedAreaPath.datum(renderPoints).attr('d', unrealizedArea);
+        unrealizedLinePath.datum(renderPoints).attr('d', unrealizedLine);
+      }
+
+      // Series 3: Net Total PnL
+      if (netLinePath) {
+        const netLine = d3
+          .line<PnlHistoryPoint>()
+          .x((d) => zx(new Date(d.timestampMs)))
+          .y((d) => yScale(d.netPnlUsd))
+          .curve(d3.curveMonotoneX);
+
+        netLinePath.datum(renderPoints).attr('d', netLine);
+      }
+
+      // Latest Endpoint Markers
+      const lastPt = visiblePoints[visiblePoints.length - 1];
+      const lastX = zx(new Date(lastPt.timestampMs));
+      if (endDotRealized) {
+        endDotRealized.attr('cx', lastX).attr('cy', yScale(lastPt.realizedPnlUsd));
+      }
+      if (endDotUnrealized) {
+        endDotUnrealized.attr('cx', lastX).attr('cy', yScale(lastPt.unrealizedPnlUsd));
+      }
+      if (endDotNet) {
+        endDotNet.attr('cx', lastX).attr('cy', yScale(lastPt.netPnlUsd));
+      }
+
+      if (!isDraggingRef.current && lastHoveredClientXRef.current !== null) {
+        updateCrosshair(lastHoveredClientXRef.current);
+      }
+
+      overlaySelection.style(
+        'cursor',
+        isDraggingRef.current && isZoomed ? 'grabbing' : isZoomed ? 'grab' : 'crosshair',
+      );
+    };
+
+    const zoomBehavior = d3
+      .zoom<SVGRectElement, unknown>()
+      .scaleExtent([1, maxZoomScale])
+      .extent([
+        [0, 0],
+        [innerW, innerH],
+      ])
+      .translateExtent([
+        [0, 0],
+        [innerW, innerH],
+      ])
+      .filter((event) => {
+        if (event.type === 'wheel') return true;
+        if (event.type.startsWith('touch')) {
+          const touchEv = event as TouchEvent;
+          // Allow 2-finger pinch anytime; allow 1-finger pan only when already zoomed in so page scroll works naturally at 1.0x
+          return touchEv.touches.length >= 2 || currentTransformRef.current.k > 1.01;
+        }
+        return !event.ctrlKey && !event.button;
       })
-      .on('touchmove', (event: TouchEvent) => {
-        if (event.touches[0]) updateCrosshair(event.touches[0].clientX);
+      .on('start', (event) => {
+        const srcType = event.sourceEvent?.type ?? '';
+        if (srcType === 'mousedown' || srcType === 'touchstart') {
+          isDraggingRef.current = true;
+          if (currentTransformRef.current.k > 1.01) {
+            crosshairG.style('display', 'none');
+            overlaySelection.style('cursor', 'grabbing');
+          }
+        }
+      })
+      .on('zoom', (event) => {
+        renderForTransform(event.transform);
+      })
+      .on('end', () => {
+        isDraggingRef.current = false;
+        overlaySelection.style(
+          'cursor',
+          currentTransformRef.current.k > 1.01 ? 'grab' : 'crosshair',
+        );
+      });
+
+    zoomBehaviorRef.current = zoomBehavior;
+
+    // Restore pinned inspected range if live points arrived while zoomed
+    let initialTransform = d3.zoomIdentity;
+    if (inspectedRangeRef.current) {
+      const [pinnedStart, pinnedEnd] = inspectedRangeRef.current;
+      const mapped = computeZoomTransformForRange(
+        baseMinTs,
+        baseMaxTs,
+        pinnedStart,
+        pinnedEnd,
+        innerW,
+        maxZoomScale,
+      );
+      if (mapped.k > 1.001) {
+        initialTransform = d3.zoomIdentity.translate(mapped.tx, 0).scale(mapped.k);
+      } else {
+        inspectedRangeRef.current = null;
+      }
+    }
+
+    overlaySelection
+      .call(zoomBehavior)
+      .call(zoomBehavior.transform, initialTransform)
+      .on('dblclick.zoom', null)
+      .on('dblclick', () => {
+        inspectedRangeRef.current = null;
+        overlaySelection
+          .transition()
+          .duration(200)
+          .call(zoomBehavior.transform, d3.zoomIdentity);
+      })
+      .on('mousemove', (event: MouseEvent) => {
+        if (!isDraggingRef.current) {
+          updateCrosshair(event.clientX);
+        }
+      })
+      .on('touchstart.inspect', (event: TouchEvent) => {
+        if (event.touches.length === 1 && event.touches[0]) {
+          updateCrosshair(event.touches[0].clientX);
+        }
+      })
+      .on('touchmove.inspect', (event: TouchEvent) => {
+        if (event.touches.length === 1 && !isDraggingRef.current && event.touches[0]) {
+          updateCrosshair(event.touches[0].clientX);
+        }
       })
       .on('mouseleave', () => {
+        lastHoveredClientXRef.current = null;
         crosshairG.style('display', 'none');
         setHoveredPoint(null);
       });
   }, [visiblePoints, width, visibility, timeWindow]);
+
+  const handleZoomBy = useCallback((factor: number) => {
+    const rectEl = interactionRectRef.current;
+    const zoom = zoomBehaviorRef.current;
+    if (!rectEl || !zoom) return;
+    d3.select(rectEl).transition().duration(180).call(zoom.scaleBy, factor);
+  }, []);
+
+  const handlePanBy = useCallback((direction: -1 | 1) => {
+    const rectEl = interactionRectRef.current;
+    const zoom = zoomBehaviorRef.current;
+    if (!rectEl || !zoom) return;
+    const k = Math.max(1, currentTransformRef.current.k);
+    if (k <= 1.01) return;
+    const stepPx = (-direction * innerWRef.current * 0.24) / k;
+    d3.select(rectEl).transition().duration(180).call(zoom.translateBy, stepPx, 0);
+  }, []);
+
+  const handleResetZoom = useCallback(() => {
+    inspectedRangeRef.current = null;
+    const rectEl = interactionRectRef.current;
+    const zoom = zoomBehaviorRef.current;
+    if (!rectEl || !zoom) return;
+    d3.select(rectEl).transition().duration(200).call(zoom.transform, d3.zoomIdentity);
+  }, []);
 
   const toggleSeries = (key: keyof PnlSeriesVisibility) => {
     setVisibility((prev) => {
@@ -469,30 +701,40 @@ export const PortfolioPnlD3Chart: React.FC<PortfolioPnlD3ChartProps> = ({
       className="rounded-xl border border-slate-800/90 bg-[#0E1522] p-4 sm:p-5"
     >
       {/* Header & Controls */}
-      <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+      <div className="flex flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
         <div className="min-w-0">
-          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
-            <span>{t('d3.eyebrow')}</span>
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-400">
+            <span className="whitespace-nowrap">{t('d3.eyebrow')}</span>
             <span aria-hidden="true">·</span>
-            <span>D3.js Multi-Series</span>
+            <span className="whitespace-nowrap">D3.js Multi-Series</span>
             <span aria-hidden="true">·</span>
-            <span className="font-mono tabular-nums text-slate-300">
-              {t('d3.pointsCount', { count: visiblePoints.length })}
+            <span className="font-mono tabular-nums whitespace-nowrap text-slate-300">
+              {t('d3.pointsCount', { count: inspectedSlice.length })}
             </span>
           </div>
-          <h2 className="mt-1 font-display text-base font-semibold text-slate-50 sm:text-lg">
-            {t('d3.title')}
-          </h2>
+          <div className="mt-1 flex flex-wrap items-center gap-2">
+            <h2 className="font-display text-base font-semibold text-slate-50 sm:text-lg">
+              {t('d3.title')}
+            </h2>
+            {zoomUi.isZoomed && (
+              <span
+                data-testid="pnl-zoom-range"
+                className="rounded border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 font-mono text-[11px] tabular-nums text-cyan-300"
+              >
+                {t('d3.inspectedRange')}: {formatZoomRangeLabel(zoomUi.startMs, zoomUi.endMs)}
+              </span>
+            )}
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5 xl:flex-nowrap xl:shrink-0">
           {/* Interactive Series Toggles */}
-          <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-[#070B12] p-1">
+          <div className="flex items-center gap-0.5 rounded-lg border border-slate-800 bg-[#070B12] p-1">
             <button
               type="button"
               onClick={() => toggleSeries('realized')}
               aria-pressed={visibility.realized}
-              className={`flex min-h-[34px] items-center gap-1.5 rounded-md px-2.5 text-xs font-medium whitespace-nowrap transition-colors ${
+              className={`flex min-h-[34px] items-center gap-1.5 rounded-md px-2 text-xs font-medium whitespace-nowrap transition-colors ${
                 visibility.realized
                   ? 'bg-emerald-500/15 text-emerald-300'
                   : 'text-slate-500 hover:text-slate-300'
@@ -505,7 +747,7 @@ export const PortfolioPnlD3Chart: React.FC<PortfolioPnlD3ChartProps> = ({
               type="button"
               onClick={() => toggleSeries('unrealized')}
               aria-pressed={visibility.unrealized}
-              className={`flex min-h-[34px] items-center gap-1.5 rounded-md px-2.5 text-xs font-medium whitespace-nowrap transition-colors ${
+              className={`flex min-h-[34px] items-center gap-1.5 rounded-md px-2 text-xs font-medium whitespace-nowrap transition-colors ${
                 visibility.unrealized
                   ? 'bg-sky-500/15 text-sky-300'
                   : 'text-slate-500 hover:text-slate-300'
@@ -518,7 +760,7 @@ export const PortfolioPnlD3Chart: React.FC<PortfolioPnlD3ChartProps> = ({
               type="button"
               onClick={() => toggleSeries('net')}
               aria-pressed={visibility.net}
-              className={`flex min-h-[34px] items-center gap-1.5 rounded-md px-2.5 text-xs font-medium whitespace-nowrap transition-colors ${
+              className={`flex min-h-[34px] items-center gap-1.5 rounded-md px-2 text-xs font-medium whitespace-nowrap transition-colors ${
                 visibility.net
                   ? 'bg-slate-700/60 text-slate-100'
                   : 'text-slate-500 hover:text-slate-300'
@@ -529,13 +771,94 @@ export const PortfolioPnlD3Chart: React.FC<PortfolioPnlD3ChartProps> = ({
             </button>
           </div>
 
+          {/* Interactive D3 Zoom & Pan Controls */}
+          <div
+            data-testid="pnl-zoom-controls"
+            className="flex items-center gap-0.5 rounded-lg border border-slate-800 bg-[#070B12] p-1"
+          >
+            <button
+              type="button"
+              data-testid="pnl-zoom-out"
+              onClick={() => handleZoomBy(0.65)}
+              disabled={!zoomUi.isZoomed}
+              aria-label={t('d3.zoomOut')}
+              title={t('d3.zoomOut')}
+              className="flex min-h-[34px] min-w-[32px] items-center justify-center rounded-md px-1.5 text-slate-300 transition-colors hover:bg-slate-800/80 hover:text-cyan-300 disabled:cursor-not-allowed disabled:text-slate-600 disabled:hover:bg-transparent"
+            >
+              <ZoomOut className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+
+            <span
+              data-testid="pnl-zoom-level"
+              className={`px-1.5 font-mono text-[11px] font-semibold tabular-nums ${
+                zoomUi.isZoomed ? 'text-cyan-300' : 'text-slate-400'
+              }`}
+            >
+              {zoomUi.k.toFixed(1)}x
+            </span>
+
+            <button
+              type="button"
+              data-testid="pnl-zoom-in"
+              onClick={() => handleZoomBy(1.6)}
+              aria-label={t('d3.zoomIn')}
+              title={t('d3.zoomIn')}
+              className="flex min-h-[34px] min-w-[32px] items-center justify-center rounded-md px-1.5 text-slate-300 transition-colors hover:bg-slate-800/80 hover:text-cyan-300"
+            >
+              <ZoomIn className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+
+            <span className="mx-0.5 h-4 w-px bg-slate-800" aria-hidden="true" />
+
+            <button
+              type="button"
+              data-testid="pnl-pan-left"
+              onClick={() => handlePanBy(-1)}
+              disabled={!zoomUi.isZoomed}
+              aria-label={t('d3.panLeft')}
+              title={t('d3.panLeft')}
+              className="flex min-h-[34px] min-w-[30px] items-center justify-center rounded-md px-1 text-slate-300 transition-colors hover:bg-slate-800/80 hover:text-cyan-300 disabled:cursor-not-allowed disabled:text-slate-600 disabled:hover:bg-transparent"
+            >
+              <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+
+            <button
+              type="button"
+              data-testid="pnl-pan-right"
+              onClick={() => handlePanBy(1)}
+              disabled={!zoomUi.isZoomed}
+              aria-label={t('d3.panRight')}
+              title={t('d3.panRight')}
+              className="flex min-h-[34px] min-w-[30px] items-center justify-center rounded-md px-1 text-slate-300 transition-colors hover:bg-slate-800/80 hover:text-cyan-300 disabled:cursor-not-allowed disabled:text-slate-600 disabled:hover:bg-transparent"
+            >
+              <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+
+            <button
+              type="button"
+              data-testid="pnl-zoom-reset"
+              onClick={handleResetZoom}
+              disabled={!zoomUi.isZoomed}
+              aria-label={t('d3.resetZoom')}
+              title={t('d3.resetZoom')}
+              className={`flex min-h-[34px] items-center gap-1 rounded-md px-2 text-xs font-medium whitespace-nowrap transition-colors ${
+                zoomUi.isZoomed
+                  ? 'bg-cyan-500/15 text-cyan-300 hover:bg-cyan-500/25'
+                  : 'cursor-not-allowed text-slate-600'
+              }`}
+            >
+              <RotateCcw className="h-3 w-3" aria-hidden="true" />
+              <span>{t('d3.resetBtnLabel')}</span>
+            </button>
+          </div>
+
           {/* Timeframe Selector */}
           <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-[#070B12] p-1">
             {timeWindows.map((win) => (
               <button
                 key={win.id}
                 type="button"
-                onClick={() => setTimeWindow(win.id)}
+                onClick={() => handleSelectTimeWindow(win.id)}
                 className={`min-h-[34px] rounded-md px-2.5 text-xs font-medium whitespace-nowrap transition-colors ${
                   timeWindow === win.id
                     ? 'bg-cyan-500/20 text-cyan-300'
@@ -595,7 +918,9 @@ export const PortfolioPnlD3Chart: React.FC<PortfolioPnlD3ChartProps> = ({
 
         <div>
           <p className="font-sans text-[11px] text-slate-400">
-            {t('d3.rangeNet', { window: timeWindow })}
+            {t('d3.rangeNet', {
+              window: zoomUi.isZoomed ? `${zoomUi.k.toFixed(1)}x` : timeWindow,
+            })}
           </p>
           <p className="mt-0.5 text-xs font-semibold text-slate-200 sm:text-sm">
             {formatSignedUsd(summary.lowNetUsd)} / {formatSignedUsd(summary.highNetUsd)}
@@ -613,9 +938,11 @@ export const PortfolioPnlD3Chart: React.FC<PortfolioPnlD3ChartProps> = ({
         <svg
           ref={svgRef}
           data-testid="portfolio-pnl-d3-chart"
+          data-zoomed={zoomUi.isZoomed ? 'true' : 'false'}
+          data-zoom-k={zoomUi.k.toFixed(2)}
           role="img"
           aria-label={t('d3.svgAria')}
-          className="block w-full select-none"
+          className={`block w-full select-none ${zoomUi.isZoomed ? 'touch-none' : 'touch-pan-y'}`}
         />
       </div>
 

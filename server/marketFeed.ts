@@ -11,6 +11,10 @@ import {
   parseMarketSearchQuery,
   searchMarketDirectory,
 } from '../src/engine/symbolSearch.ts';
+import {
+  evictDynamicPairConfigsPreservingPinned,
+  makePositionPairKey,
+} from '../src/engine/positionMetrics.ts';
 import type {
   Candle,
   DataSourceStatus,
@@ -19,6 +23,7 @@ import type {
   MarketType,
   OrderBookLevel,
   OrderBookSnapshot,
+  Position,
 } from '../src/engine/types.ts';
 
 const ALLOWED_CANDLE_INTERVALS = new Set(['1m', '5m', '15m', '30m', '1h', '4h', '1d']);
@@ -197,6 +202,7 @@ export function safeDisposeWebSocket(ws: WebSocket): void {
 export class MarketFeedManager {
   private tickers: MarketTicker[] = [];
   private dynamicConfigs: UniversePairConfig[] = [];
+  private pinnedPairKeys = new Set<string>();
   private marketDirectory: MarketDirectoryEntry[] = [];
   private candleCache = new Map<
     string,
@@ -229,6 +235,46 @@ export class MarketFeedManager {
   public getFeedAgeMs(): number {
     if (this.lastSuccessRefreshMs <= 0) return Number.POSITIVE_INFINITY;
     return Math.max(0, Date.now() - this.lastSuccessRefreshMs);
+  }
+
+  public setPinnedPairs(
+    pairs: ReadonlyArray<Pick<Position, 'symbol' | 'marketType'>>,
+  ): void {
+    const nextPinned = new Set<string>();
+    for (const p of pairs) {
+      nextPinned.add(makePositionPairKey(p.symbol, p.marketType));
+    }
+    this.pinnedPairKeys = nextPinned;
+  }
+
+  public async ensurePinnedPairsActivated(
+    pairs: ReadonlyArray<Pick<Position, 'symbol' | 'marketType' | 'exchange'>>,
+  ): Promise<void> {
+    this.setPinnedPairs(pairs);
+    if (pairs.length === 0) return;
+
+    const seen = new Set<string>();
+    const tasks: Array<Promise<void>> = [];
+    for (const pos of pairs) {
+      const key = `${pos.symbol.toUpperCase()}|${pos.marketType}|${pos.exchange.toUpperCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      tasks.push(
+        (async () => {
+          const existing = this.getTicker(pos.symbol, pos.marketType, pos.exchange);
+          if (!existing || existing.lastPrice <= 0) {
+            await this.activatePair(pos.symbol, pos.marketType, pos.exchange);
+          }
+          const after = this.getTicker(pos.symbol, pos.marketType, pos.exchange);
+          if (!after || after.lastPrice <= 0 || after.dataStatus !== 'LIVE_EXCHANGE') {
+            await this.refreshPairQuote(pos.symbol, pos.marketType, pos.exchange);
+          }
+        })(),
+      );
+    }
+
+    await Promise.allSettled(tasks);
   }
 
   private initEmptyUniverse(): void {
@@ -978,7 +1024,7 @@ export class MarketFeedManager {
           u.symbol.toUpperCase() === symUpper &&
           (!marketType || u.marketType === marketType),
       ) ??
-      active.find((u) => u.symbol.toUpperCase() === symUpper);
+      (marketType ? undefined : active.find((u) => u.symbol.toUpperCase() === symUpper));
     if (exact) return exact;
 
     // Fallback to full live multi-exchange MarketDirectory (sorted by liquidity)
@@ -997,7 +1043,9 @@ export class MarketFeedManager {
     const anyMatch =
       fallbackCandidates.length > 0
         ? fallbackCandidates
-        : this.marketDirectory.filter((d) => d.symbol.toUpperCase() === symUpper);
+        : marketType
+          ? []
+          : this.marketDirectory.filter((d) => d.symbol.toUpperCase() === symUpper);
 
     if (anyMatch.length > 0) {
       const sorted = [...anyMatch].sort((a, b) => b.volume24hUsd - a.volume24hUsd);
@@ -1986,20 +2034,21 @@ export class MarketFeedManager {
   ): MarketTicker | undefined {
     const symUpper = normalizeSymbolInput(symbol);
     const exUpper = exchange?.trim().toUpperCase();
-    return (
-      this.tickers.find(
-        (t) =>
-          t.symbol.toUpperCase() === symUpper &&
-          (!marketType || t.marketType === marketType) &&
-          (!exUpper || t.exchange.toUpperCase() === exUpper),
-      ) ??
-      this.tickers.find(
-        (t) =>
-          t.symbol.toUpperCase() === symUpper &&
-          (!marketType || t.marketType === marketType),
-      ) ??
-      this.tickers.find((t) => t.symbol.toUpperCase() === symUpper)
+    const exact = this.tickers.find(
+      (t) =>
+        t.symbol.toUpperCase() === symUpper &&
+        (!marketType || t.marketType === marketType) &&
+        (!exUpper || t.exchange.toUpperCase() === exUpper),
     );
+    if (exact) return exact;
+
+    if (marketType) {
+      return this.tickers.find(
+        (t) => t.symbol.toUpperCase() === symUpper && t.marketType === marketType,
+      );
+    }
+
+    return this.tickers.find((t) => t.symbol.toUpperCase() === symUpper);
   }
 
   /**
@@ -2186,10 +2235,12 @@ export class MarketFeedManager {
         c.exchangeId === cfg!.exchangeId,
     );
     if (!alreadyInConfigs) {
-      if (this.dynamicConfigs.length >= 35) {
-        this.dynamicConfigs.shift();
-      }
-      this.dynamicConfigs.push(cfg);
+      this.dynamicConfigs = evictDynamicPairConfigsPreservingPinned(
+        [...this.dynamicConfigs, cfg],
+        this.pinnedPairKeys,
+        35,
+      );
+      this.syncRealtimeStreamSubscriptions();
     }
 
     // Build immediate MarketTicker snapshot from cached live marketDirectory entry

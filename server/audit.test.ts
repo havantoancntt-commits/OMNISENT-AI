@@ -479,3 +479,165 @@ test('SQLite ledgerEpoch rotates on session reset, rejected orders do not poison
   assert.equal(bootJson.ledgerEpoch, resetJson.ledgerEpoch);
 });
 
+test('Execution reconciliation verifies margin & mark-price parity and POST /api/orders enforces quote integrity and MARKET drift limits', async () => {
+  const { reconcileExecutionState } = await import('./executionAdapter.ts');
+  const { marketFeed } = await import('./marketFeed.ts');
+  dbModule.resetTradingSession('PAPER');
+
+  const now = Date.now();
+  const basePortfolio = dbModule.getPortfolioSummary();
+  const samplePos = {
+    id: 'POS-RECON-1',
+    symbol: 'BTC/USDT',
+    exchange: 'Binance',
+    marketType: 'PERPETUAL' as const,
+    side: 'LONG' as const,
+    quantity: 0.1,
+    entryPrice: 90_000,
+    markPrice: 91_000,
+    stopLoss: 88_000,
+    initialStopLoss: 88_000,
+    takeProfit: 95_000,
+    leverage: 2,
+    marginUsd: 4_500,
+    unrealizedPnlUsd: 100,
+    unrealizedPnlPct: 2.22,
+    liquidationPrice: 45_450,
+    fundingPaidUsd: 0,
+    strategyName: 'Recon Parity',
+    mode: 'PAPER' as const,
+    openedAtUtc: new Date(now).toISOString(),
+  };
+
+  const liveTicker = {
+    symbol: 'BTC/USDT',
+    baseAsset: 'BTC',
+    quoteAsset: 'USDT',
+    exchange: 'Binance',
+    marketType: 'PERPETUAL' as const,
+    lastPrice: 91_000,
+    bidPrice: 90_995,
+    askPrice: 91_005,
+    change24hPct: 1.5,
+    high24h: 92_000,
+    low24h: 89_000,
+    volume24hUsd: 2_000_000_000,
+    openInterestUsd: 500_000_000,
+    fundingRatePct: 0.01,
+    spreadBps: 1.1,
+    volatility24hPct: 3.2,
+    rsi14: 58,
+    regime: 'BULL' as const,
+    liquidityScore: 98,
+    dataStatus: 'LIVE_EXCHANGE' as const,
+    sourceLabel: 'Test Feed',
+    timestampUtc: now,
+    latencyMs: 25,
+    tickSize: 0.01,
+    lotSize: 0.001,
+    minOrderUsd: 10,
+    maxLeverage: 20,
+    tradingStatus: 'TRADING' as const,
+  };
+
+  // 1. Clean reconciliation when equity, margin, formula PnL, and live ticker all agree
+  const cleanReport = reconcileExecutionState({
+    portfolio: {
+      ...basePortfolio,
+      usedMarginUsd: 4_500,
+      unrealizedPnlUsd: 100,
+      totalEquityUsd: 100_100,
+    },
+    positions: [samplePos],
+    orders: [],
+    tickers: [liveTicker],
+  });
+  assert.equal(cleanReport.status, 'CLEAN');
+  assert.equal(cleanReport.usedMarginDeltaUsd, 0);
+  assert.equal(cleanReport.unsyncedPositionIds.length, 0);
+
+  // 2. Detects discrepancy when live ticker diverges >0.5% or usedMargin mismatches
+  const driftedReport = reconcileExecutionState({
+    portfolio: {
+      ...basePortfolio,
+      usedMarginUsd: 1_000,
+      unrealizedPnlUsd: 100,
+      totalEquityUsd: 100_100,
+    },
+    positions: [samplePos],
+    orders: [],
+    tickers: [{ ...liveTicker, lastPrice: 93_000 }],
+  });
+  assert.equal(driftedReport.status, 'DISCREPANCY_FOUND');
+  assert.equal(driftedReport.usedMarginDeltaUsd, 3_500);
+  assert.equal(driftedReport.unsyncedPositionIds.includes('POS-RECON-1'), true);
+
+  // 3. Inject live ticker into marketFeed cache & verify strict marketType getTicker + POST /api/orders drift guard
+  const feedTickers = marketFeed.getTickers();
+  const btcIdx = feedTickers.findIndex(
+    (t) => t.symbol === 'BTC/USDT' && t.marketType === 'PERPETUAL' && t.exchange === 'Binance',
+  );
+  assert.ok(btcIdx >= 0);
+  const prevBtc = feedTickers[btcIdx];
+  feedTickers[btcIdx] = { ...liveTicker, timestampUtc: Date.now() };
+
+  try {
+    // getTicker for non-present LINK/USD PERPETUAL must NOT cross into LINK/USD SPOT
+    assert.equal(marketFeed.getTicker('LINK/USD', 'PERPETUAL'), undefined);
+    assert.equal(marketFeed.getTicker('BTC/USDT', 'PERPETUAL', 'Binance')?.lastPrice, 91_000);
+
+    // MARKET order with >2.5% stale submitted entryPrice returns 409 conflict instead of silent drift fill
+    const driftRes = await fetch(`${baseUrl}/api/orders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        symbol: 'BTC/USDT',
+        marketType: 'PERPETUAL',
+        exchange: 'Binance',
+        side: 'LONG',
+        orderType: 'MARKET',
+        entryPrice: 80_000,
+        stopLoss: 78_000,
+        takeProfit: 86_000,
+        leverage: 2,
+      }),
+    });
+    assert.equal(driftRes.status, 409);
+
+    // Valid MARKET order fills cleanly and reconciles immediately
+    const validRes = await fetch(`${baseUrl}/api/orders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        symbol: 'BTC/USDT',
+        marketType: 'PERPETUAL',
+        exchange: 'Binance',
+        side: 'LONG',
+        orderType: 'MARKET',
+        entryPrice: 91_000,
+        stopLoss: 89_500,
+        takeProfit: 94_000,
+        leverage: 2,
+      }),
+    });
+    assert.equal(validRes.status, 200);
+    const validBody = (await validRes.json()) as {
+      orderId: string;
+      position: { id: string; markPrice: number; stopLoss: number };
+      orders: Array<{ id: string }>;
+      ticker: { lastPrice: number };
+    };
+    assert.equal(validBody.ticker.lastPrice, 91_000);
+    assert.equal(validBody.orders.some((o) => o.id === validBody.orderId), true);
+
+    const reconRes = await fetch(`${baseUrl}/api/execution/reconcile`);
+    assert.equal(reconRes.status, 200);
+    const reconJson = (await reconRes.json()) as { status: string; unsyncedPositionIds: string[] };
+    assert.equal(reconJson.status, 'CLEAN');
+    assert.equal(reconJson.unsyncedPositionIds.length, 0);
+  } finally {
+    feedTickers[btcIdx] = prevBtc;
+  }
+});
+
+

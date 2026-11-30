@@ -25,6 +25,17 @@ import {
   validateLiveQuoteTick,
 } from './priceFeedGuard.ts';
 import {
+  computeCandleVwapSeries,
+  computeChartPriceDomain,
+  computeEmaSeries,
+  computeNicePriceTicks,
+  computeOrderBookDepthLevels,
+  computeOrderGeometrySummary,
+  computeRMultipleTpPrice,
+  formatCompactVolume,
+  resolveAxisLabelsNonOverlapping,
+} from './chartGeometry.ts';
+import {
   createInitialAgentRegistry,
   runMultiAgentDecisionPipeline,
 } from './multiAgentPipeline.ts';
@@ -65,12 +76,17 @@ import {
 } from '../pwa/directPriceSync.ts';
 import {
   beginSyncPulseState,
+  computeAutoCycleCountdown,
+  createInitialDataFreshnessMetrics,
   createInitialSyncPulseState,
   createInitialSyncTracker,
   endSyncPulseState,
   expireSyncPulseHoldState,
+  formatFreshnessDuration,
   isSyncPulseVisible,
+  markDataFreshnessOffline,
   reconcileTelemetryState,
+  recordReconciliationFreshness,
   shouldTriggerFullHydration,
 } from '../pwa/syncReconciliation.ts';
 import {
@@ -85,6 +101,9 @@ import {
 import {
   computePositionTelemetry,
   evaluateLivePositionLifecycle,
+  evictDynamicPairConfigsPreservingPinned,
+  makePositionPairKey,
+  matchTickerForPosition,
   validatePositionSlTpUpdate,
 } from './positionMetrics.ts';
 import {
@@ -95,9 +114,14 @@ import {
 } from './symbolSearch.ts';
 import {
   appendPnlPoint,
+  computeMaxZoomScale,
   computePnlDomain,
+  computePnlTimeBounds,
+  computeZoomTransformForRange,
   filterPnlHistoryByWindow,
   formatSignedUsd,
+  formatZoomRangeLabel,
+  slicePnlPointsInRange,
   summarizePnlSeries,
 } from './pnlHistory.ts';
 import {
@@ -4795,19 +4819,512 @@ test('Background sync pulse state ref-counts concurrent requests and preserves m
   assert.equal(isSyncPulseVisible(settled), false);
 });
 
+test('Data Freshness tracker logs cached-to-live differential and preserves delta across live ticks', () => {
+  const baseNow = Date.UTC(2026, 10, 30, 15, 0, 0);
+  const cachedTs = baseNow - 45_000; // 45s cached snapshot age
 
+  const m0 = createInitialDataFreshnessMetrics({
+    cachedTimestampMs: cachedTs,
+    nowMs: baseNow,
+  });
+  assert.equal(m0.cachedTimestampMs, cachedTs);
+  assert.equal(m0.grade, 'CACHED_OFFLINE');
+  assert.equal(m0.liveAgeMs, 45_000);
+  assert.equal(m0.cacheToLiveDeltaMs, null);
 
+  // Boot cache -> live authoritative recovery
+  const m1 = recordReconciliationFreshness(m0, {
+    nowMs: baseNow + 120,
+    incomingServerUtc: new Date(baseNow + 100).toISOString(),
+    reconcileDurationMs: 1.85,
+    transition: 'BOOT_CACHE_TO_LIVE',
+  });
+  assert.equal(m1.grade, 'WARM_CACHE_RECOVERED');
+  assert.equal(m1.cacheToLiveDeltaMs, 45_100);
+  assert.equal(m1.liveAgeMs, 20);
+  assert.equal(m1.reconcileDurationMs, 1.85);
+  assert.equal(m1.history.length, 1);
 
+  // Subsequent live WS tick transitions grade to REALTIME_SYNCED and preserves cached->live delta
+  const m2 = recordReconciliationFreshness(m1, {
+    nowMs: baseNow + 1000,
+    incomingServerUtc: new Date(baseNow + 950).toISOString(),
+    reconcileDurationMs: 0.4,
+    transition: 'LIVE_TICK',
+  });
+  assert.equal(m2.grade, 'REALTIME_SYNCED');
+  assert.equal(m2.cacheToLiveDeltaMs, 45_100);
+  assert.equal(m2.liveAgeMs, 50);
 
+  // Dropping offline captures baseline cached timestamp and transitions back on recovery
+  const m3 = markDataFreshnessOffline(m2, baseNow + 2000);
+  assert.equal(m3.grade, 'CACHED_OFFLINE');
+  assert.equal(m3.cachedTimestampMs, baseNow + 950);
 
+  const m4 = recordReconciliationFreshness(m3, {
+    nowMs: baseNow + 12_500,
+    incomingServerUtc: new Date(baseNow + 12_400).toISOString(),
+    reconcileDurationMs: 2.1,
+    transition: 'OFFLINE_TO_LIVE',
+    offlineStartedAtMs: baseNow + 2000,
+  });
+  assert.equal(m4.grade, 'WARM_CACHE_RECOVERED');
+  assert.equal(m4.cacheToLiveDeltaMs, 11_450);
+  assert.equal(m4.recoveryElapsedMs, 10_500);
+  assert.equal(formatFreshnessDuration(45), '45ms');
+  assert.equal(formatFreshnessDuration(11_460), '11.5s');
+  assert.equal(formatFreshnessDuration(125_000), '2m 05s');
+  assert.equal(formatFreshnessDuration(null), '--');
+});
 
+test('Auto-Execution countdown computes mm:ss, RUNNING_NOW, DUE, and PAUSED states accurately', () => {
+  const now = Date.UTC(2026, 10, 30, 15, 0, 0);
+  const baseStatus = {
+    config: { ...DEFAULT_AUTO_EXECUTION_CONFIG, scanIntervalSeconds: 30 },
+    tradingMode: 'FULL_AUTO' as const,
+    engineRunning: true,
+    cycleInProgress: false,
+    lastCycleAtUtc: new Date(now - 5_000).toISOString(),
+    nextCycleAtUtc: new Date(now + 25_000).toISOString(),
+    lastScanDurationMs: 420,
+    lastSummary: 'Active',
+    tradesExecutedLastHour: 0,
+    autoTradesTotalCount: 0,
+    symbolCooldowns: {},
+    recentActivity: [],
+    pendingProposals: [],
+  };
 
+  // Queued countdown (25s left on 30s interval)
+  const queued = computeAutoCycleCountdown(baseStatus, 'FULL_AUTO', now);
+  assert.equal(queued.visible, true);
+  assert.equal(queued.status, 'QUEUED');
+  assert.equal(queued.remainingSeconds, 25);
+  assert.equal(queued.formatted, '00:25');
+  assert.ok(queued.progressPct >= 15 && queued.progressPct <= 18);
 
+  // Cycle in progress
+  const running = computeAutoCycleCountdown(
+    { ...baseStatus, cycleInProgress: true },
+    'FULL_AUTO',
+    now,
+  );
+  assert.equal(running.visible, true);
+  assert.equal(running.status, 'RUNNING_NOW');
+  assert.equal(running.formatted, 'LIVE');
 
+  // Due now (nextCycleAtUtc <= now)
+  const due = computeAutoCycleCountdown(baseStatus, 'FULL_AUTO', now + 26_000);
+  assert.equal(due.visible, true);
+  assert.equal(due.status, 'DUE');
+  assert.equal(due.formatted, '00:00');
 
+  // Emergency Stop hides countdown even if engineRunning flag was cached true
+  const emergency = computeAutoCycleCountdown(baseStatus, 'EMERGENCY_STOP', now);
+  assert.equal(emergency.visible, false);
+  assert.equal(emergency.status, 'PAUSED');
 
+  // Standby hides countdown
+  const standby = computeAutoCycleCountdown(
+    { ...baseStatus, engineRunning: false, nextCycleAtUtc: null },
+    'PAPER',
+    now,
+  );
+  assert.equal(standby.visible, false);
+  assert.equal(standby.formatted, '--');
+});
 
+test('PnL chart zoom/pan helpers slice range with anchors, preserve inspected domain, and format ranges', () => {
+  const t0 = Date.UTC(2026, 10, 30, 12, 0, 0);
+  const pts: PnlHistoryPoint[] = [0, 1, 2, 3, 4, 5].map((i) => ({
+    timestampMs: t0 + i * 60_000,
+    timestampUtc: new Date(t0 + i * 60_000).toISOString(),
+    realizedPnlUsd: i >= 3 ? 120 : 0,
+    unrealizedPnlUsd: (i - 2) * 15,
+    netPnlUsd: (i >= 3 ? 120 : 0) + (i - 2) * 15,
+    totalEquityUsd: 100_000 + (i >= 3 ? 120 : 0) + (i - 2) * 15,
+    openPositionsCount: 1,
+  }));
 
+  // Single-point bounds pad +/- 60s so D3 zoom always gets non-zero domain
+  const singleBounds = computePnlTimeBounds([pts[0]]);
+  assert.equal(singleBounds[1] - singleBounds[0], 120_000);
+
+  const multiBounds = computePnlTimeBounds(pts);
+  assert.deepEqual(multiBounds, [t0, t0 + 5 * 60_000]);
+
+  // Slice interior [t0+90s .. t0+210s] includes pts[2] and pts[3] for stats,
+  // plus pts[1] (left anchor) & pts[4] (right anchor) for seamless clipped SVG lines
+  const slice = slicePnlPointsInRange(pts, t0 + 90_000, t0 + 210_000);
+  assert.equal(slice.inspectedPoints.length, 2);
+  assert.equal(slice.inspectedPoints[0].timestampMs, t0 + 2 * 60_000);
+  assert.equal(slice.inspectedPoints[1].timestampMs, t0 + 3 * 60_000);
+  assert.equal(slice.renderPoints.length, 4);
+  assert.equal(slice.renderPoints[0].timestampMs, t0 + 60_000);
+  assert.equal(slice.renderPoints[3].timestampMs, t0 + 4 * 60_000);
+
+  // Sparse gap slice between two points falls back cleanly to surrounding anchors
+  const sparse = slicePnlPointsInRange(pts, t0 + 70_000, t0 + 110_000);
+  assert.equal(sparse.inspectedPoints.length, 2);
+  assert.equal(sparse.inspectedPoints[0].timestampMs, t0 + 60_000);
+  assert.equal(sparse.inspectedPoints[1].timestampMs, t0 + 2 * 60_000);
+
+  // Transform recovery keeps exact inspected timestamp range across live window width
+  const tx = computeZoomTransformForRange(
+    t0,
+    t0 + 5 * 60_000,
+    t0 + 60_000,
+    t0 + 3 * 60_000,
+    500,
+    computeMaxZoomScale(t0, t0 + 5 * 60_000),
+  );
+  assert.equal(tx.k, 2.5);
+  assert.equal(tx.tx, -250);
+
+  // Formatting intra-day vs multi-day ranges
+  assert.equal(
+    formatZoomRangeLabel(t0 + 65_000, t0 + 195_000),
+    '12:01:05 → 12:03:15 UTC',
+  );
+  assert.equal(
+    formatZoomRangeLabel(t0, t0 + 30 * 60 * 60_000),
+    '11/30 12:00 → 12/01 18:00 UTC',
+  );
+});
+
+test('matchTickerForPosition enforces strict marketType, rejects crossed/UNAVAILABLE quotes, and prefers exact exchange LIVE_EXCHANGE', () => {
+  const now = Date.now();
+  const baseTk = {
+    baseAsset: 'ONDO',
+    quoteAsset: 'USDT',
+    change24hPct: 2.5,
+    high24h: 1.1,
+    low24h: 0.9,
+    volume24hUsd: 50_000_000,
+    openInterestUsd: null,
+    fundingRatePct: null,
+    spreadBps: 2,
+    volatility24hPct: 4,
+    rsi14: 55,
+    regime: 'BULL' as const,
+    liquidityScore: 85,
+    sourceLabel: 'Test',
+    timestampUtc: now,
+    latencyMs: 30,
+    tickSize: 0.0001,
+    lotSize: 1,
+    minOrderUsd: 10,
+    maxLeverage: 10,
+    tradingStatus: 'TRADING' as const,
+  };
+
+  const tickers = [
+    {
+      ...baseTk,
+      symbol: 'ONDO/USDT',
+      exchange: 'OKX',
+      marketType: 'SPOT' as const,
+      lastPrice: 0.99,
+      bidPrice: 0.989,
+      askPrice: 0.991,
+      dataStatus: 'LIVE_EXCHANGE' as const,
+    },
+    {
+      ...baseTk,
+      symbol: 'ONDO/USDT',
+      exchange: 'Binance',
+      marketType: 'PERPETUAL' as const,
+      lastPrice: 1.05,
+      bidPrice: 1.06, // crossed book!
+      askPrice: 1.04,
+      dataStatus: 'LIVE_EXCHANGE' as const,
+    },
+    {
+      ...baseTk,
+      symbol: 'ONDO/USDT',
+      exchange: 'Bybit',
+      marketType: 'PERPETUAL' as const,
+      lastPrice: 1.01,
+      bidPrice: 1.009,
+      askPrice: 1.011,
+      dataStatus: 'LIVE_EXCHANGE' as const,
+    },
+  ];
+
+  // Must NEVER cross SPOT <-> PERPETUAL even if Binance PERPETUAL is crossed
+  const perpPos = { symbol: 'ONDO/USDT', marketType: 'PERPETUAL' as const, exchange: 'Binance' };
+  const matchedPerp = matchTickerForPosition(perpPos, tickers);
+  assert.equal(matchedPerp?.exchange, 'Bybit');
+  assert.equal(matchedPerp?.marketType, 'PERPETUAL');
+  assert.equal(matchedPerp?.lastPrice, 1.01);
+
+  // When only PERPETUAL exists, SPOT position gets undefined instead of wrong marketType
+  const ethOnlyPerp = [
+    {
+      ...baseTk,
+      symbol: 'ETH/USDT',
+      exchange: 'Binance',
+      marketType: 'PERPETUAL' as const,
+      lastPrice: 3000,
+      bidPrice: 2999,
+      askPrice: 3001,
+      dataStatus: 'LIVE_EXCHANGE' as const,
+    },
+  ];
+  assert.equal(
+    matchTickerForPosition({ symbol: 'ETH/USDT', marketType: 'SPOT', exchange: 'OKX' }, ethOnlyPerp),
+    undefined,
+  );
+});
+
+test('evictDynamicPairConfigsPreservingPinned retains pinned open-position pairs across queue overflow', () => {
+  const pinned = new Set<string>([makePositionPairKey('ONDO/USDT', 'PERPETUAL')]);
+  const configs = [
+    { symbol: 'ONDO/USDT', marketType: 'PERPETUAL' as const, exchangeId: 'binance' },
+    ...Array.from({ length: 40 }, (_, i) => ({
+      symbol: `ALT${i}/USDT`,
+      marketType: 'PERPETUAL' as const,
+      exchangeId: 'binance',
+    })),
+  ];
+
+  const pruned = evictDynamicPairConfigsPreservingPinned(configs, pinned, 35);
+  assert.equal(pruned.length, 35);
+  assert.equal(pruned[0].symbol, 'ONDO/USDT');
+  assert.equal(pruned.some((c) => c.symbol === 'ALT0/USDT'), false);
+  assert.equal(pruned[pruned.length - 1].symbol, 'ALT39/USDT');
+});
+
+test('buildOkxSubscriptionArgs prioritizes dynamic open positions and mergeTickerFeedSnapshots rejects future clock skew', () => {
+  const args = buildOkxSubscriptionArgs([], [
+    { symbol: 'ONDO/USDT', marketType: 'PERPETUAL' },
+    { symbol: 'PEPE/USDT', marketType: 'SPOT' },
+  ]);
+  assert.equal(args[0].instId, 'ONDO-USDT-SWAP');
+  assert.equal(args[1].instId, 'PEPE-USDT');
+  assert.ok(args.length <= 30);
+
+  const now = Date.now();
+  const baseTk = {
+    symbol: 'BTC/USDT',
+    baseAsset: 'BTC',
+    quoteAsset: 'USDT',
+    exchange: 'Binance',
+    marketType: 'PERPETUAL' as const,
+    bidPrice: 90_000,
+    askPrice: 90_010,
+    change24hPct: 1,
+    high24h: 91_000,
+    low24h: 89_000,
+    volume24hUsd: 1_000_000_000,
+    openInterestUsd: null,
+    fundingRatePct: null,
+    spreadBps: 1.1,
+    volatility24hPct: 2,
+    rsi14: 50,
+    regime: 'SIDEWAYS' as const,
+    liquidityScore: 95,
+    dataStatus: 'LIVE_EXCHANGE' as const,
+    sourceLabel: 'Test',
+    latencyMs: 25,
+    tickSize: 0.01,
+    lotSize: 0.001,
+    minOrderUsd: 10,
+    maxLeverage: 20,
+    tradingStatus: 'TRADING' as const,
+  };
+
+  // Poisoned future timestamp (> now + 5000ms) must NOT block authoritative live tick
+  const skewedPrev = [{ ...baseTk, lastPrice: 88_000, timestampUtc: now + 60_000 }];
+  const liveIncoming = [{ ...baseTk, lastPrice: 90_005, timestampUtc: now }];
+  const merged = mergeTickerFeedSnapshots(skewedPrev, liveIncoming);
+  assert.equal(merged[0].lastPrice, 90_005);
+
+  // repricePortfolioAndPositions also obeys strict marketType matching
+  const port = {
+    mode: 'PAPER' as const,
+    initialEquityUsd: 100_000,
+    totalEquityUsd: 100_000,
+    availableBalanceUsd: 99_000,
+    usedMarginUsd: 1_000,
+    realizedPnlUsd: 0,
+    unrealizedPnlUsd: 0,
+    totalFeesUsd: 0,
+    dailyPnlPct: 0,
+    weeklyPnlPct: 0,
+    peakEquityUsd: 100_000,
+    currentDrawdownPct: 0,
+    winRatePct: 0,
+    winCount: 0,
+    lossCount: 0,
+    totalClosedTrades: 0,
+  };
+  const spotPos = {
+    id: 'POS-SPOT-STRICT',
+    symbol: 'BTC/USDT',
+    exchange: 'OKX',
+    marketType: 'SPOT' as const,
+    side: 'LONG' as const,
+    quantity: 1,
+    entryPrice: 89_000,
+    markPrice: 89_500,
+    stopLoss: 87_000,
+    takeProfit: 95_000,
+    leverage: 1,
+    marginUsd: 1_000,
+    unrealizedPnlUsd: 500,
+    unrealizedPnlPct: 50,
+    liquidationPrice: null,
+    fundingPaidUsd: 0,
+    strategyName: 'StrictSpot',
+    mode: 'PAPER' as const,
+    openedAtUtc: new Date(now).toISOString(),
+  };
+  const repriced = repricePortfolioAndPositions(port, [spotPos], liveIncoming);
+  assert.equal(repriced.positions[0].markPrice, 89_500);
+});
+
+test('chartGeometry: anti-overlap solver enforces minimum vertical separation while preserving bounds', () => {
+  const solved = resolveAxisLabelsNonOverlapping(
+    [
+      {
+        id: 'mark',
+        anchorY: 160,
+        priority: 100,
+        text: '0.2722',
+        color: '#fb7185',
+        bgColor: '#4c0519',
+        borderColor: '#fb7185',
+      },
+      {
+        id: 'entry',
+        anchorY: 161,
+        priority: 90,
+        text: '0.2721',
+        color: '#22d3ee',
+        bgColor: '#083344',
+        borderColor: '#06b6d4',
+      },
+      {
+        id: 'longLiq',
+        anchorY: 164,
+        priority: 70,
+        text: '0.2705',
+        color: '#fbbf24',
+        bgColor: '#451a03',
+        borderColor: '#f59e0b',
+      },
+      {
+        id: 'shortLiq',
+        anchorY: 158,
+        priority: 70,
+        text: '0.2730',
+        color: '#c084fc',
+        bgColor: '#2e1065',
+        borderColor: '#a855f7',
+      },
+    ],
+    20,
+    240,
+    20,
+  );
+
+  assert.equal(solved.length, 4);
+  for (let i = 1; i < solved.length; i += 1) {
+    assert.ok(
+      solved[i].resolvedY - solved[i - 1].resolvedY >= 19.99,
+      `Labels overlapped: ${solved[i - 1].id}=${solved[i - 1].resolvedY} vs ${solved[i].id}=${solved[i].resolvedY}`,
+    );
+    assert.ok(solved[i].resolvedY >= 20 && solved[i].resolvedY <= 240);
+  }
+});
+
+test('chartGeometry: computes nice ticks, EMA/VWAP curves, domain bounds, and order R:R geometry accurately', () => {
+  const baseTs = 1_760_000_000_000;
+  const candles = Array.from({ length: 24 }, (_, idx) => {
+    const open = 0.27 + idx * 0.0005;
+    const close = open + (idx % 2 === 0 ? 0.0008 : -0.0003);
+    return {
+      timestamp: baseTs + idx * 3600_000,
+      open,
+      high: Math.max(open, close) + 0.001,
+      low: Math.min(open, close) - 0.0009,
+      close,
+      volume: 120_000 + idx * 5_000,
+    };
+  });
+
+  const ema9 = computeEmaSeries(candles.map((c) => c.close), 9);
+  const vwap = computeCandleVwapSeries(candles);
+  assert.equal(ema9.length, candles.length);
+  assert.equal(vwap.length, candles.length);
+  assert.ok(Number.isFinite(ema9[ema9.length - 1]));
+  assert.ok(Number.isFinite(vwap[vwap.length - 1]));
+
+  const domain = computeChartPriceDomain({
+    candles,
+    livePrice: 0.281,
+    entryPrice: 0.275,
+    stopLoss: 0.27,
+    takeProfit: 0.287,
+    longLiqZone: 0.268,
+    shortLiqZone: 0.289,
+    includeLevels: true,
+    includeLiqZones: true,
+  });
+
+  assert.ok(domain.yMin < 0.268);
+  assert.ok(domain.yMax > 0.289);
+  assert.ok(domain.ticks.length >= 3);
+  const nice = computeNicePriceTicks(0.264, 0.295, 6);
+  assert.ok(nice.length >= 4);
+
+  const summary = computeOrderGeometrySummary({
+    entryPrice: 0.275,
+    stopLoss: 0.27,
+    takeProfit: 0.287,
+    livePrice: 0.281,
+  });
+  assert.equal(summary.hasSetup, true);
+  assert.equal(summary.side, 'LONG');
+  assert.ok(summary.rrRatio !== null && Math.abs(summary.rrRatio - 2.4) < 0.05);
+  assert.equal(formatCompactVolume(2_450_000), '2.45M');
+
+  const depth = computeOrderBookDepthLevels(
+    [
+      { price: 100.5, quantity: 2, totalUsd: 201 },
+      { price: 101.0, quantity: 4, totalUsd: 404 },
+    ],
+    [
+      { price: 100.0, quantity: 3, totalUsd: 300 },
+      { price: 99.5, quantity: 10, totalUsd: 995 },
+    ],
+    6,
+  );
+  // Asks reversed so best ask (100.5) is closest to mid at bottom of ask list
+  assert.equal(depth.asks[depth.asks.length - 1].price, 100.5);
+  assert.equal(depth.bids[0].price, 100.0);
+  assert.equal(depth.bids[1].depthPct, 100);
+
+  assert.equal(
+    computeRMultipleTpPrice({
+      entryPrice: 100,
+      stopLoss: 96,
+      side: 'LONG',
+      rrMultiplier: 2,
+    }),
+    108,
+  );
+  assert.equal(
+    computeRMultipleTpPrice({
+      entryPrice: 100,
+      stopLoss: 104,
+      side: 'SHORT',
+      rrMultiplier: 2.5,
+    }),
+    90,
+  );
+});
 
 
 
