@@ -1037,6 +1037,102 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
                   </div>
                 </div>
               )}
+
+              {quantIntel?.quantV2 && (
+                <div
+                  data-testid="quant-v2-strip"
+                  className="mt-3 grid grid-cols-2 gap-3 border-t border-slate-800/70 pt-3 text-xs sm:grid-cols-4"
+                >
+                  <div>
+                    <p className="text-slate-400">{t('quantV2.kalmanLabel')}</p>
+                    <p
+                      className={`font-mono font-semibold tabular-nums ${
+                        quantIntel.quantV2.kalman.regimeSignal === 'IMPULSE_UP'
+                          ? 'text-emerald-400'
+                          : quantIntel.quantV2.kalman.regimeSignal === 'IMPULSE_DOWN'
+                            ? 'text-rose-400'
+                            : quantIntel.quantV2.kalman.regimeSignal === 'MEAN_REVERTING_EXTREME'
+                              ? 'text-amber-300'
+                              : 'text-slate-200'
+                      }`}
+                    >
+                      {quantIntel.quantV2.kalman.velocityPctPerBar >= 0 ? '+' : ''}
+                      {quantIntel.quantV2.kalman.velocityPctPerBar.toFixed(2)}%/bar · Z{' '}
+                      {quantIntel.quantV2.kalman.innovationZScore >= 0 ? '+' : ''}
+                      {quantIntel.quantV2.kalman.innovationZScore.toFixed(2)}
+                    </p>
+                    <p className="mt-0.5 text-[10px] text-slate-400">
+                      {t(`quantV2.kalman.${quantIntel.quantV2.kalman.regimeSignal}`)} · SNR{' '}
+                      {quantIntel.quantV2.kalman.trendStrengthSigma.toFixed(1)}σ
+                    </p>
+                  </div>
+
+                  <div>
+                    <p className="text-slate-400">{t('quantV2.gkLabel')}</p>
+                    <p
+                      className={`font-mono font-semibold tabular-nums ${
+                        quantIntel.quantV2.garmanKlass.volRegime === 'EXTREME_SHOCK'
+                          ? 'text-rose-400'
+                          : quantIntel.quantV2.garmanKlass.volRegime === 'EXPANSION'
+                            ? 'text-emerald-400'
+                            : quantIntel.quantV2.garmanKlass.volRegime === 'COMPRESSION'
+                              ? 'text-cyan-300'
+                              : 'text-slate-200'
+                      }`}
+                    >
+                      {quantIntel.quantV2.garmanKlass.expansionRatio.toFixed(2)}x ·{' '}
+                      {quantIntel.quantV2.garmanKlass.annualizedVolPct.toFixed(0)}% Ann
+                    </p>
+                    <p className="mt-0.5 text-[10px] text-slate-400">
+                      {t(`quantV2.gk.${quantIntel.quantV2.garmanKlass.volRegime}`)} · σ10{' '}
+                      {quantIntel.quantV2.garmanKlass.shortVolPct.toFixed(2)}%
+                    </p>
+                  </div>
+
+                  <div>
+                    <p className="text-slate-400">{t('quantV2.vpinLabel')}</p>
+                    <p
+                      className={`font-mono font-semibold tabular-nums ${
+                        quantIntel.quantV2.vpinMicro.toxicityRegime === 'TOXIC_FLOW'
+                          ? 'text-rose-400'
+                          : quantIntel.quantV2.vpinMicro.toxicityRegime === 'ELEVATED'
+                            ? 'text-amber-300'
+                            : 'text-emerald-400'
+                      }`}
+                    >
+                      VPIN {(quantIntel.quantV2.vpinMicro.vpinScore * 100).toFixed(0)}% ·{' '}
+                      {quantIntel.quantV2.vpinMicro.microPriceSkewBps >= 0 ? '+' : ''}
+                      {quantIntel.quantV2.vpinMicro.microPriceSkewBps.toFixed(1)} bps
+                    </p>
+                    <p className="mt-0.5 text-[10px] text-slate-400">
+                      {t(`quantV2.vpin.${quantIntel.quantV2.vpinMicro.toxicityRegime}`)} · Slope{' '}
+                      {quantIntel.quantV2.vpinMicro.bookDepthSlopeRatio.toFixed(2)}x
+                    </p>
+                  </div>
+
+                  <div>
+                    <p className="text-slate-400">{t('quantV2.cusumLabel')}</p>
+                    <p
+                      className={`font-mono font-semibold tabular-nums ${
+                        quantIntel.quantV2.cusum.breakSignal === 'BULLISH_BREAK'
+                          ? 'text-emerald-400'
+                          : quantIntel.quantV2.cusum.breakSignal === 'BEARISH_BREAK'
+                            ? 'text-rose-400'
+                            : 'text-slate-200'
+                      }`}
+                    >
+                      +{quantIntel.quantV2.cusum.posCusum.toFixed(2)}σ / -
+                      {quantIntel.quantV2.cusum.negCusum.toFixed(2)}σ
+                    </p>
+                    <p className="mt-0.5 text-[10px] text-slate-400">
+                      {t(`quantV2.cusum.${quantIntel.quantV2.cusum.breakSignal}`)}
+                      {quantIntel.quantV2.cusum.barsSinceBreak !== null
+                        ? ` (${quantIntel.quantV2.cusum.barsSinceBreak}b)`
+                        : ''}
+                    </p>
+                  </div>
+                </div>
+              )}
             </div>
 
             {quantIntel?.liquidationRadar && (

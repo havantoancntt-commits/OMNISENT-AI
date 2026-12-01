@@ -1,5 +1,6 @@
 import { calculateATR, calculateBollingerBands, calculateSMA, calculateVWAP } from './indicators.ts';
 import { computeLiquidationRadar } from './liquidationRadar.ts';
+import { computeQuantAlgorithmsV2Snapshot } from './quantAlgorithms.ts';
 import type {
   Candle,
   CorrelationPairEntry,
@@ -347,11 +348,20 @@ export function computeQuantIntelligenceSnapshot(params: {
     riskConfig: params.riskConfig,
   });
 
+  const quantV2 = computeQuantAlgorithmsV2Snapshot({
+    candles: params.candles,
+    orderBook: params.orderBook,
+    ticker: params.ticker,
+  });
+
+  score += quantV2.edgeDeltaScore;
+
   return {
     hurst,
     microstructure,
     kelly,
     liquidationRadar,
+    quantV2,
     compositeEdgeScore: Math.round(clamp(score, 5, 98)),
     computedAtUtc: new Date().toISOString(),
   };

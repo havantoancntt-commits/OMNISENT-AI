@@ -141,6 +141,13 @@ import {
   computePortfolioCorrelationGuard,
   computeQuantIntelligenceSnapshot,
 } from './quantIntelligence.ts';
+import {
+  computeAdaptiveKalmanFilter,
+  computeCusumStructuralBreak,
+  computeGarmanKlassVolatility,
+  computeQuantAlgorithmsV2Snapshot,
+  computeVpinAndMicroPrice,
+} from './quantAlgorithms.ts';
 import type {
   Candle,
   MarketTicker,
@@ -5325,6 +5332,245 @@ test('chartGeometry: computes nice ticks, EMA/VWAP curves, domain bounds, and or
     90,
   );
 });
+
+test('Quant V2 Adaptive Kalman Filter separates sustained trend impulse from equilibrium', () => {
+  const now = Date.now();
+  const trendingUp: Candle[] = Array.from({ length: 48 }, (_, i) => {
+    const close = 100 * Math.pow(1.0055, i);
+    const open = close * 0.996;
+    return {
+      timestamp: now - (48 - i) * 3600_000,
+      open,
+      high: close * 1.003,
+      low: open * 0.997,
+      close,
+      volume: 1000 + i * 20,
+    };
+  });
+
+  const kalmanUp = computeAdaptiveKalmanFilter(trendingUp);
+  assert.equal(kalmanUp.regimeSignal, 'IMPULSE_UP');
+  assert.ok(kalmanUp.velocityPctPerBar > 0.25);
+  assert.ok(kalmanUp.filteredPrice > 100);
+
+  const flatSeries: Candle[] = Array.from({ length: 48 }, (_, i) => {
+    const close = 100 + (i % 2 === 0 ? 0.12 : -0.12);
+    return {
+      timestamp: now - (48 - i) * 3600_000,
+      open: 100,
+      high: 100.25,
+      low: 99.75,
+      close,
+      volume: 1000,
+    };
+  });
+
+  const kalmanFlat = computeAdaptiveKalmanFilter(flatSeries);
+  assert.equal(kalmanFlat.regimeSignal, 'EQUILIBRIUM');
+  assert.ok(Math.abs(kalmanFlat.velocityPctPerBar) < 0.08);
+});
+
+test('Quant V2 Garman-Klass volatility detects quiet compression vs extreme tail shock', () => {
+  const now = Date.now();
+  const compressed: Candle[] = Array.from({ length: 45 }, (_, i) => {
+    // Wide volatile baseline in first 33 bars, very narrow compressed bars in last 12
+    const spread = i < 33 ? 0.032 : 0.004;
+    const base = 200;
+    return {
+      timestamp: now - (45 - i) * 3600_000,
+      open: base,
+      high: base * (1 + spread),
+      low: base * (1 - spread),
+      close: base * (1 + (i % 2 === 0 ? 0.001 : -0.001)),
+      volume: 5000,
+    };
+  });
+
+  const gkComp = computeGarmanKlassVolatility(compressed);
+  assert.equal(gkComp.volRegime, 'COMPRESSION');
+  assert.ok(gkComp.expansionRatio < 0.78);
+
+  const shockSeries: Candle[] = Array.from({ length: 45 }, (_, i) => {
+    const spread = i < 35 ? 0.008 : 0.065;
+    const base = 200;
+    return {
+      timestamp: now - (45 - i) * 3600_000,
+      open: base,
+      high: base * (1 + spread),
+      low: base * (1 - spread),
+      close: base * (1 + (i >= 35 ? 0.03 : 0.002)),
+      volume: 8000,
+    };
+  });
+
+  const gkShock = computeGarmanKlassVolatility(shockSeries);
+  assert.equal(gkShock.volRegime, 'EXTREME_SHOCK');
+  assert.ok(gkShock.expansionRatio >= 1.85);
+});
+
+test('Quant V2 VPIN & L2 Weighted Micro-Price captures order-flow toxicity and bid skew', () => {
+  const now = Date.now();
+  // Balanced flow alternating high/low closes
+  const cleanCandles: Candle[] = Array.from({ length: 24 }, (_, i) => ({
+    timestamp: now - (24 - i) * 3600_000,
+    open: 150,
+    high: 152,
+    low: 148,
+    close: i % 2 === 0 ? 151.6 : 148.4,
+    volume: 2000,
+  }));
+
+  const obBidHeavy: OrderBookSnapshot = {
+    symbol: 'SOL/USDT',
+    exchange: 'Binance',
+    bids: [
+      { price: 149.9, quantity: 90, totalUsd: 13491 },
+      { price: 149.8, quantity: 60, totalUsd: 8988 },
+      { price: 149.7, quantity: 50, totalUsd: 7485 },
+    ],
+    asks: [
+      { price: 150.1, quantity: 10, totalUsd: 1501 },
+      { price: 150.2, quantity: 15, totalUsd: 2253 },
+      { price: 150.3, quantity: 20, totalUsd: 3006 },
+    ],
+    imbalanceRatio: 0.55,
+    spreadBps: 13.3,
+    dataStatus: 'LIVE_EXCHANGE',
+    timestampUtc: now,
+  };
+
+  const vpinClean = computeVpinAndMicroPrice(cleanCandles, obBidHeavy);
+  assert.equal(vpinClean.toxicityRegime, 'CLEAN_FLOW');
+  assert.ok(vpinClean.vpinScore < 0.45);
+  // Weighted Micro-Price = (150.1*90 + 149.9*10)/100 = 150.08 > mid 150.00 -> positive skew bps
+  assert.ok(Math.abs(vpinClean.microPrice - 150.08) < 0.02);
+  assert.ok(vpinClean.microPriceSkewBps > 4);
+  assert.ok(vpinClean.bookDepthSlopeRatio > 3);
+
+  // One-sided aggressive selling on every bar -> high VPIN toxic flow
+  const toxicCandles: Candle[] = Array.from({ length: 24 }, (_, i) => ({
+    timestamp: now - (24 - i) * 3600_000,
+    open: 150,
+    high: 150.5,
+    low: 144,
+    close: 144.1,
+    volume: 5000,
+  }));
+  const vpinToxic = computeVpinAndMicroPrice(toxicCandles, obBidHeavy);
+  assert.equal(vpinToxic.toxicityRegime, 'TOXIC_FLOW');
+  assert.ok(vpinToxic.vpinScore >= 0.68);
+});
+
+test('Quant V2 Symmetric CUSUM filter detects structural breakouts and integrates with Snapshot + Pipeline', () => {
+  const now = Date.now();
+  // 34 steady bars followed by sharp 3-bar structural bullish surge
+  const candles: Candle[] = Array.from({ length: 38 }, (_, i) => {
+    const base = i < 34 ? 100 + Math.sin(i * 0.4) * 0.25 : 100 + (i - 33) * 1.9;
+    return {
+      timestamp: now - (38 - i) * 3600_000,
+      open: base * 0.996,
+      high: base * 1.005,
+      low: base * 0.994,
+      close: base,
+      volume: 3500,
+    };
+  });
+
+  const cusum = computeCusumStructuralBreak(candles, 2.0);
+  assert.equal(cusum.breakSignal, 'BULLISH_BREAK');
+  assert.ok(cusum.barsSinceBreak !== null && cusum.barsSinceBreak <= 3);
+
+  const ticker: MarketTicker = {
+    symbol: 'AVAX/USDT',
+    baseAsset: 'AVAX',
+    quoteAsset: 'USDT',
+    exchange: 'Binance',
+    marketType: 'PERPETUAL',
+    lastPrice: candles[candles.length - 1].close,
+    bidPrice: candles[candles.length - 1].close * 0.9997,
+    askPrice: candles[candles.length - 1].close * 1.0003,
+    spreadBps: 6,
+    change24hPct: 7.2,
+    high24h: candles[candles.length - 1].close * 1.01,
+    low24h: 98,
+    volume24hUsd: 180_000_000,
+    volatility24hPct: 4.5,
+    rsi14: 61,
+    regime: 'BULL',
+    liquidityScore: 90,
+    fundingRatePct: 0.01,
+    openInterestUsd: 75_000_000,
+    latencyMs: 18,
+    tickSize: 0.01,
+    lotSize: 0.1,
+    minOrderUsd: 5,
+    maxLeverage: 50,
+    tradingStatus: 'TRADING',
+    dataStatus: 'LIVE_EXCHANGE',
+    sourceLabel: 'Binance Perp LIVE',
+    timestampUtc: now,
+  };
+
+  const ob: OrderBookSnapshot = {
+    symbol: 'AVAX/USDT',
+    exchange: 'Binance',
+    bids: [
+      { price: ticker.bidPrice, quantity: 400, totalUsd: 400 * ticker.bidPrice },
+      { price: ticker.bidPrice * 0.999, quantity: 500, totalUsd: 500 * ticker.bidPrice },
+      { price: ticker.bidPrice * 0.998, quantity: 600, totalUsd: 600 * ticker.bidPrice },
+    ],
+    asks: [
+      { price: ticker.askPrice, quantity: 180, totalUsd: 180 * ticker.askPrice },
+      { price: ticker.askPrice * 1.001, quantity: 200, totalUsd: 200 * ticker.askPrice },
+      { price: ticker.askPrice * 1.002, quantity: 220, totalUsd: 220 * ticker.askPrice },
+    ],
+    imbalanceRatio: 0.35,
+    spreadBps: 6,
+    dataStatus: 'LIVE_EXCHANGE',
+    timestampUtc: now,
+  };
+
+  const v2 = computeQuantAlgorithmsV2Snapshot({ candles, orderBook: ob, ticker });
+  assert.equal(v2.institutionalSignalBias, 'BULLISH');
+  assert.equal(v2.adverseSelectionRisk, 'LOW');
+
+  const snap = computeQuantIntelligenceSnapshot({
+    candles,
+    orderBook: ob,
+    ticker,
+    winProbability: 0.58,
+    riskReward: 2.2,
+    riskConfig: DEFAULT_RISK_CONFIG,
+    accountEquityUsd: 25_000,
+  });
+  assert.ok(snap.quantV2);
+  assert.equal(snap.quantV2.cusum.breakSignal, 'BULLISH_BREAK');
+
+  const signal = runMultiAgentDecisionPipeline({
+    ticker,
+    candles,
+    orderBook: ob,
+    riskConfig: DEFAULT_RISK_CONFIG,
+    riskContext: {
+      tradingMode: 'PAPER',
+      accountEquityUsd: 25_000,
+      availableBalanceUsd: 24_000,
+      dailyPnlPct: 0,
+      weeklyPnlPct: 0,
+      currentDrawdownPct: 0,
+      openPositions: [],
+      recentIdempotencyKeys: [],
+    },
+    agents: createInitialAgentRegistry(new Date(now).toISOString()),
+  });
+
+  assert.ok(signal.quantIntel?.quantV2);
+  const obVote = signal.agentVotes.find((v) => v.agentId === 'ORDER_BOOK_LIQUIDITY');
+  const quantVote = signal.agentVotes.find((v) => v.agentId === 'QUANT_AI');
+  assert.ok(obVote?.rationale.includes('VPIN='));
+  assert.ok(quantVote?.rationale.includes('Kalman='));
+});
+
 
 
 

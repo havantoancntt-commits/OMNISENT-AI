@@ -563,6 +563,22 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
                       {activeSignal.quantIntel.microstructure.vwapZScore.toFixed(2)} · 1/4 Kelly{' '}
                       {activeSignal.quantIntel.kelly.volAdjustedRiskPct.toFixed(2)}%
                     </div>
+                    {activeSignal.quantIntel.quantV2 && (
+                      <div className="border-t border-slate-800/80 pt-1 text-[10px] text-cyan-200">
+                        {t('quantV2.cmdLine', {
+                          kalman: t(
+                            `quantV2.kalman.${activeSignal.quantIntel.quantV2.kalman.regimeSignal}`,
+                          ),
+                          gk: activeSignal.quantIntel.quantV2.garmanKlass.expansionRatio.toFixed(2),
+                          annVol:
+                            activeSignal.quantIntel.quantV2.garmanKlass.annualizedVolPct.toFixed(0),
+                          vpin: `${(activeSignal.quantIntel.quantV2.vpinMicro.vpinScore * 100).toFixed(0)}%`,
+                          cusum: t(
+                            `quantV2.cusum.${activeSignal.quantIntel.quantV2.cusum.breakSignal}`,
+                          ),
+                        })}
+                      </div>
+                    )}
                     {activeSignal.quantIntel.liquidationRadar && (
                       <div className="border-t border-slate-800/80 pt-1 text-[10px] text-amber-300">
                         {t('liqRadar.cmdLine', {

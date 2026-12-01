@@ -2,6 +2,7 @@ import { computeAdaptiveConfluenceLiveSnapshot } from './adaptiveConfluence.ts';
 import { validateOhlcvConsistency, validateTickerIntegrity } from './dataIntegrity.ts';
 import { computeAllIndicators, detectMarketRegime } from './indicators.ts';
 import { computeLiquidationRadar, optimizeSlTpWithLiquidationRadar } from './liquidationRadar.ts';
+import { computeQuantAlgorithmsV2Snapshot } from './quantAlgorithms.ts';
 import { computeQuantIntelligenceSnapshot } from './quantIntelligence.ts';
 import { evaluateOrderRisk } from './riskEngine.ts';
 import { formatAssetPrice, getSmartPriceDecimals } from './symbolSearch.ts';
@@ -198,9 +199,10 @@ export function runMultiAgentDecisionPipeline(params: {
       ? 88 + (hasRealBook ? 8 : 0) + spreadBonus
       : 15;
 
-  // Step 3 & 4: Market Regime & Technical Indicators from actual OHLCV
+  // Step 3 & 4: Market Regime, Technical Indicators & Institutional Quant V2 from actual OHLCV + L2
   const indicators = computeAllIndicators(candles);
   const regime = detectMarketRegime(indicators, ticker.lastPrice, ticker.volatility24hPct);
+  const quantV2 = computeQuantAlgorithmsV2Snapshot({ candles, orderBook, ticker });
 
   const isAgentEnabled = (id: AgentState['id']) =>
     agents.find((a) => a.id === id)?.enabled ?? true;
@@ -263,18 +265,18 @@ export function runMultiAgentDecisionPipeline(params: {
       : 'Agent đang bị tắt — không tham gia biểu quyết hướng lệnh.',
   });
 
-  // Order Book & Liquidity Agent vote (veto on thin/wide spread; directional only on meaningful >28% skew)
+  // Order Book & Liquidity Agent vote (veto on thin/wide spread or HIGH toxic adverse-selection risk)
   const liqScore = Math.max(
     0,
     Math.min(100, Math.round(ticker.liquidityScore - ticker.spreadBps * 0.8)),
   );
   const obStance: AgentVote['stance'] = !obEnabled
     ? 'NEUTRAL'
-    : liqScore < 40 || orderBook.spreadBps > 35
+    : liqScore < 40 || orderBook.spreadBps > 35 || quantV2.adverseSelectionRisk === 'HIGH'
       ? 'VETO'
-      : orderBook.imbalanceRatio > 0.28
+      : orderBook.imbalanceRatio > 0.28 || quantV2.vpinMicro.microPriceSkewBps >= 3.5
         ? 'BULLISH'
-        : orderBook.imbalanceRatio < -0.28
+        : orderBook.imbalanceRatio < -0.28 || quantV2.vpinMicro.microPriceSkewBps <= -3.5
           ? 'BEARISH'
           : 'NEUTRAL';
   votes.push({
@@ -283,11 +285,11 @@ export function runMultiAgentDecisionPipeline(params: {
     stance: obStance,
     score: obEnabled ? liqScore : 50,
     rationale: obEnabled
-      ? `Imbalance=${(orderBook.imbalanceRatio * 100).toFixed(1)}%, Spread=${orderBook.spreadBps.toFixed(2)} bps, Liquidity=${liqScore}/100`
+      ? `Imbalance=${(orderBook.imbalanceRatio * 100).toFixed(1)}%, MicroSkew=${quantV2.vpinMicro.microPriceSkewBps >= 0 ? '+' : ''}${quantV2.vpinMicro.microPriceSkewBps} bps, VPIN=${quantV2.vpinMicro.vpinScore.toFixed(2)} (${quantV2.vpinMicro.toxicityRegime}), Spread=${orderBook.spreadBps.toFixed(2)} bps, Liquidity=${liqScore}/100`
       : 'Agent đang bị tắt — không tham gia biểu quyết thanh khoản.',
   });
 
-  // Market Regime Agent vote
+  // Market Regime Agent vote (enriched with Garman-Klass realized volatility regime)
   const regimeStance: AgentVote['stance'] = !regimeEnabled
     ? 'NEUTRAL'
     : regime === 'PANIC_MARKET' || regime === 'LIQUIDITY_CRISIS' || regime === 'UNKNOWN_REGIME'
@@ -303,11 +305,11 @@ export function runMultiAgentDecisionPipeline(params: {
     stance: regimeStance,
     score: !regimeEnabled ? 50 : regimeStance === 'VETO' ? 25 : 72,
     rationale: regimeEnabled
-      ? `Phân loại chế độ thị trường: ${regime} (Vol 24h=${ticker.volatility24hPct.toFixed(2)}%)`
+      ? `Chế độ thị trường: ${regime} · Garman-Klass=${quantV2.garmanKlass.volRegime} (${quantV2.garmanKlass.expansionRatio}x, AnnVol=${quantV2.garmanKlass.annualizedVolPct}%, Vol24h=${ticker.volatility24hPct.toFixed(2)}%)`
       : 'Agent đang bị tắt — bỏ qua đánh giá chế độ thị trường.',
   });
 
-  // Quant AI Agent vote — powered by Adaptive Confluence Alpha v4 (1H + 4H Multi-Timeframe)
+  // Quant AI Agent vote — powered by Adaptive Confluence Alpha v4 + Quant V2 (Kalman + CUSUM)
   const quantAlpha = quantEnabled
     ? computeAdaptiveConfluenceLiveSnapshot({
         candles,
@@ -318,10 +320,19 @@ export function runMultiAgentDecisionPipeline(params: {
         orderBook,
       })
     : undefined;
+  const quantV2AlignedBonus =
+    quantAlpha &&
+    ((quantAlpha.direction === 'LONG' && quantV2.institutionalSignalBias === 'BULLISH') ||
+      (quantAlpha.direction === 'SHORT' && quantV2.institutionalSignalBias === 'BEARISH'))
+      ? 4
+      : 0;
   const quantEdge = quantAlpha
-    ? Math.max(
-        quantAlpha.confluenceScore,
-        indicators.adx14 >= 22 && ticker.spreadBps < 25 && liqScore >= 55 ? 68 : 42,
+    ? Math.min(
+        98,
+        Math.max(
+          quantAlpha.confluenceScore,
+          indicators.adx14 >= 22 && ticker.spreadBps < 25 && liqScore >= 55 ? 68 : 42,
+        ) + quantV2AlignedBonus,
       )
     : 50;
   const quantStance: AgentVote['stance'] = !quantAlpha
@@ -346,7 +357,7 @@ export function runMultiAgentDecisionPipeline(params: {
     stance: quantStance,
     score: quantEdge,
     rationale: quantAlpha
-      ? `Adaptive Alpha v4 (${quantAlpha.regimeMode}): Confluence=${quantAlpha.confluenceScore}/100 (${quantAlpha.passedFactors}/${quantAlpha.totalFactors} factors${htfTag}), EV=${(quantAlpha.expectedValueR ?? 0) >= 0 ? '+' : ''}${quantAlpha.expectedValueR ?? 0}R, ADX=${indicators.adx14.toFixed(1)}.`
+      ? `Adaptive Alpha v4 (${quantAlpha.regimeMode}): Confluence=${quantAlpha.confluenceScore}/100 (${quantAlpha.passedFactors}/${quantAlpha.totalFactors} factors${htfTag}), Kalman=${quantV2.kalman.regimeSignal} (${quantV2.kalman.velocityPctPerBar >= 0 ? '+' : ''}${quantV2.kalman.velocityPctPerBar}%/bar), CUSUM=${quantV2.cusum.breakSignal}, EV=${(quantAlpha.expectedValueR ?? 0) >= 0 ? '+' : ''}${quantAlpha.expectedValueR ?? 0}R.`
       : 'Agent đang bị tắt — không tham gia biểu quyết định lượng.',
   });
 
@@ -763,7 +774,7 @@ export function runMultiAgentDecisionPipeline(params: {
     reasoningSummary:
       direction === 'NO_TRADE'
         ? `Không kích hoạt giao dịch do ${conflicts.length > 0 ? conflicts.join(' ') : 'chưa đủ đồng thuận đa tác nhân'}.`
-        : `Đồng thuận ${direction} từ Technical (${techScore}) & Adaptive Alpha v4 (${quantEdge}/100${quantAlpha?.htfAlignment ? `, 4H ${quantAlpha.htfAlignment}` : ''}) · Hurst H=${quantIntel.hurst.hurstExponent} · Radar ${radarOptimization && (radarOptimization.slAdjusted || radarOptimization.tpAdjusted) ? radarOptimization.note : 'Zero-Stop-Hunt SL/TP'} · Kelly ${quantIntel.kelly.quarterKellyPct}% trên ${ticker.symbol}.`,
+        : `Đồng thuận ${direction} từ Technical (${techScore}) & Adaptive Alpha v4 (${quantEdge}/100${quantAlpha?.htfAlignment ? `, 4H ${quantAlpha.htfAlignment}` : ''}) · Hurst H=${quantIntel.hurst.hurstExponent} · Kalman ${quantV2.kalman.regimeSignal} · GK ${quantV2.garmanKlass.volRegime} · VPIN ${quantV2.vpinMicro.vpinScore.toFixed(2)} · Radar ${radarOptimization && (radarOptimization.slAdjusted || radarOptimization.tpAdjusted) ? radarOptimization.note : 'Zero-Stop-Hunt SL/TP'} · Kelly ${quantIntel.kelly.quarterKellyPct}% trên ${ticker.symbol}.`,
     conflictsDetected: conflicts,
     agentVotes: votes,
     debateRounds,

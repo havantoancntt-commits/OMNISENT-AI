@@ -884,11 +884,71 @@ export interface LiquidationRadarSnapshot {
   clusters: LiquidationClusterZone[];
 }
 
+export type KalmanTrendSignal =
+  | 'IMPULSE_UP'
+  | 'IMPULSE_DOWN'
+  | 'MEAN_REVERTING_EXTREME'
+  | 'EQUILIBRIUM';
+
+export interface KalmanFilterResult {
+  filteredPrice: number;
+  velocityPctPerBar: number; // % drift per bar
+  innovationZScore: number; // -5 to +5
+  trendStrengthSigma: number; // |velocity| / std_v
+  regimeSignal: KalmanTrendSignal;
+}
+
+export type GarmanKlassVolRegime =
+  | 'COMPRESSION'
+  | 'NORMAL'
+  | 'EXPANSION'
+  | 'EXTREME_SHOCK';
+
+export interface GarmanKlassVolResult {
+  shortVolPct: number; // 10-bar RMS range-based vol per bar (%)
+  baselineVolPct: number; // 40-bar baseline vol per bar (%)
+  annualizedVolPct: number; // annualized % assuming 1H scale
+  expansionRatio: number; // shortVol / baselineVol
+  volRegime: GarmanKlassVolRegime;
+}
+
+export type VpinToxicityRegime = 'CLEAN_FLOW' | 'ELEVATED' | 'TOXIC_FLOW';
+
+export interface VpinMicroPriceResult {
+  vpinScore: number; // 0 - 1
+  toxicityRegime: VpinToxicityRegime;
+  bucketCount: number;
+  microPrice: number;
+  microPriceSkewBps: number; // microPrice vs midPrice in bps
+  bookDepthSlopeRatio: number; // top-3 bid notional / ask notional
+}
+
+export type CusumBreakSignal = 'BULLISH_BREAK' | 'BEARISH_BREAK' | 'NONE';
+
+export interface CusumBreakoutResult {
+  breakSignal: CusumBreakSignal;
+  posCusum: number;
+  negCusum: number;
+  thresholdSigma: number;
+  barsSinceBreak: number | null;
+}
+
+export interface QuantAlgorithmsV2Snapshot {
+  kalman: KalmanFilterResult;
+  garmanKlass: GarmanKlassVolResult;
+  vpinMicro: VpinMicroPriceResult;
+  cusum: CusumBreakoutResult;
+  institutionalSignalBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  adverseSelectionRisk: 'LOW' | 'MODERATE' | 'HIGH';
+  edgeDeltaScore: number; // -12 to +14
+}
+
 export interface QuantIntelligenceSnapshot {
   hurst: HurstRegimeResult;
   microstructure: MicrostructureIntel;
   kelly: KellyAllocationResult;
   liquidationRadar?: LiquidationRadarSnapshot;
+  quantV2?: QuantAlgorithmsV2Snapshot;
   compositeEdgeScore: number; // 0 - 100
   computedAtUtc: string;
 }
