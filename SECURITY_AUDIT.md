@@ -10,7 +10,7 @@
   - `POST /api/auth/logout` immediately deletes session hashes across memory, SQLite, and Redis.
 - **Role-Based Access Control (RBAC)**:
   - Five explicit tiers (`PUBLIC_READ < TRADER < RISK_OFFICER < EXCHANGE_ADMIN < SYSTEM_ADMIN`).
-  - Sensitive read endpoints (`/api/portfolio`, `/api/exchanges`, `/api/audit-logs`, `/api/auto-trade/status`, `/api/ai/memory`) enforce `requireTrader`; `/api/risk/config` & `/api/emergency-stop` enforce `requireRiskOfficer`; exchange credential endpoints enforce `requireExchangeAdmin`; reset/agent mutation enforces `requireSystemAdmin`.
+  - Sensitive read endpoints (`/api/portfolio`, `/api/exchanges`, `/api/audit-logs`, `/api/audit-logs/verify`, `/api/analytics/verified-track-record`, `/api/auto-trade/status`, `/api/ai/memory`) enforce `requireTrader`; `/api/risk/config` & `/api/emergency-stop` enforce `requireRiskOfficer`; exchange credential endpoints enforce `requireExchangeAdmin`; reset, agent control, and `/api/admin/db/*` migration/sync endpoints enforce `requireSystemAdmin`.
   - `GET /api/sync/bootstrap` strips `portfolio`, `positions`, `orders`, `exchanges`, and `auditLogs` when authentication is active and the request is unauthenticated.
 
 ## 2. WebSocket Transport Security
@@ -25,10 +25,11 @@
 - **AI Grounding & Prompt Hygiene (`server/geminiService.ts`)**:
   - External grounding URLs pass `isSafeExternalGroundingUrl()` requiring `https:` and blocking `localhost`, loopback (`127.0.0.0/8`), link-local metadata (`169.254.0.0/16`), and RFC1918 private networks (`10/8`, `172.16/12`, `192.168/16`).
   - User/market untrusted strings are fenced inside `<UNTRUSTED_*>` blocks with tag stripping.
-- **Database Audit Integrity**:
+- **Database Audit Integrity & Cryptographic Hash Chain**:
   - SQLite triggers (`trg_audit_logs_immutable_update`, `trg_audit_logs_immutable_delete`) and Postgres DDL trigger (`reject_audit_mutation`) prevent modification or deletion of persisted `audit_logs` records.
+  - Every `audit_logs` entry computes a deterministic SHA-256 `record_hash` chaining `prev_hash` (`GENESIS` -> latest entry), verifiable at runtime via `GET /api/audit-logs/verify` (`verifyAuditLogChainIntegrity()`).
 - **Log Redaction & Security Headers**:
-  - `redactSecrets()` masks Bearer tokens, API keys, signatures, and Postgres/Redis connection strings in logs and global error responses (`globalErrorMiddleware` hides stack traces).
+  - `redactSecrets()` masks Bearer tokens, API keys, signatures, and Postgres/Redis connection strings in logs, `/api/admin/db/*` error details, and global error responses (`globalErrorMiddleware` hides stack traces).
   - HTTP responses enforce `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Permissions-Policy`, CSP, and HSTS (over HTTPS in strict production).
 
 ## 4. Dependency Vulnerability Audit (`npm audit`)

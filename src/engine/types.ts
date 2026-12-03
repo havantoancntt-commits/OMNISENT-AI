@@ -691,6 +691,8 @@ export interface AuditLogEntry {
   action: string;
   details: string;
   timestampUtc: string;
+  prevHash?: string | null;
+  recordHash?: string | null;
 }
 
 export type PnlTimeWindow = '15m' | '1h' | '6h' | '24h' | 'ALL';

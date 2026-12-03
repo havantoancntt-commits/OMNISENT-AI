@@ -1,11 +1,11 @@
 # Test, Load Benchmark & Browser Verification Report — OMNISENT-AI
 
-## 1. Automated Test Suites (`95 / 95 PASSED, 0 FAILED`)
+## 1. Automated Test Suites (`98 / 98 PASSED, 0 FAILED`)
 
 | Suite | Command | Passed | Failed | Scope Covered |
 |---|---|---|---|---|
 | **Quant, Risk, Backtester, Sync & Indicators** | `npx --yes tsx --test src/engine/engine.test.ts` | **75** | 0 | Indicators (`NaN`/Infinity guard), Risk Engine stale/SL/TP/leverage gates, causal Backtester, Kalman/GK/VPIN/CUSUM, Conformal calibration, Lead-Lag radar, Vector memory, 3D dialogue & bubble layout solver, PWA offline-to-online reconciliation, `apiClient` zero-URL-token & JSON `AUTH` builder |
-| **Execution, Feed Guard & Atomic Ledger** | `npx --yes tsx --test server/audit.test.ts` | **6** | 0 | Atomic SQLite `closePositionAtomically` double-close race lock, `ledgerEpoch` rotation, rejected-order idempotency isolation, execution reconciliation parity, MARKET drift guard (`409`), `marketFeed.applyLiveQuoteTick` duplicate & out-of-order clock rejection |
+| **Execution, Feed Guard, Ledger Integrity & PG Repo** | `npx --yes tsx --test server/audit.test.ts` | **9** | 0 | Atomic SQLite `closePositionAtomically` double-close race lock, `ledgerEpoch` rotation, rejected-order idempotency isolation, execution reconciliation parity, MARKET drift guard (`409`), `marketFeed.applyLiveQuoteTick` duplicate & stale-clock rejection, SHA-256 `audit_logs` hash-chain tamper detection, `pgRepository` parameterized transactions & hydration, `/api/analytics/verified-track-record`, `/api/audit-logs/verify`, and `/api/admin/db/*` RBAC |
 | **Security, RBAC, WS Auth & Storage Adapter** | `npx --yes tsx --test server/security.test.ts` | **14** | 0 | Secret redaction, production fail-closed startup checks, 5-role RBAC matrix, `scrypt` `/api/auth/claim\|login\|logout`, SSRF grounding URL checks, CORS preflight & `X-Forwarded-Host`, Emergency-Stop governance, SQLite corruption/WAL recovery, AI vector RAG RBAC & WIN/LOSS labeling, live WS `/ws` URL-token `401` rejection & first-frame `{ type: 'AUTH', token }` upgrade, `/ws/live-voice` `1008` fail-closed closure, SQLite `audit_logs` immutability triggers, `CRON_SECRET` `/api/auto-trade/cron` guard, and unreachable PostgreSQL negative probe |
 
 ---

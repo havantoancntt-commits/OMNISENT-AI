@@ -16,6 +16,7 @@ import {
   closePositionAtomically,
   completeAutoJob,
   countRegimeMemories,
+  db,
   deletePosition,
   disconnectExchange,
   expireStaleAutoProposals,
@@ -47,6 +48,7 @@ import {
   getStateRevision,
   getTradingMode,
   hasClaimedAuthCredential,
+  hydrateDatabaseFromPostgres,
   bumpStateRevision,
   initDatabase,
   insertOrder,
@@ -68,6 +70,7 @@ import {
   upsertAutoProposal,
   upsertPosition,
   upsertRegimeMemory,
+  verifyAuditLogChainIntegrity,
 } from './server/db.ts';
 import {
   decryptSecretPayload,
@@ -104,6 +107,7 @@ import {
   isAuthEnforced,
   issueInMemorySessionToken,
   logStructuredEvent,
+  redactSecrets,
   requestContextMiddleware,
   requireRole,
   resolveAuthFromHeaders,
@@ -119,9 +123,17 @@ import {
 } from './server/security.ts';
 import {
   acquireDistributedLock,
+  applyPostgresMigrations,
+  getPostgresPool,
   releaseDistributedLock,
   verifyPostgresConnection,
 } from './server/dbAdapter.ts';
+import {
+  ensureColdStartHydratedOnce,
+  flushPgSyncQueue,
+  getPgSyncDiagnostics,
+  pushSqliteSnapshotToPostgres,
+} from './server/pgRepository.ts';
 import {
   isLiveExecutionEnabled,
   PaperSimulatedExecutionAdapter,
@@ -267,6 +279,8 @@ app.use('/api/agents/:id/action', requireSystemAdmin);
 app.use('/api/market/scan', scanBacktestRateLimiter);
 app.use('/api/backtest', scanBacktestRateLimiter);
 app.use('/api/audit-logs', scanBacktestRateLimiter, requireTrader);
+app.use('/api/analytics', scanBacktestRateLimiter, requireTrader);
+app.use('/api/admin', exchangeRateLimiter, requireSystemAdmin);
 app.use('/api/portfolio', requireTrader);
 
 let initialBenchmarkCandlesWarmed = false;
@@ -358,10 +372,16 @@ app.use('/api', async (req, res, next) => {
     }) as typeof res.json;
   }
 
+  if (getPostgresPool() && req.path !== '/health' && !req.path.startsWith('/admin/db/')) {
+    await ensureColdStartHydratedOnce(db, 2000);
+  }
+
   const skipFeedWait =
     req.path === '/health' ||
     req.path.startsWith('/auth/') ||
-    req.path === '/audit-logs' ||
+    req.path.startsWith('/audit-logs') ||
+    req.path.startsWith('/analytics') ||
+    req.path.startsWith('/admin/db/') ||
     req.path === '/exchanges';
   if (!skipFeedWait) {
     const allowStaleRefresh =
@@ -5267,6 +5287,280 @@ app.get('/api/audit-logs', (_req, res) => {
   res.json({ logs: getAuditLogs(80) });
 });
 
+app.get('/api/audit-logs/verify', (_req, res) => {
+  const verification = verifyAuditLogChainIntegrity();
+  res.json({
+    ...verification,
+    ledgerEpoch: getLedgerEpoch(),
+    stateRevision: getStateRevision(),
+    verifiedAtUtc: new Date().toISOString(),
+  });
+});
+
+app.get('/api/analytics/verified-track-record', (_req, res) => {
+  const portfolio = getPortfolioSummary();
+  const orders = getOrders(500);
+  const openPositions = getOpenPositions();
+  const closedOutcomes = getClosedTradeOutcomes(500);
+  const pnlHistory = getPnlHistory(720);
+  const regimeMemories = getRegimeMemories(400);
+  const auditIntegrity = verifyAuditLogChainIntegrity();
+  const executionMode = getTradingMode();
+  const liveExecutionEnabled = isLiveExecutionEnabled();
+
+  const wins = closedOutcomes.filter((t) => t.pnlUsd >= 0);
+  const losses = closedOutcomes.filter((t) => t.pnlUsd < 0);
+  const grossProfitUsd = wins.reduce((sum, t) => sum + t.pnlUsd, 0);
+  const grossLossAbsUsd = Math.abs(losses.reduce((sum, t) => sum + t.pnlUsd, 0));
+  const totalNetUsd = closedOutcomes.reduce((sum, t) => sum + t.pnlUsd, 0);
+  const closedCount = closedOutcomes.length;
+
+  const winRatePct =
+    closedCount > 0 ? Number(((wins.length / closedCount) * 100).toFixed(2)) : null;
+  const profitFactor =
+    closedCount > 0 && grossLossAbsUsd > 0
+      ? Number((grossProfitUsd / grossLossAbsUsd).toFixed(3))
+      : null;
+  const expectancyUsd =
+    closedCount > 0 ? Number((totalNetUsd / closedCount).toFixed(2)) : null;
+  const expectancyR =
+    closedCount > 0
+      ? Number((closedOutcomes.reduce((sum, t) => sum + t.rMultiple, 0) / closedCount).toFixed(3))
+      : null;
+  const avgWinUsd =
+    wins.length > 0 ? Number((grossProfitUsd / wins.length).toFixed(2)) : null;
+  const avgLossUsd =
+    losses.length > 0 ? Number((-grossLossAbsUsd / losses.length).toFixed(2)) : null;
+  const bestTradeUsd =
+    closedCount > 0 ? Number(Math.max(...closedOutcomes.map((t) => t.pnlUsd)).toFixed(2)) : null;
+  const worstTradeUsd =
+    closedCount > 0 ? Number(Math.min(...closedOutcomes.map((t) => t.pnlUsd)).toFixed(2)) : null;
+
+  let peakEq = portfolio.initialEquityUsd;
+  let curveMaxDdPct = 0;
+  for (const pt of pnlHistory) {
+    if (pt.totalEquityUsd > peakEq) peakEq = pt.totalEquityUsd;
+    if (peakEq > 0) {
+      const dd = ((peakEq - pt.totalEquityUsd) / peakEq) * 100;
+      if (dd > curveMaxDdPct) curveMaxDdPct = dd;
+    }
+  }
+  const maxObservedDrawdownPct = Number(
+    Math.max(portfolio.currentDrawdownPct, curveMaxDdPct).toFixed(2),
+  );
+
+  let sharpeProxy: number | null = null;
+  if (pnlHistory.length >= 10) {
+    const returns: number[] = [];
+    for (let i = 1; i < pnlHistory.length; i += 1) {
+      const prevEq = pnlHistory[i - 1].totalEquityUsd;
+      const curEq = pnlHistory[i].totalEquityUsd;
+      if (prevEq > 0 && Number.isFinite(curEq)) {
+        returns.push((curEq - prevEq) / prevEq);
+      }
+    }
+    if (returns.length >= 9) {
+      const mean = returns.reduce((s, r) => s + r, 0) / returns.length;
+      const variance =
+        returns.reduce((s, r) => s + (r - mean) ** 2, 0) / Math.max(1, returns.length - 1);
+      const stdDev = Math.sqrt(variance);
+      if (stdDev > 1e-9) {
+        sharpeProxy = Number(((mean / stdDev) * Math.sqrt(returns.length)).toFixed(3));
+      }
+    }
+  }
+
+  const regimeMap = new Map<
+    string,
+    { regime: string; tradesCount: number; wins: number; losses: number; sumR: number; netPnlUsd: number }
+  >();
+  for (const mem of regimeMemories) {
+    if (mem.outcomeStatus !== 'WIN' && mem.outcomeStatus !== 'LOSS') continue;
+    const bucket = regimeMap.get(mem.regime) ?? {
+      regime: mem.regime,
+      tradesCount: 0,
+      wins: 0,
+      losses: 0,
+      sumR: 0,
+      netPnlUsd: 0,
+    };
+    bucket.tradesCount += 1;
+    if (mem.outcomeStatus === 'WIN') bucket.wins += 1;
+    else bucket.losses += 1;
+    bucket.sumR += Number(mem.rMultiple ?? 0);
+    bucket.netPnlUsd += Number(mem.realizedNetUsd ?? 0);
+    regimeMap.set(mem.regime, bucket);
+  }
+  const regimeEdgeBreakdown = Array.from(regimeMap.values()).map((b) => ({
+    regime: b.regime,
+    tradesCount: b.tradesCount,
+    wins: b.wins,
+    losses: b.losses,
+    winRatePct: Number(((b.wins / b.tradesCount) * 100).toFixed(1)),
+    avgRMultiple: Number((b.sumR / b.tradesCount).toFixed(3)),
+    netPnlUsd: Number(b.netPnlUsd.toFixed(2)),
+  }));
+
+  const sampleSize = {
+    closedTradesCount: closedCount,
+    openPositionsCount: openPositions.length,
+    totalOrdersCount: orders.length,
+    filledOrdersCount: orders.filter((o) => o.status === 'FILLED').length,
+    rejectedOrdersCount: orders.filter((o) => o.status === 'REJECTED').length,
+    pnlSnapshotsCount: pnlHistory.length,
+    regimeMemoriesCount: regimeMemories.length,
+  };
+
+  const performance = {
+    initialEquityUsd: portfolio.initialEquityUsd,
+    currentEquityUsd: portfolio.totalEquityUsd,
+    realizedPnlUsd: portfolio.realizedPnlUsd,
+    unrealizedPnlUsd: portfolio.unrealizedPnlUsd,
+    totalFeesUsd: portfolio.totalFeesUsd,
+    winCount: wins.length,
+    lossCount: losses.length,
+    winRatePct,
+    profitFactor,
+    expectancyUsd,
+    expectancyR,
+    avgWinUsd,
+    avgLossUsd,
+    bestTradeUsd,
+    worstTradeUsd,
+    maxObservedDrawdownPct,
+    sharpeProxy,
+  };
+
+  const statisticalConfidence =
+    closedCount >= 100
+      ? 'HIGH_SAMPLE'
+      : closedCount >= 30
+        ? 'MODERATE_SAMPLE'
+        : 'INSUFFICIENT_SAMPLE';
+
+  const ledgerEpoch = getLedgerEpoch();
+  const stateRevision = getStateRevision();
+  const proofDigestSha256 = crypto
+    .createHash('sha256')
+    .update(
+      JSON.stringify({
+        ledgerEpoch,
+        stateRevision,
+        executionMode,
+        sampleSize,
+        performance,
+        latestAuditHash: auditIntegrity.latestHash,
+      }),
+      'utf8',
+    )
+    .digest('hex');
+
+  res.json({
+    verifiedFromLedger: true,
+    executionMode,
+    liveExecutionEnabled,
+    ledgerEpoch,
+    stateRevision,
+    statisticalConfidence,
+    sampleSize,
+    performance,
+    regimeEdgeBreakdown,
+    auditSeal: {
+      chainValid: auditIntegrity.valid,
+      checkedEntries: auditIntegrity.checkedCount,
+      brokenIds: auditIntegrity.brokenIds,
+      latestAuditHash: auditIntegrity.latestHash,
+      proofDigestSha256,
+    },
+    disclaimer: liveExecutionEnabled
+      ? 'Số liệu tổng hợp trực tiếp từ sổ cái SQLite/PostgreSQL. Kết quả quá khứ không đảm bảo lợi nhuận tương lai.'
+      : 'Số liệu trích xuất 100% từ các lệnh PAPER đã khớp theo giá thị trường thật (chế độ Live Execution đang khóa an toàn).',
+    generatedAtUtc: new Date().toISOString(),
+  });
+});
+
+app.post('/api/admin/db/migrate', async (_req, res) => {
+  if (!getPostgresPool()) {
+    res.status(503).json({
+      ok: false,
+      code: 'POSTGRES_NOT_CONFIGURED',
+      error: 'DATABASE_URL chưa được cấu hình — hệ thống đang chạy ở chế độ SQLite WAL cục bộ.',
+      diagnostics: getDatabaseDiagnostics(),
+    });
+    return;
+  }
+
+  try {
+    const migration = await applyPostgresMigrations();
+    const hydration = await hydrateDatabaseFromPostgres();
+    const probe = await verifyPostgresConnection(3000);
+    appendAuditLog({
+      category: 'SYSTEM',
+      severity: 'INFO',
+      actor: 'SYSTEM_ADMIN',
+      action: 'POSTGRES_MIGRATION_EXECUTED',
+      details: `Áp dụng PostgreSQL migration (v${migration.currentVersion}), hydrated=${hydration.hydrated}, seeded=${hydration.seeded}.`,
+    });
+    res.json({
+      ok: true,
+      migration,
+      hydration,
+      probe,
+      diagnostics: getDatabaseDiagnostics(),
+    });
+  } catch (err) {
+    const probe = await verifyPostgresConnection(2000).catch(() => null);
+    res.status(503).json({
+      ok: false,
+      code: 'POSTGRES_MIGRATION_FAILED',
+      error: 'Không thể kết nối hoặc áp dụng migration lên PostgreSQL.',
+      detail: redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 200),
+      probe,
+      diagnostics: getDatabaseDiagnostics(),
+    });
+  }
+});
+
+app.post('/api/admin/db/sync', async (_req, res) => {
+  if (!getPostgresPool()) {
+    res.status(503).json({
+      ok: false,
+      code: 'POSTGRES_NOT_CONFIGURED',
+      error: 'DATABASE_URL chưa được cấu hình — không thể đồng bộ lên PostgreSQL.',
+      pgSync: getPgSyncDiagnostics(),
+    });
+    return;
+  }
+
+  try {
+    const flushed = await flushPgSyncQueue(5000);
+    const snapshotSync = await pushSqliteSnapshotToPostgres(db);
+    const probe = await verifyPostgresConnection(3000);
+    appendAuditLog({
+      category: 'SYSTEM',
+      severity: 'INFO',
+      actor: 'SYSTEM_ADMIN',
+      action: 'POSTGRES_MANUAL_SYNC',
+      details: `Đồng bộ snapshot SQLite -> PostgreSQL (${snapshotSync.rowsSynced} bản ghi, flushed=${flushed.flushed}).`,
+    });
+    res.json({
+      ok: true,
+      flushed,
+      snapshotSync,
+      probe,
+      pgSync: getPgSyncDiagnostics(),
+    });
+  } catch (err) {
+    res.status(503).json({
+      ok: false,
+      code: 'POSTGRES_SYNC_FAILED',
+      error: 'Đồng bộ PostgreSQL thất bại.',
+      detail: redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 200),
+      pgSync: getPgSyncDiagnostics(),
+    });
+  }
+});
+
 app.use(globalErrorMiddleware());
 
 // --- Server & Vite Middleware Setup ---
@@ -5730,6 +6024,7 @@ async function startServer() {
   const gracefulShutdown = () => {
     clearInterval(walCheckpointTimer);
     clearAutonomousReplenishmentTimer();
+    void flushPgSyncQueue(1500);
     checkpointDatabase('TRUNCATE');
     try {
       server.close();
@@ -5741,10 +6036,13 @@ async function startServer() {
   process.once('SIGTERM', gracefulShutdown);
   process.once('SIGINT', gracefulShutdown);
 
-  // Run initial PostgreSQL probe, exchange feed probe, real-time Exchange WS streams, and 1h OHLCV warmup immediately
+  // Run initial PostgreSQL hydration/probe, exchange feed probe, real-time Exchange WS streams, and 1h OHLCV warmup immediately
   // without blocking HTTP port binding so preview & health checks never stall during cold start.
   void (async () => {
     try {
+      if (getPostgresPool()) {
+        await hydrateDatabaseFromPostgres().catch(() => null);
+      }
       await verifyPostgresConnection(2500).catch(() => null);
       await marketFeed.refreshFeed();
       await marketFeed.ensurePinnedPairsActivated(getOpenPositions());

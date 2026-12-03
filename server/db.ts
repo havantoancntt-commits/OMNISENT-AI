@@ -14,6 +14,36 @@ import { dedupeSignalsByPair } from '../src/engine/pairSelection.ts';
 import { computeSingleLegCloseFee } from '../src/engine/precision.ts';
 import { DEFAULT_RISK_CONFIG } from '../src/engine/riskEngine.ts';
 import { resolveStorageBackendStatus, type StorageBackendStatus } from './dbAdapter.ts';
+import {
+  appendAgentLogInPg,
+  appendAuditLogInPg,
+  appendOrderStateEventInPg,
+  clearAuthSessionsInPg,
+  deleteAuthSessionInPg,
+  deletePositionInPg,
+  enqueuePgSync,
+  getPgSyncDiagnostics,
+  hydrateSqliteFromPostgres,
+  insertOrderInPg,
+  insertPnlSnapshotInPg,
+  isPostgresReplicationEnabled,
+  syncClosePositionTxInPg,
+  syncOpenPositionTxInPg,
+  syncResetTradingSessionTxInPg,
+  updateRegimeMemoryOutcomeInPg,
+  upsertAgentInPg,
+  upsertAppStateInPg,
+  upsertAuthCredentialInPg,
+  upsertAuthSessionInPg,
+  upsertAutoExecutionStateInPg,
+  upsertAutoProposalInPg,
+  upsertEmergencyStopInPg,
+  upsertExchangeRowInPg,
+  upsertPositionInPg,
+  upsertRegimeMemoryInPg,
+  upsertSignalInPg,
+  type PgSyncDiagnostics,
+} from './pgRepository.ts';
 import type {
   AgentLogEntry,
   AgentState,
@@ -187,15 +217,18 @@ function persistStateRevision(rev: number): void {
 }
 
 export function getLedgerEpoch(): string {
-  if (ledgerEpoch) return ledgerEpoch;
   try {
     const row = db
       .prepare('SELECT value FROM app_state WHERE key = ?')
       .get('ledger_epoch') as { value: string } | undefined;
     if (row?.value) {
-      ledgerEpoch = row.value;
+      const unwrapped = row.value.startsWith('"')
+        ? safeJsonParse<string>(row.value, row.value)
+        : row.value;
+      ledgerEpoch = unwrapped;
       return ledgerEpoch;
     }
+    if (ledgerEpoch) return ledgerEpoch;
     const created = crypto.randomUUID();
     db.prepare('INSERT OR REPLACE INTO app_state (key, value, updated_at) VALUES (?, ?, ?)').run(
       'ledger_epoch',
@@ -226,10 +259,7 @@ export function rotateLedgerEpoch(): string {
 }
 
 export function getStateRevision(): number {
-  const persisted = readPersistedStateRevision();
-  if (persisted > stateRevision) {
-    stateRevision = persisted;
-  }
+  stateRevision = readPersistedStateRevision();
   return stateRevision;
 }
 
@@ -277,6 +307,25 @@ export function runInTransaction<T>(fn: () => T): T {
   }
 }
 
+let suppressPgPerOpSyncDepth = 0;
+
+function runWithBatchPgSync<T>(fn: () => T): T {
+  suppressPgPerOpSyncDepth += 1;
+  try {
+    return fn();
+  } finally {
+    suppressPgPerOpSyncDepth -= 1;
+  }
+}
+
+export async function hydrateDatabaseFromPostgres(): Promise<{
+  hydrated: boolean;
+  seeded: boolean;
+  reason?: string;
+}> {
+  return hydrateSqliteFromPostgres(db);
+}
+
 export function getDatabaseDiagnostics(): {
   healthy: boolean;
   journalMode: string;
@@ -287,6 +336,7 @@ export function getDatabaseDiagnostics(): {
   totalOrders: number;
   deadLetterJobs: number;
   storageBackend: StorageBackendStatus;
+  pgSync: PgSyncDiagnostics;
 } {
   const check = db.prepare('PRAGMA quick_check;').get() as { quick_check?: string } | undefined;
   const journal = db.prepare('PRAGMA journal_mode;').get() as { journal_mode?: string } | undefined;
@@ -323,6 +373,7 @@ export function getDatabaseDiagnostics(): {
     totalOrders: ordCount,
     deadLetterJobs,
     storageBackend: resolveStorageBackendStatus(),
+    pgSync: getPgSyncDiagnostics(),
   };
 }
 
@@ -437,7 +488,9 @@ export function initDatabase(): void {
       actor TEXT NOT NULL,
       action TEXT NOT NULL,
       details TEXT NOT NULL,
-      timestamp_utc TEXT NOT NULL
+      timestamp_utc TEXT NOT NULL,
+      prev_hash TEXT,
+      record_hash TEXT
     );
 
     CREATE TABLE IF NOT EXISTS pnl_snapshots (
@@ -904,94 +957,122 @@ export function getTradingMode(): TradingMode {
 }
 
 export function setTradingMode(mode: TradingMode): void {
+  const nowIso = new Date().toISOString();
+  const serialized = JSON.stringify(mode);
   db.prepare('INSERT OR REPLACE INTO app_state (key, value, updated_at) VALUES (?, ?, ?)').run(
     'trading_mode',
-    JSON.stringify(mode),
-    new Date().toISOString(),
+    serialized,
+    nowIso,
   );
-  bumpStateRevision();
+  const rev = bumpStateRevision();
+  if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    enqueuePgSync('setTradingMode', async (q) => {
+      await upsertAppStateInPg(q, 'trading_mode', serialized, nowIso);
+      await upsertAppStateInPg(q, 'state_revision', String(rev), nowIso);
+    });
+  }
 }
 
 export function resetTradingSession(initialMode: TradingMode = 'PAPER'): void {
+  let txPayload: Parameters<typeof syncResetTradingSessionTxInPg>[1] | null = null;
   runInTransaction(() => {
-    const nowMs = Date.now();
-    const nowIso = new Date(nowMs).toISOString();
-    const todayUtc = getUtcDateKey(nowMs);
-    const weekUtc = getIsoWeekKey(nowMs);
-    db.exec(`
-      DELETE FROM order_state_events;
-      DELETE FROM positions;
-      DELETE FROM orders;
-      DELETE FROM signals;
-      DELETE FROM agent_logs;
-      DELETE FROM pnl_snapshots;
-      DELETE FROM auto_proposals;
-      DELETE FROM auto_jobs;
-      DELETE FROM auto_execution_state;
-      DELETE FROM regime_memories;
-    `);
-    try {
-      db.prepare(
-        'UPDATE emergency_stop_state SET active = 0, unlocked_at_utc = ?, unlocked_by = ? WHERE id = 1',
-      ).run(nowIso, 'SESSION_RESET');
-    } catch {
-      // table guaranteed after migration
-    }
+    runWithBatchPgSync(() => {
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const todayUtc = getUtcDateKey(nowMs);
+      const weekUtc = getIsoWeekKey(nowMs);
+      db.exec(`
+        DELETE FROM order_state_events;
+        DELETE FROM positions;
+        DELETE FROM orders;
+        DELETE FROM signals;
+        DELETE FROM agent_logs;
+        DELETE FROM pnl_snapshots;
+        DELETE FROM auto_proposals;
+        DELETE FROM auto_jobs;
+        DELETE FROM auto_execution_state;
+        DELETE FROM regime_memories;
+      `);
+      try {
+        db.prepare(
+          'UPDATE emergency_stop_state SET active = 0, unlocked_at_utc = ?, unlocked_by = ? WHERE id = 1',
+        ).run(nowIso, 'SESSION_RESET');
+      } catch {
+        // table guaranteed after migration
+      }
 
-    setTradingMode(initialMode);
-    saveAutoExecutionConfig(syncAutoConfigWithTradingMode(initialMode, DEFAULT_AUTO_EXECUTION_CONFIG));
+      setTradingMode(initialMode);
+      const autoCfg = syncAutoConfigWithTradingMode(initialMode, DEFAULT_AUTO_EXECUTION_CONFIG);
+      saveAutoExecutionConfig(autoCfg);
 
-    const cleanPortfolio: PortfolioSummary = {
-      mode: initialMode,
-      initialEquityUsd: 100_000,
-      totalEquityUsd: 100_000,
-      availableBalanceUsd: 100_000,
-      usedMarginUsd: 0,
-      realizedPnlUsd: 0,
-      unrealizedPnlUsd: 0,
-      totalFeesUsd: 0,
-      dailyPnlPct: 0,
-      weeklyPnlPct: 0,
-      dailyBaselineEquityUsd: 100_000,
-      dailyBaselineDateUtc: todayUtc,
-      weeklyBaselineEquityUsd: 100_000,
-      weeklyBaselineIsoWeek: weekUtc,
-      peakEquityUsd: 100_000,
-      currentDrawdownPct: 0,
-      winCount: 0,
-      lossCount: 0,
-      totalClosedTrades: 0,
-      winRatePct: null,
-    };
-    savePortfolioSummary(cleanPortfolio);
+      const cleanPortfolio: PortfolioSummary = {
+        mode: initialMode,
+        initialEquityUsd: 100_000,
+        totalEquityUsd: 100_000,
+        availableBalanceUsd: 100_000,
+        usedMarginUsd: 0,
+        realizedPnlUsd: 0,
+        unrealizedPnlUsd: 0,
+        totalFeesUsd: 0,
+        dailyPnlPct: 0,
+        weeklyPnlPct: 0,
+        dailyBaselineEquityUsd: 100_000,
+        dailyBaselineDateUtc: todayUtc,
+        weeklyBaselineEquityUsd: 100_000,
+        weeklyBaselineIsoWeek: weekUtc,
+        peakEquityUsd: 100_000,
+        currentDrawdownPct: 0,
+        winCount: 0,
+        lossCount: 0,
+        totalClosedTrades: 0,
+        winRatePct: null,
+      };
+      savePortfolioSummary(cleanPortfolio);
 
-    recordPnlSnapshot({
-      timestampMs: nowMs,
-      timestampUtc: nowIso,
-      realizedPnlUsd: 0,
-      unrealizedPnlUsd: 0,
-      netPnlUsd: 0,
-      totalEquityUsd: 100_000,
-      openPositionsCount: 0,
-      eventTag: 'SESSION_RESET',
+      const bootPoint: PnlHistoryPoint = {
+        timestampMs: nowMs,
+        timestampUtc: nowIso,
+        realizedPnlUsd: 0,
+        unrealizedPnlUsd: 0,
+        netPnlUsd: 0,
+        totalEquityUsd: 100_000,
+        openPositionsCount: 0,
+        eventTag: 'SESSION_RESET',
+      };
+      recordPnlSnapshot(bootPoint);
+
+      const freshAgents = createInitialAgentRegistry(nowIso);
+      const insertAg = db.prepare('INSERT OR REPLACE INTO agent_registry (id, payload_json) VALUES (?, ?)');
+      for (const ag of freshAgents) {
+        insertAg.run(ag.id, JSON.stringify(ag));
+      }
+
+      const nextEpoch = rotateLedgerEpoch();
+      const auditEntry = appendAuditLog({
+        category: 'SYSTEM',
+        severity: 'INFO',
+        actor: 'USER',
+        action: 'SESSION_RESET',
+        details: `Đưa hệ thống về trạng thái khởi đầu sạch ($100,000, chế độ ${initialMode}).`,
+      });
+      const rev = bumpStateRevision();
+      txPayload = {
+        mode: initialMode,
+        autoConfig: autoCfg,
+        portfolio: cleanPortfolio,
+        pnlPoint: bootPoint,
+        agents: freshAgents,
+        ledgerEpoch: nextEpoch,
+        stateRevision: rev,
+        auditEntry,
+      };
     });
-
-    const freshAgents = createInitialAgentRegistry(nowIso);
-    const insertAg = db.prepare('INSERT OR REPLACE INTO agent_registry (id, payload_json) VALUES (?, ?)');
-    for (const ag of freshAgents) {
-      insertAg.run(ag.id, JSON.stringify(ag));
-    }
-
-    rotateLedgerEpoch();
-    appendAuditLog({
-      category: 'SYSTEM',
-      severity: 'INFO',
-      actor: 'USER',
-      action: 'SESSION_RESET',
-      details: `Đưa hệ thống về trạng thái khởi đầu sạch ($100,000, chế độ ${initialMode}).`,
-    });
-    bumpStateRevision();
   });
+
+  if (txPayload && isPostgresReplicationEnabled()) {
+    const captured = txPayload;
+    enqueuePgSync('resetTradingSession', (q) => syncResetTradingSessionTxInPg(q, captured));
+  }
 }
 
 export function getRiskConfig(): RiskConfig {
@@ -1003,12 +1084,20 @@ export function getRiskConfig(): RiskConfig {
 
 export function saveRiskConfig(cfg: RiskConfig): void {
   const safeCfg: RiskConfig = { ...cfg, allowMartingale: false };
+  const nowIso = new Date().toISOString();
+  const serialized = JSON.stringify(safeCfg);
   db.prepare('INSERT OR REPLACE INTO app_state (key, value, updated_at) VALUES (?, ?, ?)').run(
     'risk_config',
-    JSON.stringify(safeCfg),
-    new Date().toISOString(),
+    serialized,
+    nowIso,
   );
-  bumpStateRevision();
+  const rev = bumpStateRevision();
+  if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    enqueuePgSync('saveRiskConfig', async (q) => {
+      await upsertAppStateInPg(q, 'risk_config', serialized, nowIso);
+      await upsertAppStateInPg(q, 'state_revision', String(rev), nowIso);
+    });
+  }
 }
 
 export function getPortfolioSummary(): PortfolioSummary {
@@ -1041,11 +1130,20 @@ export function getPortfolioSummary(): PortfolioSummary {
 }
 
 export function savePortfolioSummary(summary: PortfolioSummary): void {
+  const nowIso = new Date().toISOString();
+  const serialized = JSON.stringify(summary);
   db.prepare('INSERT OR REPLACE INTO app_state (key, value, updated_at) VALUES (?, ?, ?)').run(
     'portfolio_summary',
-    JSON.stringify(summary),
-    new Date().toISOString(),
+    serialized,
+    nowIso,
   );
+  if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    enqueuePgSync(
+      'savePortfolioSummary',
+      (q) => upsertAppStateInPg(q, 'portfolio_summary', serialized, nowIso),
+      { critical: false },
+    );
+  }
 }
 
 export function getOpenPositions(): Position[] {
@@ -1125,12 +1223,18 @@ export function upsertPosition(pos: Position): void {
     pos.mode,
     pos.openedAtUtc,
   );
+  if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    enqueuePgSync('upsertPosition', (q) => upsertPositionInPg(q, pos), { critical: false });
+  }
 }
 
 export function deletePosition(id: string): number {
   const info = db.prepare('DELETE FROM positions WHERE id = ?').run(id);
   if (info.changes > 0) {
     bumpStateRevision();
+    if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+      enqueuePgSync('deletePosition', (q) => deletePositionInPg(q, id));
+    }
   }
   return Number(info.changes ?? 0);
 }
@@ -1143,56 +1247,71 @@ export function openPositionAtomically(params: {
   auditAction: string;
   auditDetails: string;
 }): void {
+  let txPayload: Parameters<typeof syncOpenPositionTxInPg>[1] | null = null;
   runInTransaction(() => {
-    const riskConfig = getRiskConfig();
-    const openNow = getOpenPositions();
-    if (openNow.length >= riskConfig.maxOpenPositions) {
-      throw new Error(
-        `Số vị thế đang mở (${openNow.length}) đã đạt giới hạn tối đa (${riskConfig.maxOpenPositions}).`,
-      );
-    }
-    const symUpper = params.position.symbol.toUpperCase();
-    const opposing = openNow.find(
-      (p) =>
-        p.symbol.toUpperCase() === symUpper &&
-        p.marketType === params.position.marketType &&
-        p.side !== params.position.side,
-    );
-    if (opposing) {
-      throw new Error(
-        `Xung đột vị thế đối nghịch (${params.position.symbol} ${params.position.marketType}): đang mở ${opposing.side}.`,
-      );
-    }
-    const isAutoEntry =
-      params.auditAction.startsWith('AUTO_') ||
-      params.auditAction === 'SEMI_AUTO_PROPOSAL_EXECUTED';
-    if (
-      isAutoEntry &&
-      openNow.some(
+    runWithBatchPgSync(() => {
+      const riskConfig = getRiskConfig();
+      const openNow = getOpenPositions();
+      if (openNow.length >= riskConfig.maxOpenPositions) {
+        throw new Error(
+          `Số vị thế đang mở (${openNow.length}) đã đạt giới hạn tối đa (${riskConfig.maxOpenPositions}).`,
+        );
+      }
+      const symUpper = params.position.symbol.toUpperCase();
+      const opposing = openNow.find(
         (p) =>
-          p.symbol.toUpperCase() === symUpper && p.marketType === params.position.marketType,
-      )
-    ) {
-      throw new Error(
-        `Đã có vị thế mở cho ${params.position.symbol} (${params.position.marketType}) — chặn trùng lặp tự động.`,
+          p.symbol.toUpperCase() === symUpper &&
+          p.marketType === params.position.marketType &&
+          p.side !== params.position.side,
       );
-    }
+      if (opposing) {
+        throw new Error(
+          `Xung đột vị thế đối nghịch (${params.position.symbol} ${params.position.marketType}): đang mở ${opposing.side}.`,
+        );
+      }
+      const isAutoEntry =
+        params.auditAction.startsWith('AUTO_') ||
+        params.auditAction === 'SEMI_AUTO_PROPOSAL_EXECUTED';
+      if (
+        isAutoEntry &&
+        openNow.some(
+          (p) =>
+            p.symbol.toUpperCase() === symUpper && p.marketType === params.position.marketType,
+        )
+      ) {
+        throw new Error(
+          `Đã có vị thế mở cho ${params.position.symbol} (${params.position.marketType}) — chặn trùng lặp tự động.`,
+        );
+      }
 
-    insertOrder(params.order);
-    upsertPosition(params.position);
-    const portfolio = getPortfolioSummary();
-    portfolio.realizedPnlUsd = Number((portfolio.realizedPnlUsd - params.feeUsd).toFixed(2));
-    portfolio.totalFeesUsd = Number((portfolio.totalFeesUsd + params.feeUsd).toFixed(2));
-    savePortfolioSummary(portfolio);
-    appendAuditLog({
-      category: 'ORDER',
-      severity: 'INFO',
-      actor: params.auditActor,
-      action: params.auditAction,
-      details: params.auditDetails,
+      insertOrder(params.order);
+      upsertPosition(params.position);
+      const portfolio = getPortfolioSummary();
+      portfolio.realizedPnlUsd = Number((portfolio.realizedPnlUsd - params.feeUsd).toFixed(2));
+      portfolio.totalFeesUsd = Number((portfolio.totalFeesUsd + params.feeUsd).toFixed(2));
+      savePortfolioSummary(portfolio);
+      const auditEntry = appendAuditLog({
+        category: 'ORDER',
+        severity: 'INFO',
+        actor: params.auditActor,
+        action: params.auditAction,
+        details: params.auditDetails,
+      });
+      const rev = bumpStateRevision();
+      txPayload = {
+        order: params.order,
+        position: params.position,
+        portfolio,
+        auditEntry,
+        stateRevision: rev,
+      };
     });
-    bumpStateRevision();
   });
+
+  if (txPayload && isPostgresReplicationEnabled()) {
+    const captured = txPayload;
+    enqueuePgSync('openPositionAtomically', (q) => syncOpenPositionTxInPg(q, captured));
+  }
 }
 
 export function closePositionAtomically(params: {
@@ -1215,110 +1334,143 @@ export function closePositionAtomically(params: {
       closedAtUtc: string;
     }
   | { closed: false } {
-  return runInTransaction(() => {
-    const pos = getOpenPositions().find((p) => p.id === params.positionId);
-    if (!pos) return { closed: false };
+  let txPgPayload: Parameters<typeof syncClosePositionTxInPg>[1] | null = null;
+  const result = runInTransaction(() => {
+    return runWithBatchPgSync(() => {
+      const pos = getOpenPositions().find((p) => p.id === params.positionId);
+      if (!pos) return { closed: false as const };
 
-    const deletedCount = deletePosition(pos.id);
-    if (deletedCount !== 1) return { closed: false };
+      const deletedCount = deletePosition(pos.id);
+      if (deletedCount !== 1) return { closed: false as const };
 
-    const closePrice = params.resolveClosePrice(pos);
-    const grossPnlUsd = Number(
-      (pos.side === 'LONG'
-        ? (closePrice - pos.entryPrice) * pos.quantity
-        : (pos.entryPrice - closePrice) * pos.quantity
-      ).toFixed(2),
-    );
-    const closeFeeUsd = computeSingleLegCloseFee({
-      quantity: pos.quantity,
-      closePrice,
-    });
-    const realizedNetUsd = Number((grossPnlUsd - closeFeeUsd).toFixed(2));
-    const initialRiskPerUnit = Math.abs(pos.entryPrice - (pos.initialStopLoss ?? pos.stopLoss));
-    const initialRiskUsd = initialRiskPerUnit * pos.quantity;
-    const rMultiple =
-      initialRiskUsd > 0 ? Number((realizedNetUsd / initialRiskUsd).toFixed(2)) : 0;
-    const closedAtUtc = new Date().toISOString();
-
-    const portfolio = getPortfolioSummary();
-    portfolio.realizedPnlUsd = Number((portfolio.realizedPnlUsd + realizedNetUsd).toFixed(2));
-    portfolio.totalFeesUsd = Number((portfolio.totalFeesUsd + closeFeeUsd).toFixed(2));
-    if (realizedNetUsd >= 0) portfolio.winCount += 1;
-    else portfolio.lossCount += 1;
-    portfolio.totalClosedTrades += 1;
-    portfolio.winRatePct =
-      portfolio.totalClosedTrades > 0
-        ? Number(((portfolio.winCount / portfolio.totalClosedTrades) * 100).toFixed(1))
-        : null;
-    savePortfolioSummary(portfolio);
-
-    try {
-      const closeOrderId = `ORD-CLS-${Date.now()}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`;
-      insertOrder({
-        id: closeOrderId,
-        idempotencyKey: `${params.idempotencyPrefix}-${pos.id}`,
-        symbol: pos.symbol,
-        exchange: pos.exchange,
-        marketType: pos.marketType,
-        side: pos.side === 'LONG' ? 'SHORT' : 'LONG',
-        orderType: 'MARKET',
+      const closePrice = params.resolveClosePrice(pos);
+      const grossPnlUsd = Number(
+        (pos.side === 'LONG'
+          ? (closePrice - pos.entryPrice) * pos.quantity
+          : (pos.entryPrice - closePrice) * pos.quantity
+        ).toFixed(2),
+      );
+      const closeFeeUsd = computeSingleLegCloseFee({
         quantity: pos.quantity,
-        price: closePrice,
-        stopLoss: pos.stopLoss,
-        takeProfit: pos.takeProfit,
-        leverage: pos.leverage,
-        feesUsd: closeFeeUsd,
-        slippageUsd: 0,
-        status: 'FILLED',
-        lifecycleState: 'FILLED',
-        mode: pos.mode,
-        strategyName: `${pos.strategyName} [${params.closeReason}]`,
-        riskDecision: 'APPROVE',
-        createdAtUtc: closedAtUtc,
+        closePrice,
       });
-      appendOrderStateEvent({
-        id: `OSE-CLS-${Date.now()}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`,
-        orderId: closeOrderId,
-        fromState: 'SUBMITTED',
-        toState: 'FILLED',
-        reason: `Đóng vị thế ${pos.symbol} (${params.closeReason})`,
+      const realizedNetUsd = Number((grossPnlUsd - closeFeeUsd).toFixed(2));
+      const initialRiskPerUnit = Math.abs(pos.entryPrice - (pos.initialStopLoss ?? pos.stopLoss));
+      const initialRiskUsd = initialRiskPerUnit * pos.quantity;
+      const rMultiple =
+        initialRiskUsd > 0 ? Number((realizedNetUsd / initialRiskUsd).toFixed(2)) : 0;
+      const closedAtUtc = new Date().toISOString();
+
+      const portfolio = getPortfolioSummary();
+      portfolio.realizedPnlUsd = Number((portfolio.realizedPnlUsd + realizedNetUsd).toFixed(2));
+      portfolio.totalFeesUsd = Number((portfolio.totalFeesUsd + closeFeeUsd).toFixed(2));
+      if (realizedNetUsd >= 0) portfolio.winCount += 1;
+      else portfolio.lossCount += 1;
+      portfolio.totalClosedTrades += 1;
+      portfolio.winRatePct =
+        portfolio.totalClosedTrades > 0
+          ? Number(((portfolio.winCount / portfolio.totalClosedTrades) * 100).toFixed(1))
+          : null;
+      savePortfolioSummary(portfolio);
+
+      let closeOrder: OrderRecord | undefined;
+      let closeOrderEvent: OrderStateEvent | undefined;
+      try {
+        const closeOrderId = `ORD-CLS-${Date.now()}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`;
+        closeOrder = {
+          id: closeOrderId,
+          idempotencyKey: `${params.idempotencyPrefix}-${pos.id}`,
+          symbol: pos.symbol,
+          exchange: pos.exchange,
+          marketType: pos.marketType,
+          side: pos.side === 'LONG' ? 'SHORT' : 'LONG',
+          orderType: 'MARKET',
+          quantity: pos.quantity,
+          price: closePrice,
+          stopLoss: pos.stopLoss,
+          takeProfit: pos.takeProfit,
+          leverage: pos.leverage,
+          feesUsd: closeFeeUsd,
+          slippageUsd: 0,
+          status: 'FILLED',
+          lifecycleState: 'FILLED',
+          mode: pos.mode,
+          strategyName: `${pos.strategyName} [${params.closeReason}]`,
+          riskDecision: 'APPROVE',
+          createdAtUtc: closedAtUtc,
+        };
+        insertOrder(closeOrder);
+        closeOrderEvent = {
+          id: `OSE-CLS-${Date.now()}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`,
+          orderId: closeOrderId,
+          fromState: 'SUBMITTED',
+          toState: 'FILLED',
+          reason: `Đóng vị thế ${pos.symbol} (${params.closeReason})`,
+          actor: params.actor,
+          timestampUtc: closedAtUtc,
+        };
+        appendOrderStateEvent(closeOrderEvent);
+      } catch {
+        // Ignore duplicate close idempotency key inside same transaction boundary
+      }
+
+      const auditEntry = appendAuditLog({
+        category: 'ORDER',
+        severity: params.auditSeverity ?? 'INFO',
         actor: params.actor,
-        timestampUtc: closedAtUtc,
+        action: params.auditAction,
+        details: `Đóng vị thế ${pos.symbol} ${pos.side} @ $${closePrice} (${params.closeReason}), PnL ròng $${realizedNetUsd.toFixed(2)} (${rMultiple >= 0 ? '+' : ''}${rMultiple}R).`,
       });
-    } catch {
-      // Ignore duplicate close idempotency key inside same transaction boundary
-    }
 
-    appendAuditLog({
-      category: 'ORDER',
-      severity: params.auditSeverity ?? 'INFO',
-      actor: params.actor,
-      action: params.auditAction,
-      details: `Đóng vị thế ${pos.symbol} ${pos.side} @ $${closePrice} (${params.closeReason}), PnL ròng $${realizedNetUsd.toFixed(2)} (${rMultiple >= 0 ? '+' : ''}${rMultiple}R).`,
-    });
+      let regimeOutcome: NonNullable<Parameters<typeof syncClosePositionTxInPg>[1]>['regimeOutcome'];
+      try {
+        const updatedCount = updateLatestRegimeMemoryOutcome({
+          symbol: pos.symbol,
+          marketType: pos.marketType,
+          realizedNetUsd,
+          rMultiple,
+        });
+        if (updatedCount > 0) {
+          regimeOutcome = {
+            symbol: pos.symbol,
+            marketType: pos.marketType,
+            outcomeStatus: realizedNetUsd >= 0 ? 'WIN' : 'LOSS',
+            realizedNetUsd,
+            rMultiple,
+          };
+        }
+      } catch {
+        // Non-fatal if no prior regime memory exists for this symbol
+      }
 
-    try {
-      updateLatestRegimeMemoryOutcome({
-        symbol: pos.symbol,
-        marketType: pos.marketType,
+      txPgPayload = {
+        positionId: pos.id,
+        closeOrder,
+        closeOrderEvent,
+        portfolio,
+        auditEntry,
+        regimeOutcome,
+        stateRevision: getStateRevision(),
+      };
+
+      return {
+        closed: true as const,
+        position: pos,
+        closePrice,
+        grossPnlUsd,
+        closeFeeUsd,
         realizedNetUsd,
         rMultiple,
-      });
-    } catch {
-      // Non-fatal if no prior regime memory exists for this symbol
-    }
-
-    return {
-      closed: true,
-      position: pos,
-      closePrice,
-      grossPnlUsd,
-      closeFeeUsd,
-      realizedNetUsd,
-      rMultiple,
-      closedAtUtc,
-    };
+        closedAtUtc,
+      };
+    });
   });
+
+  if (result.closed && txPgPayload && isPostgresReplicationEnabled()) {
+    const captured = txPgPayload;
+    enqueuePgSync('closePositionAtomically', (q) => syncClosePositionTxInPg(q, captured));
+  }
+  return result;
 }
 
 export function insertOrder(order: OrderRecord): void {
@@ -1350,7 +1502,13 @@ export function insertOrder(order: OrderRecord): void {
     order.riskDecision,
     order.createdAtUtc,
   );
-  bumpStateRevision();
+  const rev = bumpStateRevision();
+  if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    enqueuePgSync('insertOrder', async (q) => {
+      await insertOrderInPg(q, order);
+      await upsertAppStateInPg(q, 'state_revision', String(rev));
+    });
+  }
 }
 
 export function getOrders(limit = 50): OrderRecord[] {
@@ -1474,6 +1632,9 @@ export function saveSignal(signal: TradingSignal): void {
     'INSERT OR REPLACE INTO signals (id, symbol, exchange, payload_json, created_at_utc) VALUES (?, ?, ?, ?, ?)',
   ).run(signal.id, signal.symbol, signal.exchange, JSON.stringify(signal), signal.timestampUtc);
   bumpStateRevision();
+  if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    enqueuePgSync('saveSignal', (q) => upsertSignalInPg(q, signal), { critical: false });
+  }
 }
 
 export function getSignals(limit = 20): TradingSignal[] {
@@ -1502,6 +1663,9 @@ export function updateAgent(agent: AgentState): void {
     JSON.stringify(agent),
   );
   bumpStateRevision();
+  if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    enqueuePgSync('updateAgent', (q) => upsertAgentInPg(q, agent), { critical: false });
+  }
 }
 
 export function appendAgentLog(entry: Omit<AgentLogEntry, 'id' | 'timestampUtc'>): void {
@@ -1510,6 +1674,13 @@ export function appendAgentLog(entry: Omit<AgentLogEntry, 'id' | 'timestampUtc'>
   db.prepare(
     'INSERT INTO agent_logs (id, agent_id, level, message, timestamp_utc) VALUES (?, ?, ?, ?, ?)',
   ).run(id, entry.agentId, entry.level, entry.message, ts);
+  if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    enqueuePgSync(
+      'appendAgentLog',
+      (q) => appendAgentLogInPg(q, { id, ...entry, timestampUtc: ts }),
+      { critical: false },
+    );
+  }
 }
 
 export function getAgentLogs(agentId?: string, limit = 50): AgentLogEntry[] {
@@ -1542,17 +1713,140 @@ export function getAgentLogs(agentId?: string, limit = 50): AgentLogEntry[] {
   }));
 }
 
-export function appendAuditLog(entry: Omit<AuditLogEntry, 'id' | 'timestampUtc'>): void {
+export function computeAuditRecordHash(entry: {
+  prevHash: string;
+  id: string;
+  category: string;
+  severity: string;
+  actor: string;
+  action: string;
+  details: string;
+  timestampUtc: string;
+}): string {
+  const canonical = JSON.stringify([
+    entry.prevHash,
+    entry.id,
+    entry.category,
+    entry.severity,
+    entry.actor,
+    entry.action,
+    entry.details,
+    entry.timestampUtc,
+  ]);
+  return crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');
+}
+
+export interface AuditChainVerificationResult {
+  valid: boolean;
+  checkedCount: number;
+  brokenIds: string[];
+  latestHash: string | null;
+  genesisHashPresent: boolean;
+}
+
+export function verifyAuditLogChainIntegrity(
+  targetDb: DatabaseSync = db,
+): AuditChainVerificationResult {
+  const rows = targetDb
+    .prepare(
+      'SELECT id, category, severity, actor, action, details, timestamp_utc, prev_hash, record_hash FROM audit_logs ORDER BY rowid ASC',
+    )
+    .all() as Array<{
+    id: string;
+    category: string;
+    severity: string;
+    actor: string;
+    action: string;
+    details: string;
+    timestamp_utc: string;
+    prev_hash: string | null;
+    record_hash: string | null;
+  }>;
+
+  if (rows.length === 0) {
+    return {
+      valid: true,
+      checkedCount: 0,
+      brokenIds: [],
+      latestHash: null,
+      genesisHashPresent: false,
+    };
+  }
+
+  let expectedPrev = 'GENESIS';
+  const brokenIds: string[] = [];
+  let latestHash: string | null = null;
+  const genesisHashPresent = rows[0].prev_hash === 'GENESIS';
+
+  for (const row of rows) {
+    if (!row.prev_hash || !row.record_hash || row.prev_hash !== expectedPrev) {
+      brokenIds.push(row.id);
+    } else {
+      const recomputed = computeAuditRecordHash({
+        prevHash: row.prev_hash,
+        id: row.id,
+        category: row.category,
+        severity: row.severity,
+        actor: row.actor,
+        action: row.action,
+        details: row.details,
+        timestampUtc: row.timestamp_utc,
+      });
+      if (recomputed !== row.record_hash) {
+        brokenIds.push(row.id);
+      }
+    }
+    latestHash = row.record_hash ?? expectedPrev;
+    expectedPrev = row.record_hash ?? `BROKEN:${row.id}`;
+  }
+
+  return {
+    valid: brokenIds.length === 0,
+    checkedCount: rows.length,
+    brokenIds,
+    latestHash,
+    genesisHashPresent,
+  };
+}
+
+export function appendAuditLog(entry: Omit<AuditLogEntry, 'id' | 'timestampUtc'>): AuditLogEntry {
   const id = `AUD-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   const ts = new Date().toISOString();
+  const prevRow = db
+    .prepare('SELECT record_hash FROM audit_logs ORDER BY rowid DESC LIMIT 1')
+    .get() as { record_hash?: string | null } | undefined;
+  const prevHash = prevRow?.record_hash ?? 'GENESIS';
+  const recordHash = computeAuditRecordHash({
+    prevHash,
+    id,
+    category: entry.category,
+    severity: entry.severity,
+    actor: entry.actor,
+    action: entry.action,
+    details: entry.details,
+    timestampUtc: ts,
+  });
+
   db.prepare(
-    'INSERT INTO audit_logs (id, category, severity, actor, action, details, timestamp_utc) VALUES (?, ?, ?, ?, ?, ?, ?)',
-  ).run(id, entry.category, entry.severity, entry.actor, entry.action, entry.details, ts);
+    'INSERT INTO audit_logs (id, category, severity, actor, action, details, timestamp_utc, prev_hash, record_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  ).run(id, entry.category, entry.severity, entry.actor, entry.action, entry.details, ts, prevHash, recordHash);
+
+  const sealedEntry: AuditLogEntry = {
+    id,
+    ...entry,
+    timestampUtc: ts,
+    prevHash,
+    recordHash,
+  };
+  if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    enqueuePgSync('appendAuditLog', (q) => appendAuditLogInPg(q, sealedEntry));
+  }
+  return sealedEntry;
 }
 
 export function getAuditLogs(limit = 60): AuditLogEntry[] {
   const rows = db
-    .prepare('SELECT * FROM audit_logs ORDER BY timestamp_utc DESC LIMIT ?')
+    .prepare('SELECT * FROM audit_logs ORDER BY rowid DESC LIMIT ?')
     .all(limit) as Array<{
     id: string;
     category: string;
@@ -1561,6 +1855,8 @@ export function getAuditLogs(limit = 60): AuditLogEntry[] {
     action: string;
     details: string;
     timestamp_utc: string;
+    prev_hash?: string | null;
+    record_hash?: string | null;
   }>;
 
   return rows.map((r) => ({
@@ -1571,22 +1867,36 @@ export function getAuditLogs(limit = 60): AuditLogEntry[] {
     action: r.action,
     details: r.details,
     timestampUtc: r.timestamp_utc,
+    prevHash: r.prev_hash ?? null,
+    recordHash: r.record_hash ?? null,
   }));
 }
 
-export function getClosedTradeOutcomes(limit = 60): Array<{
+export function getClosedTradeOutcomes(
+  limit = 60,
+  currentEpochOnly = true,
+): Array<{
   symbol: string;
   pnlUsd: number;
   rMultiple: number;
   closedAtUtc: string;
 }> {
+  let minRowId = 0;
+  if (currentEpochOnly) {
+    const resetRow = db
+      .prepare("SELECT MAX(rowid) as r FROM audit_logs WHERE action = 'SESSION_RESET'")
+      .get() as { r?: number | null } | undefined;
+    if (resetRow?.r && Number.isFinite(resetRow.r)) {
+      minRowId = Number(resetRow.r);
+    }
+  }
   const rows = db
     .prepare(
       `SELECT details, timestamp_utc FROM audit_logs
-       WHERE category = 'ORDER' AND details LIKE '%PnL ròng $%'
-       ORDER BY timestamp_utc DESC LIMIT ?`,
+       WHERE rowid > ? AND category = 'ORDER' AND details LIKE '%PnL ròng $%'
+       ORDER BY rowid DESC LIMIT ?`,
     )
-    .all(limit) as Array<{ details: string; timestamp_utc: string }>;
+    .all(minRowId, limit) as Array<{ details: string; timestamp_utc: string }>;
 
   const outcomes: Array<{
     symbol: string;
@@ -1765,6 +2075,34 @@ export function saveExchangeCredentials(params: {
     params.exchangeId,
   );
   bumpStateRevision();
+  if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    const row = db.prepare('SELECT * FROM exchange_registry WHERE id = ?').get(params.exchangeId) as Record<string, unknown> | undefined;
+    if (row) {
+      enqueuePgSync('saveExchangeCredentials', (q) =>
+        upsertExchangeRowInPg(q, {
+          id: String(row.id),
+          name: String(row.name),
+          connectionStatus: String(row.connection_status),
+          apiStatus: String(row.api_status),
+          supportedMarketsJson: String(row.supported_markets),
+          wsStatus: String(row.ws_status),
+          apiLatencyMs: Number(row.api_latency_ms ?? 0),
+          lastSyncUtc: String(row.last_sync_utc),
+          dataHealth: String(row.data_health),
+          makerFeeBps: Number(row.maker_fee_bps ?? 0),
+          takerFeeBps: Number(row.taker_fee_bps ?? 0),
+          encryptedCredentials: row.encrypted_credentials ? String(row.encrypted_credentials) : null,
+          maskedApiKey: row.masked_api_key ? String(row.masked_api_key) : null,
+          permissionsJson: String(row.permissions_json),
+          environment: String(row.environment ?? 'MAINNET'),
+          verificationStatus: String(row.verification_status ?? 'NOT_CONFIGURED'),
+          lastVerifiedUtc: row.last_verified_utc ? String(row.last_verified_utc) : null,
+          verificationNote: row.verification_note ? String(row.verification_note) : null,
+          accountEquitySummaryUsd: typeof row.account_equity_summary_usd === 'number' ? row.account_equity_summary_usd : null,
+        }),
+      );
+    }
+  }
 }
 
 export function updateExchangeVerificationStatus(params: {
@@ -1826,6 +2164,34 @@ export function updateExchangeVerificationStatus(params: {
     params.exchangeId,
   );
   bumpStateRevision();
+  if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    const row = db.prepare('SELECT * FROM exchange_registry WHERE id = ?').get(params.exchangeId) as Record<string, unknown> | undefined;
+    if (row) {
+      enqueuePgSync('updateExchangeVerificationStatus', (q) =>
+        upsertExchangeRowInPg(q, {
+          id: String(row.id),
+          name: String(row.name),
+          connectionStatus: String(row.connection_status),
+          apiStatus: String(row.api_status),
+          supportedMarketsJson: String(row.supported_markets),
+          wsStatus: String(row.ws_status),
+          apiLatencyMs: Number(row.api_latency_ms ?? 0),
+          lastSyncUtc: String(row.last_sync_utc),
+          dataHealth: String(row.data_health),
+          makerFeeBps: Number(row.maker_fee_bps ?? 0),
+          takerFeeBps: Number(row.taker_fee_bps ?? 0),
+          encryptedCredentials: row.encrypted_credentials ? String(row.encrypted_credentials) : null,
+          maskedApiKey: row.masked_api_key ? String(row.masked_api_key) : null,
+          permissionsJson: String(row.permissions_json),
+          environment: String(row.environment ?? 'MAINNET'),
+          verificationStatus: String(row.verification_status ?? 'NOT_CONFIGURED'),
+          lastVerifiedUtc: row.last_verified_utc ? String(row.last_verified_utc) : null,
+          verificationNote: row.verification_note ? String(row.verification_note) : null,
+          accountEquitySummaryUsd: typeof row.account_equity_summary_usd === 'number' ? row.account_equity_summary_usd : null,
+        }),
+      );
+    }
+  }
 }
 
 const PUBLIC_FEED_EXCHANGES = new Set(['binance', 'bybit', 'okx', 'kraken', 'coinbase']);
@@ -1861,6 +2227,34 @@ export function disconnectExchange(exchangeId: string): void {
     exchangeId,
   );
   bumpStateRevision();
+  if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    const row = db.prepare('SELECT * FROM exchange_registry WHERE id = ?').get(exchangeId) as Record<string, unknown> | undefined;
+    if (row) {
+      enqueuePgSync('disconnectExchange', (q) =>
+        upsertExchangeRowInPg(q, {
+          id: String(row.id),
+          name: String(row.name),
+          connectionStatus: String(row.connection_status),
+          apiStatus: String(row.api_status),
+          supportedMarketsJson: String(row.supported_markets),
+          wsStatus: String(row.ws_status),
+          apiLatencyMs: Number(row.api_latency_ms ?? 0),
+          lastSyncUtc: String(row.last_sync_utc),
+          dataHealth: String(row.data_health),
+          makerFeeBps: Number(row.maker_fee_bps ?? 0),
+          takerFeeBps: Number(row.taker_fee_bps ?? 0),
+          encryptedCredentials: null,
+          maskedApiKey: null,
+          permissionsJson: String(row.permissions_json),
+          environment: 'MAINNET',
+          verificationStatus: 'NOT_CONFIGURED',
+          lastVerifiedUtc: null,
+          verificationNote: null,
+          accountEquitySummaryUsd: null,
+        }),
+      );
+    }
+  }
 }
 
 export function recordPnlSnapshot(point: PnlHistoryPoint): void {
@@ -1888,6 +2282,11 @@ export function recordPnlSnapshot(point: PnlHistoryPoint): void {
     db.prepare(
       'DELETE FROM pnl_snapshots WHERE timestamp_ms < ? OR (timestamp_ms = ? AND id < ?)',
     ).run(cutoff.timestamp_ms, cutoff.timestamp_ms, cutoff.id);
+  }
+  if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    enqueuePgSync('recordPnlSnapshot', (q) => insertPnlSnapshotInPg(q, point), {
+      critical: false,
+    });
   }
 }
 
@@ -1959,12 +2358,20 @@ export function getAutoExecutionConfig(): AutoExecutionConfig {
 }
 
 export function saveAutoExecutionConfig(cfg: AutoExecutionConfig): void {
+  const nowIso = new Date().toISOString();
+  const serialized = JSON.stringify(cfg);
   db.prepare('INSERT OR REPLACE INTO app_state (key, value, updated_at) VALUES (?, ?, ?)').run(
     'auto_exec_config',
-    JSON.stringify(cfg),
-    new Date().toISOString(),
+    serialized,
+    nowIso,
   );
-  bumpStateRevision();
+  const rev = bumpStateRevision();
+  if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    enqueuePgSync('saveAutoExecutionConfig', async (q) => {
+      await upsertAppStateInPg(q, 'auto_exec_config', serialized, nowIso);
+      await upsertAppStateInPg(q, 'state_revision', String(rev), nowIso);
+    });
+  }
 }
 
 export function upsertAutoProposal(proposal: AutoExecutionProposal): void {
@@ -1981,6 +2388,9 @@ export function upsertAutoProposal(proposal: AutoExecutionProposal): void {
     JSON.stringify(proposal),
   );
   bumpStateRevision();
+  if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    enqueuePgSync('upsertAutoProposal', (q) => upsertAutoProposalInPg(q, proposal));
+  }
 }
 
 export function getAutoProposals(statusFilter?: AutoProposalStatus, limit = 25): AutoExecutionProposal[] {
@@ -2203,6 +2613,79 @@ function runEnterpriseSqliteMigrations(nowIso: string): void {
     });
   }
 
+  const appliedV3 = db.prepare('SELECT version FROM schema_migrations WHERE version = 3').get() as
+    | { version: number }
+    | undefined;
+  if (!appliedV3) {
+    runInTransaction(() => {
+      const auditCols = db.prepare('PRAGMA table_info(audit_logs)').all() as Array<{ name: string }>;
+      if (!auditCols.some((c) => c.name === 'prev_hash')) {
+        db.exec('ALTER TABLE audit_logs ADD COLUMN prev_hash TEXT;');
+      }
+      if (!auditCols.some((c) => c.name === 'record_hash')) {
+        db.exec('ALTER TABLE audit_logs ADD COLUMN record_hash TEXT;');
+      }
+      db.exec('CREATE INDEX IF NOT EXISTS idx_audit_logs_hash ON audit_logs (record_hash);');
+
+      const existingAuditRows = db
+        .prepare(
+          'SELECT id, category, severity, actor, action, details, timestamp_utc, prev_hash, record_hash FROM audit_logs ORDER BY rowid ASC',
+        )
+        .all() as Array<{
+        id: string;
+        category: string;
+        severity: string;
+        actor: string;
+        action: string;
+        details: string;
+        timestamp_utc: string;
+        prev_hash: string | null;
+        record_hash: string | null;
+      }>;
+
+      const needsSeal = existingAuditRows.some((r) => !r.prev_hash || !r.record_hash);
+      if (needsSeal) {
+        db.exec('DROP TRIGGER IF EXISTS trg_audit_logs_immutable_update;');
+        const sealStmt = db.prepare(
+          'UPDATE audit_logs SET prev_hash = ?, record_hash = ? WHERE id = ?',
+        );
+        let prevHash = 'GENESIS';
+        for (const r of existingAuditRows) {
+          const nextHash =
+            r.prev_hash === prevHash && r.record_hash
+              ? r.record_hash
+              : computeAuditRecordHash({
+                  prevHash,
+                  id: r.id,
+                  category: r.category,
+                  severity: r.severity,
+                  actor: r.actor,
+                  action: r.action,
+                  details: r.details,
+                  timestampUtc: r.timestamp_utc,
+                });
+          if (r.prev_hash !== prevHash || r.record_hash !== nextHash) {
+            sealStmt.run(prevHash, nextHash, r.id);
+          }
+          prevHash = nextHash;
+        }
+        db.exec(`
+          CREATE TRIGGER IF NOT EXISTS trg_audit_logs_immutable_update
+          BEFORE UPDATE ON audit_logs
+          BEGIN
+            SELECT RAISE(ABORT, 'audit_logs is strictly append-only (UPDATE forbidden)');
+          END;
+        `);
+      }
+
+      db.prepare('INSERT OR REPLACE INTO schema_migrations (version, name, applied_at_utc) VALUES (?, ?, ?)').run(
+        3,
+        '003_audit_hash_chain',
+        nowIso,
+      );
+    });
+  }
+
   db.prepare(
     'INSERT OR IGNORE INTO emergency_stop_state (id, active, locked_at_utc, reason, triggered_by) VALUES (1, ?, ?, ?, ?)',
   ).run(0, null, null, null);
@@ -2223,6 +2706,9 @@ export function appendOrderStateEvent(event: OrderStateEvent): void {
     event.metadataJson ?? null,
     event.timestampUtc,
   );
+  if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    enqueuePgSync('appendOrderStateEvent', (q) => appendOrderStateEventInPg(q, event));
+  }
 }
 
 export function getOrderStateEvents(orderId: string): OrderStateEvent[] {
@@ -2288,11 +2774,20 @@ export function getAutoExecutionRuntimeState(): PersistedAutoRuntimeState {
 }
 
 export function saveAutoExecutionRuntimeState(state: PersistedAutoRuntimeState): void {
+  const nowIso = new Date().toISOString();
+  const serialized = JSON.stringify(state);
   db.prepare('INSERT OR REPLACE INTO auto_execution_state (key, payload_json, updated_at_utc) VALUES (?, ?, ?)').run(
     'runtime',
-    JSON.stringify(state),
-    new Date().toISOString(),
+    serialized,
+    nowIso,
   );
+  if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    enqueuePgSync(
+      'saveAutoExecutionRuntimeState',
+      (q) => upsertAutoExecutionStateInPg(q, 'runtime', serialized, nowIso),
+      { critical: false },
+    );
+  }
 }
 
 export function acquireAutoJobLock(params: {
@@ -2433,7 +2928,11 @@ export function activateEmergencyStopState(reason: string, triggeredBy: string):
     ) VALUES (1, 1, ?, ?, ?, NULL, NULL)
   `).run(nowIso, reason.slice(0, 300), triggeredBy);
   setTradingMode('EMERGENCY_STOP');
-  return getEmergencyStopState();
+  const nextState = getEmergencyStopState();
+  if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    enqueuePgSync('activateEmergencyStopState', (q) => upsertEmergencyStopInPg(q, nextState));
+  }
+  return nextState;
 }
 
 export function unlockEmergencyStopState(unlockReason: string, unlockedBy: string): EmergencyStopRecord {
@@ -2443,7 +2942,11 @@ export function unlockEmergencyStopState(unlockReason: string, unlockedBy: strin
     SET active = 0, unlocked_at_utc = ?, unlocked_by = ?, reason = COALESCE(reason, ?)
     WHERE id = 1
   `).run(nowIso, unlockedBy, unlockReason.slice(0, 300));
-  return getEmergencyStopState();
+  const nextState = getEmergencyStopState();
+  if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    enqueuePgSync('unlockEmergencyStopState', (q) => upsertEmergencyStopInPg(q, nextState));
+  }
+  return nextState;
 }
 
 export function hasClaimedAuthCredential(): boolean {
@@ -2461,10 +2964,16 @@ export function saveAuthCredential(params: {
   role: string;
   passwordHash: string;
 }): void {
+  const createdAtUtc = new Date().toISOString();
   db.prepare(`
     INSERT OR REPLACE INTO auth_credentials (id, actor, role, password_hash, created_at_utc)
     VALUES (?, ?, ?, ?, ?)
-  `).run(params.id, params.actor, params.role, params.passwordHash, new Date().toISOString());
+  `).run(params.id, params.actor, params.role, params.passwordHash, createdAtUtc);
+  if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    enqueuePgSync('saveAuthCredential', (q) =>
+      upsertAuthCredentialInPg(q, { ...params, createdAtUtc }),
+    );
+  }
 }
 
 export function listAuthCredentials(): Array<{
@@ -2497,11 +3006,17 @@ export function saveAuthSessionRecord(params: {
   expiresAtMs: number;
 }): void {
   const nowMs = Date.now();
+  const createdAtUtc = new Date(nowMs).toISOString();
   db.prepare('DELETE FROM auth_sessions WHERE expires_at_ms <= ?').run(nowMs);
   db.prepare(`
     INSERT OR REPLACE INTO auth_sessions (token_hash, actor, role, expires_at_ms, created_at_utc)
     VALUES (?, ?, ?, ?, ?)
-  `).run(params.tokenHash, params.actor, params.role, params.expiresAtMs, new Date(nowMs).toISOString());
+  `).run(params.tokenHash, params.actor, params.role, params.expiresAtMs, createdAtUtc);
+  if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    enqueuePgSync('saveAuthSessionRecord', (q) =>
+      upsertAuthSessionInPg(q, { ...params, createdAtUtc }),
+    );
+  }
 }
 
 export function getAuthSessionRecord(tokenHash: string): {
@@ -2535,6 +3050,9 @@ export function getAuthSessionRecord(tokenHash: string): {
 export function deleteAuthSessionRecord(tokenHash: string): boolean {
   try {
     const info = db.prepare('DELETE FROM auth_sessions WHERE token_hash = ?').run(tokenHash);
+    if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+      enqueuePgSync('deleteAuthSessionRecord', (q) => deleteAuthSessionInPg(q, tokenHash));
+    }
     return Number(info.changes ?? 0) > 0;
   } catch {
     return false;
@@ -2544,6 +3062,9 @@ export function deleteAuthSessionRecord(tokenHash: string): boolean {
 export function clearAllAuthSessionRecords(): void {
   try {
     db.prepare('DELETE FROM auth_sessions').run();
+    if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+      enqueuePgSync('clearAllAuthSessionRecords', (q) => clearAuthSessionsInPg(q));
+    }
   } catch {
     // ignore before table init
   }
@@ -2580,6 +3101,11 @@ export function upsertRegimeMemory(
     db.prepare(
       'DELETE FROM regime_memories WHERE created_at_utc < ? OR (created_at_utc = ? AND id < ?)',
     ).run(cutoff.created_at_utc, cutoff.created_at_utc, cutoff.id);
+  }
+  if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    enqueuePgSync('upsertRegimeMemory', (q) => upsertRegimeMemoryInPg(q, record), {
+      critical: false,
+    });
   }
 }
 
@@ -2695,6 +3221,19 @@ export function updateLatestRegimeMemoryOutcome(params: {
       'UPDATE regime_memories SET outcome_status = ?, realized_net_usd = ?, r_multiple = ? WHERE id = ?',
     )
     .run(outcomeStatus, params.realizedNetUsd, params.rMultiple, latest.id);
-  return Number(info.changes ?? 0);
+  const changed = Number(info.changes ?? 0);
+  if (changed > 0 && suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    enqueuePgSync('updateLatestRegimeMemoryOutcome', (q) =>
+      updateRegimeMemoryOutcomeInPg(q, {
+        symbol: params.symbol,
+        marketType: params.marketType,
+        outcomeStatus,
+        realizedNetUsd: params.realizedNetUsd,
+        rMultiple: params.rMultiple,
+      }),
+    );
+  }
+  return changed;
 }
+
 

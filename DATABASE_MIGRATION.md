@@ -19,17 +19,22 @@
 ## 2. Versioned Schema Migrations
 
 ### SQLite (`server/db.ts` & `server/migrations/sqlite/`)
-- `schema_migrations` tracks applied versions (`1 -> 2`):
+- `schema_migrations` tracks applied versions (`1 -> 3`):
   - **v1 (`001_v2_enterprise_schema.sql`)**: Core portfolio, positions, orders, signals, exchange vault, audit_logs, order_state_events, pnl_history, regime_memories, auto_jobs, auto_execution_state, emergency_stop_state, auth_credentials, and 10 operational indexes.
   - **v2 (in-process `db.ts`)**: Adds `auth_sessions` (`token_hash`, `actor`, `role`, `expires_at_ms` + `idx_auth_sessions_exp`) and strict immutability triggers:
     - `trg_audit_logs_immutable_update` & `trg_audit_logs_immutable_delete` (aborts UPDATE/DELETE on `audit_logs`)
     - `trg_order_state_events_immutable_update` (aborts UPDATE on `order_state_events`)
+  - **v3 (in-process `db.ts`)**: Adds `prev_hash`, `record_hash`, and `idx_audit_logs_hash` on `audit_logs`, sealing existing rows with deterministic SHA-256 hash chaining (`GENESIS` -> sequential chain) and keeping append-only triggers enforced.
 
-### PostgreSQL (`server/migrations/postgres/`)
-- Executed transactionally via `applyPostgresMigrations()`:
-  - `001_initial.sql`: Relational schema matching all core trading, risk, audit, vector memory, vault, and auto-job tables + constraints.
-  - `002_sessions_and_audit_immutability.sql`: Creates `auth_sessions` table + expiry index and installs `reject_audit_mutation()` `BEFORE UPDATE OR DELETE` trigger on `audit_logs` + `BEFORE UPDATE` trigger on `order_state_events`.
+### PostgreSQL (`server/migrations/postgres/` & `server/pgRepository.ts`)
+- Executed transactionally via `applyPostgresMigrations()` (and manually triggerable via `POST /api/admin/db/migrate`):
+  - `001_initial.sql`: Relational schema matching core trading, risk, audit, vault, and auto-job tables + constraints.
+  - `002_sessions_and_audit_immutability.sql`: Creates `auth_sessions` table + expiry index and installs `reject_audit_mutation()` `BEFORE UPDATE OR DELETE` trigger on `audit_logs`.
+  - `003_audit_hash_chain_and_sync.sql`: Adds `regime_memories` table + indexes, `orders.lifecycle_state`, `positions.initial_stop_loss`, and `audit_logs.prev_hash` / `record_hash` hash-chain columns.
   - `001_rollback.sql`: Clean rollback script for initial schema teardown in staging/CI reset workflows.
+- **Dual-Persistence & Serverless Cold-Hydration (`server/pgRepository.ts`)**:
+  - When `DATABASE_URL` is configured, startup & cold-start `/api` middleware run `hydrateSqliteFromPostgres()` (seeding empty Postgres from initial defaults or restoring persisted PG state into local SQLite WAL), while mutations enqueue transactional parameterized `$1, $2...` write-through jobs (`openPositionAtomically`, `closePositionAtomically`, `resetTradingSession`, credentials, sessions, audit logs, and regime memories).
+  - `/api/health` surfaces `database.pgSync` diagnostics (`pendingJobs`, `completedJobs`, `failedJobs`, `hydratedFromPg`, `lastSyncUtc`, `lastSyncError`), and `POST /api/admin/db/sync` (`SYSTEM_ADMIN`) flushes pending replication & executes full snapshot reconciliation.
 
 ---
 
@@ -39,4 +44,4 @@
 - **PostgreSQL Backup & Restore (Staging / Production)**:
   - Logical snapshot: `pg_dump "$DATABASE_URL" --format=custom --no-owner --file=omnisent_$(date -u +%Y%m%dT%H%M%SZ).dump`
   - Point-in-time restore: `pg_restore --clean --if-exists --dbname="$DATABASE_URL" omnisent_*.dump`
-- **Important Scope Note**: While `pg` Pool, transaction wrapper, SQL migrations, and negative-probe diagnostics are implemented and verified, the current runtime ledger queries inside `server/db.ts` continue executing against SQLite synchronously on single-node deployments until async repository porting onto PostgreSQL is completed for multi-instance production clusters.
+- **Verification Scope Note**: All SQL generation, transaction boundaries (`BEGIN`/`COMMIT`/`ROLLBACK`), cold hydration, and snapshot push flows in `server/pgRepository.ts` are verified via mock-client integration tests; end-to-end execution against a live external PostgreSQL cluster requires provisioning `DATABASE_URL` in staging.

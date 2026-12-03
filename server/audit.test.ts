@@ -701,4 +701,407 @@ test('marketFeed.applyLiveQuoteTick rejects out-of-order stale exchange clocks a
   }
 });
 
+test('Cryptographic SHA-256 audit log hash chain verifies valid ledgers and detects row tampering', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  dbModule.resetTradingSession('PAPER');
+  dbModule.appendAuditLog({
+    category: 'SYSTEM',
+    severity: 'INFO',
+    actor: 'TEST_AUDITOR',
+    action: 'CHAIN_CHECK_1',
+    details: 'First verified chain entry',
+  });
+  dbModule.appendAuditLog({
+    category: 'RISK',
+    severity: 'WARNING',
+    actor: 'RISK_ENGINE',
+    action: 'CHAIN_CHECK_2',
+    details: 'Second chained audit entry',
+  });
+
+  const validCheck = dbModule.verifyAuditLogChainIntegrity();
+  assert.equal(validCheck.valid, true);
+  assert.equal(validCheck.brokenIds.length, 0);
+  assert.equal(validCheck.genesisHashPresent, true);
+  assert.ok(validCheck.checkedCount >= 3);
+  assert.ok(typeof validCheck.latestHash === 'string' && validCheck.latestHash.length === 64);
+
+  // Tamper simulation on an isolated SQLite DB to prove broken row detection
+  const probeDb = new DatabaseSync(':memory:');
+  try {
+    probeDb.exec(`
+      CREATE TABLE audit_logs (
+        id TEXT PRIMARY KEY,
+        category TEXT NOT NULL,
+        severity TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        action TEXT NOT NULL,
+        details TEXT NOT NULL,
+        timestamp_utc TEXT NOT NULL,
+        prev_hash TEXT,
+        record_hash TEXT
+      );
+    `);
+    const ts = new Date().toISOString();
+    const h1 = dbModule.computeAuditRecordHash({
+      prevHash: 'GENESIS',
+      id: 'A-1',
+      category: 'ORDER',
+      severity: 'INFO',
+      actor: 'TRADER',
+      action: 'OPEN',
+      details: 'Bought 1 BTC',
+      timestampUtc: ts,
+    });
+    const h2 = dbModule.computeAuditRecordHash({
+      prevHash: h1,
+      id: 'A-2',
+      category: 'ORDER',
+      severity: 'INFO',
+      actor: 'TRADER',
+      action: 'CLOSE',
+      details: 'Sold 1 BTC +$500',
+      timestampUtc: ts,
+    });
+    probeDb
+      .prepare('INSERT INTO audit_logs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run('A-1', 'ORDER', 'INFO', 'TRADER', 'OPEN', 'Bought 1 BTC', ts, 'GENESIS', h1);
+    probeDb
+      .prepare('INSERT INTO audit_logs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run('A-2', 'ORDER', 'INFO', 'TRADER', 'CLOSE', 'Sold 1 BTC +$500', ts, h1, h2);
+
+    assert.equal(dbModule.verifyAuditLogChainIntegrity(probeDb).valid, true);
+
+    // Tamper details on A-1 -> both A-1 fails hash check (A-2 still links to original h1)
+    probeDb.prepare('UPDATE audit_logs SET details = ? WHERE id = ?').run('Bought 99 BTC', 'A-1');
+    const broken = dbModule.verifyAuditLogChainIntegrity(probeDb);
+    assert.equal(broken.valid, false);
+    assert.deepEqual(broken.brokenIds, ['A-1']);
+  } finally {
+    probeDb.close();
+  }
+});
+
+test('pgRepository parameterized SQL transactions, rollback safety, snapshot push, and cold hydration', async () => {
+  const pgRepo = await import('../server/pgRepository.ts');
+  const recordedQueries: Array<{ sql: string; params: unknown[] }> = [];
+
+  const mockQueryable = {
+    async query<T>(sql: string, params: unknown[] = []): Promise<{ rows: T[]; rowCount: number }> {
+      recordedQueries.push({ sql: sql.trim(), params });
+      return { rows: [], rowCount: 0 };
+    },
+  };
+
+  // 1. Atomic openPosition PG tx emits BEGIN -> parameterized INSERT/UPSERT -> COMMIT
+  dbModule.resetTradingSession('PAPER');
+  const portfolio = dbModule.getPortfolioSummary();
+  const nowIso = new Date().toISOString();
+  await pgRepo.withPgRepoTransaction(mockQueryable, (q) =>
+    pgRepo.syncOpenPositionTxInPg(q, {
+      order: {
+        id: 'ORD-PG-1',
+        idempotencyKey: 'PG-KEY-1',
+        symbol: 'BTC/USDT',
+        exchange: 'Binance',
+        marketType: 'PERPETUAL',
+        side: 'LONG',
+        orderType: 'MARKET',
+        quantity: 0.1,
+        price: 90_000,
+        stopLoss: 88_000,
+        takeProfit: 94_000,
+        leverage: 2,
+        feesUsd: 4.5,
+        slippageUsd: 1,
+        status: 'FILLED',
+        lifecycleState: 'FILLED',
+        mode: 'PAPER',
+        strategyName: 'PG Sync Test',
+        riskDecision: 'APPROVE',
+        createdAtUtc: nowIso,
+      },
+      position: {
+        id: 'POS-PG-1',
+        symbol: 'BTC/USDT',
+        exchange: 'Binance',
+        marketType: 'PERPETUAL',
+        side: 'LONG',
+        quantity: 0.1,
+        entryPrice: 90_000,
+        markPrice: 90_000,
+        stopLoss: 88_000,
+        initialStopLoss: 88_000,
+        takeProfit: 94_000,
+        leverage: 2,
+        marginUsd: 4_500,
+        unrealizedPnlUsd: 0,
+        unrealizedPnlPct: 0,
+        liquidationPrice: 45_450,
+        fundingPaidUsd: 0,
+        strategyName: 'PG Sync Test',
+        mode: 'PAPER',
+        openedAtUtc: nowIso,
+      },
+      portfolio,
+      auditEntry: {
+        id: 'AUD-PG-1',
+        category: 'ORDER',
+        severity: 'INFO',
+        actor: 'TRADER',
+        action: 'OPEN_POSITION',
+        details: 'PG tx test',
+        timestampUtc: nowIso,
+        prevHash: 'GENESIS',
+        recordHash: 'abc123',
+      },
+      stateRevision: 7,
+    }),
+  );
+
+  assert.equal(recordedQueries[0]?.sql, 'BEGIN');
+  assert.equal(recordedQueries[recordedQueries.length - 1]?.sql, 'COMMIT');
+  const dmlQueries = recordedQueries.filter((q) => !['BEGIN', 'COMMIT', 'ROLLBACK'].includes(q.sql));
+  assert.ok(dmlQueries.length >= 5);
+  for (const q of dmlQueries) {
+    assert.ok(q.sql.includes('$1'), `Expected parameterized SQL, got: ${q.sql}`);
+    assert.ok(q.params.length >= 1);
+  }
+
+  // 2. Transaction failure rolls back cleanly
+  const rollbackQueries: string[] = [];
+  const failingQueryable = {
+    async query<T>(sql: string): Promise<{ rows: T[]; rowCount: number }> {
+      rollbackQueries.push(sql.trim());
+      if (sql.includes('INSERT INTO orders')) {
+        throw new Error('simulated PG constraint violation');
+      }
+      return { rows: [], rowCount: 0 };
+    },
+  };
+  await assert.rejects(
+    pgRepo.withPgRepoTransaction(failingQueryable, (q) =>
+      pgRepo.insertOrderInPg(q, {
+        id: 'ORD-FAIL',
+        idempotencyKey: 'FAIL-KEY',
+        symbol: 'BTC/USDT',
+        exchange: 'Binance',
+        marketType: 'PERPETUAL',
+        side: 'LONG',
+        orderType: 'MARKET',
+        quantity: 0.1,
+        price: 90_000,
+        stopLoss: 88_000,
+        takeProfit: 94_000,
+        leverage: 2,
+        feesUsd: 0,
+        slippageUsd: 0,
+        status: 'FILLED',
+        mode: 'PAPER',
+        strategyName: 'Fail',
+        riskDecision: 'APPROVE',
+        createdAtUtc: nowIso,
+      }),
+    ),
+    /simulated PG constraint violation/,
+  );
+  assert.equal(rollbackQueries[0], 'BEGIN');
+  assert.equal(rollbackQueries[rollbackQueries.length - 1], 'ROLLBACK');
+
+  // 3. Seeded Postgres snapshot hydrates empty SQLite cleanly
+  const pushRes = await pgRepo.pushSqliteSnapshotToPostgres(dbModule.db, mockQueryable);
+  assert.ok(pushRes.rowsSynced >= 10);
+
+  const hydratedQueryable = {
+    async query<T>(sql: string): Promise<{ rows: T[]; rowCount: number }> {
+      if (sql.includes('FROM app_state')) {
+        return {
+          rows: [
+            { key: 'trading_mode', value: JSON.stringify('PAPER'), updated_at: nowIso },
+            { key: 'ledger_epoch', value: JSON.stringify('PG-EPOCH-999'), updated_at: nowIso },
+            { key: 'state_revision', value: '42', updated_at: nowIso },
+            {
+              key: 'portfolio_summary',
+              value: JSON.stringify({ ...portfolio, totalEquityUsd: 105_250, realizedPnlUsd: 5_250 }),
+              updated_at: nowIso,
+            },
+          ] as T[],
+          rowCount: 4,
+        };
+      }
+      if (sql.includes('COUNT(*)::int AS c FROM auth_credentials')) {
+        return { rows: [{ c: 0 } as T], rowCount: 1 };
+      }
+      return { rows: [] as T[], rowCount: 0 };
+    },
+  };
+
+  const hydOut = await pgRepo.hydrateSqliteFromPostgres(dbModule.db, {
+    pool: hydratedQueryable,
+    skipMigrations: true,
+  });
+  assert.equal(hydOut.hydrated, true);
+  assert.equal(dbModule.getPortfolioSummary().totalEquityUsd, 105_250);
+  assert.equal(dbModule.getStateRevision(), 42);
+  assert.equal(dbModule.getLedgerEpoch(), 'PG-EPOCH-999');
+  dbModule.resetTradingSession('PAPER');
+});
+
+test('Verified track-record, audit-chain verification, and admin DB endpoints compute honest KPIs and enforce RBAC', async () => {
+  dbModule.resetTradingSession('PAPER');
+
+  // 1. Fresh session has 0 closed trades -> null winRatePct / profitFactor & INSUFFICIENT_SAMPLE
+  const emptyRes = await fetch(`${baseUrl}/api/analytics/verified-track-record`);
+  assert.equal(emptyRes.status, 200);
+  const emptyJson = (await emptyRes.json()) as {
+    verifiedFromLedger: boolean;
+    executionMode: string;
+    statisticalConfidence: string;
+    sampleSize: { closedTradesCount: number };
+    performance: { winRatePct: number | null; profitFactor: number | null; expectancyUsd: number | null };
+    auditSeal: { chainValid: boolean; proofDigestSha256: string };
+  };
+  assert.equal(emptyJson.verifiedFromLedger, true);
+  assert.equal(emptyJson.executionMode, 'PAPER');
+  assert.equal(emptyJson.statisticalConfidence, 'INSUFFICIENT_SAMPLE');
+  assert.equal(emptyJson.sampleSize.closedTradesCount, 0);
+  assert.equal(emptyJson.performance.winRatePct, null);
+  assert.equal(emptyJson.performance.profitFactor, null);
+  assert.equal(emptyJson.performance.expectancyUsd, null);
+  assert.equal(emptyJson.auditSeal.chainValid, true);
+  assert.equal(emptyJson.auditSeal.proofDigestSha256.length, 64);
+
+  // 2. Open + close 2 real ledger positions (1 win, 1 loss) and verify deterministic math
+  const nowIso = new Date().toISOString();
+  dbModule.upsertPosition({
+    id: 'POS-TR-WIN',
+    symbol: 'BTC/USDT',
+    exchange: 'Binance',
+    marketType: 'PERPETUAL',
+    side: 'LONG',
+    quantity: 0.1,
+    entryPrice: 90_000,
+    markPrice: 93_000,
+    stopLoss: 89_000,
+    initialStopLoss: 89_000,
+    takeProfit: 95_000,
+    leverage: 2,
+    marginUsd: 4_500,
+    unrealizedPnlUsd: 300,
+    unrealizedPnlPct: 6.67,
+    liquidationPrice: 45_450,
+    fundingPaidUsd: 0,
+    strategyName: 'TrackRecord Test',
+    mode: 'PAPER',
+    openedAtUtc: nowIso,
+  });
+  dbModule.closePositionAtomically({
+    positionId: 'POS-TR-WIN',
+    resolveClosePrice: () => 93_000,
+    closeReason: 'TAKE_PROFIT',
+    idempotencyPrefix: 'TR-CLOSE',
+    actor: 'USER',
+    auditAction: 'CLOSE_POSITION',
+  });
+
+  dbModule.upsertPosition({
+    id: 'POS-TR-LOSS',
+    symbol: 'ETH/USDT',
+    exchange: 'Binance',
+    marketType: 'PERPETUAL',
+    side: 'LONG',
+    quantity: 1,
+    entryPrice: 3_000,
+    markPrice: 2_900,
+    stopLoss: 2_900,
+    initialStopLoss: 2_900,
+    takeProfit: 3_300,
+    leverage: 2,
+    marginUsd: 1_500,
+    unrealizedPnlUsd: -100,
+    unrealizedPnlPct: -6.67,
+    liquidationPrice: 1_515,
+    fundingPaidUsd: 0,
+    strategyName: 'TrackRecord Test',
+    mode: 'PAPER',
+    openedAtUtc: nowIso,
+  });
+  dbModule.closePositionAtomically({
+    positionId: 'POS-TR-LOSS',
+    resolveClosePrice: () => 2_900,
+    closeReason: 'STOP_LOSS',
+    idempotencyPrefix: 'TR-CLOSE',
+    actor: 'USER',
+    auditAction: 'CLOSE_POSITION',
+  });
+
+  const populatedRes = await fetch(`${baseUrl}/api/analytics/verified-track-record`);
+  assert.equal(populatedRes.status, 200);
+  const popJson = (await populatedRes.json()) as {
+    sampleSize: { closedTradesCount: number };
+    performance: {
+      winCount: number;
+      lossCount: number;
+      winRatePct: number | null;
+      profitFactor: number | null;
+      expectancyUsd: number | null;
+      expectancyR: number | null;
+    };
+  };
+  assert.equal(popJson.sampleSize.closedTradesCount, 2);
+  assert.equal(popJson.performance.winCount, 1);
+  assert.equal(popJson.performance.lossCount, 1);
+  assert.equal(popJson.performance.winRatePct, 50);
+  assert.ok(typeof popJson.performance.profitFactor === 'number' && popJson.performance.profitFactor > 2);
+  assert.ok(typeof popJson.performance.expectancyUsd === 'number' && popJson.performance.expectancyUsd > 90);
+  assert.ok(typeof popJson.performance.expectancyR === 'number' && popJson.performance.expectancyR > 0.5);
+
+  // 3. Audit verify endpoint & /api/health pgSync diagnostics
+  const verifyRes = await fetch(`${baseUrl}/api/audit-logs/verify`);
+  assert.equal(verifyRes.status, 200);
+  const verifyJson = (await verifyRes.json()) as { valid: boolean; checkedCount: number };
+  assert.equal(verifyJson.valid, true);
+  assert.ok(verifyJson.checkedCount >= 2);
+
+  const healthRes = await fetch(`${baseUrl}/api/health`);
+  const healthJson = (await healthRes.json()) as {
+    database: { pgSync: { configured: boolean; completedJobs: number } };
+  };
+  assert.equal(healthJson.database.pgSync.configured, false);
+  assert.equal(typeof healthJson.database.pgSync.completedJobs, 'number');
+
+  // 4. RBAC checks for TRADER vs SYSTEM_ADMIN on /api/admin/db/migrate & /api/admin/db/sync
+  process.env.OMNISENT_ADMIN_TOKEN = 'admin-db-token-12345';
+  process.env.OMNISENT_TRADER_TOKEN = 'trader-db-token-12345';
+  try {
+    const traderAnalytics = await fetch(`${baseUrl}/api/analytics/verified-track-record`, {
+      headers: { Authorization: 'Bearer trader-db-token-12345' },
+    });
+    assert.equal(traderAnalytics.status, 200);
+
+    const traderMigrate = await fetch(`${baseUrl}/api/admin/db/migrate`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer trader-db-token-12345' },
+    });
+    assert.equal(traderMigrate.status, 403);
+
+    const adminMigrate = await fetch(`${baseUrl}/api/admin/db/migrate`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer admin-db-token-12345' },
+    });
+    assert.equal(adminMigrate.status, 503);
+    const adminMigrateBody = (await adminMigrate.json()) as { code: string };
+    assert.equal(adminMigrateBody.code, 'POSTGRES_NOT_CONFIGURED');
+
+    const adminSync = await fetch(`${baseUrl}/api/admin/db/sync`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer admin-db-token-12345' },
+    });
+    assert.equal(adminSync.status, 503);
+  } finally {
+    delete process.env.OMNISENT_ADMIN_TOKEN;
+    delete process.env.OMNISENT_TRADER_TOKEN;
+  }
+});
+
 
