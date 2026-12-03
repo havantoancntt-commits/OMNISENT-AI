@@ -337,7 +337,7 @@ export function evaluateLivePositionLifecycle(params: {
     };
   }
 
-  // 3-Stage R-Multiple Profit Protection synchronized with Backtester (+0.65R BE, +1.15R step, +1.65R 55% lock)
+  // 3-Stage R-Multiple Profit Protection synchronized with Backtester (+0.95R BE, +1.35R step, +1.80R 60% lock)
   if (canEvaluateTriggers && pos.entryPrice > 0) {
     const favorableMove = isLong ? markPrice - pos.entryPrice : pos.entryPrice - markPrice;
     const slProtected = isLong
@@ -351,9 +351,9 @@ export function evaluateLivePositionLifecycle(params: {
 
     const rGain = initialRiskDist > 0 ? favorableMove / initialRiskDist : 0;
 
-    if (!slProtected && rGain >= 0.65) {
+    if (!slProtected && rGain >= 0.95) {
       const bePrice = Number(
-        (isLong ? pos.entryPrice * 1.0018 : pos.entryPrice * 0.9982).toFixed(pxDec),
+        (isLong ? pos.entryPrice + initialRiskDist * 0.2 : pos.entryPrice - initialRiskDist * 0.2).toFixed(pxDec),
       );
       const strictlySafe = isLong
         ? bePrice < markPrice && bePrice > nextStopLoss
@@ -362,11 +362,11 @@ export function evaluateLivePositionLifecycle(params: {
         nextStopLoss = bePrice;
         trailingStage = 'BREAKEVEN_ARMED';
       }
-    } else if (slProtected && rGain >= 1.65) {
+    } else if (slProtected && rGain >= 1.8) {
       const lockedTarget = Number(
         (isLong
-          ? pos.entryPrice + favorableMove * 0.55
-          : pos.entryPrice - favorableMove * 0.55
+          ? pos.entryPrice + favorableMove * 0.6
+          : pos.entryPrice - favorableMove * 0.6
         ).toFixed(pxDec),
       );
       const improvesLock = isLong
@@ -376,11 +376,11 @@ export function evaluateLivePositionLifecycle(params: {
         nextStopLoss = lockedTarget;
         trailingStage = 'CHANDELIER_55PCT';
       }
-    } else if (slProtected && rGain >= 1.15) {
+    } else if (slProtected && rGain >= 1.35) {
       const stepTarget = Number(
         (isLong
-          ? pos.entryPrice + initialRiskDist * 0.55
-          : pos.entryPrice - initialRiskDist * 0.55
+          ? pos.entryPrice + initialRiskDist * 0.65
+          : pos.entryPrice - initialRiskDist * 0.65
         ).toFixed(pxDec),
       );
       const improvesStep = isLong

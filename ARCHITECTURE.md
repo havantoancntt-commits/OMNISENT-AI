@@ -1,32 +1,27 @@
-# System Architecture
+# OMNISENT-AI — System Architecture
 
 ## 1. High-Level Topology
 
-- **Client SPA & PWA (`src/`)**: React 19 + TypeScript + Tailwind CSS + Three.js 3D Trading Floor + D3.js Equity/PnL charts + VitePWA service worker (`vite-plugin-pwa`).
-- **API & Telemetry Server (`server.ts`)**: Express + WebSocket (`ws`) server exposing market ingestion, deterministic quant/risk/execution endpoints, AI synthesis/copilot streaming, and SQLite persistence. Also wraps cleanly as a Vercel serverless handler (`api/index.ts`).
+- **Client SPA & PWA (`src/`)**: React 19 + TypeScript + Tailwind CSS + lazy-loaded Three.js 3D Trading Floor (`Workspace3D`) + D3.js Equity/PnL charts + VitePWA (`vite-plugin-pwa` with `NetworkFirst` navigation & `NetworkOnly` `/api/*`).
+- **Fast Cold-Load Pipeline**:
+  - Non-render-blocking font loading (`index.html`).
+  - Two-stage bootstrap (`GET /api/sync/bootstrap` fast hydration followed by background `?full=1` agents/signals/logs fetch and WebSocket `/ws` live upgrade).
+  - Idle-deferred 3D WebGL bundle initialization (`CommandCenter.tsx`) and Service Worker activation (`PWAContext.tsx`).
+- **API & WebSocket Server (`server.ts`, `api/index.ts`)**:
+  - Express + `ws` dual-server exposing public market data, authenticated quant/risk/execution endpoints, autonomous 9-gate scheduler (`node` timer + external `/api/auto-trade/cron`), and role-scoped WebSocket streams (`/ws`, `/ws/live-voice`) authenticated via HTTP headers or first-frame JSON `{ type: 'AUTH', token }`.
+- **Database & Distributed Coordination (`server/dbAdapter.ts`, `server/db.ts`)**:
+  - Primary local operational persistence via SQLite WAL with automated corruption quarantine/recovery, 10 operational indexes, persistent `auth_sessions`, and append-only `audit_logs` triggers.
+  - Real `pg` PostgreSQL `Pool`, transaction helper, migration runner (`server/migrations/postgres/*.sql`), and Upstash Redis REST session/lock/rate-limit adapter (`server/security.ts`, `server/dbAdapter.ts`) ready for managed cloud provisioning.
 - **Execution Safety Boundary**:
-  - Default boot and session reset mode is **`PAPER`**.
-  - **`LiveExchangeExecutionAdapter`** (`server/executionAdapter.ts`) is locked fail-closed while `OMNISENT_LIVE_EXECUTION_ENABLED` is `"false"`.
-  - **`PaperSimulatedExecutionAdapter`** routes all paper orders through `evaluateOrderRisk`, precision quantization (`src/engine/precision.ts`), and the 13-state order lifecycle machine (`src/engine/orderStateMachine.ts`).
+  - Boot & reset mode strictly defaults to **`PAPER`**.
+  - **`LiveExchangeExecutionAdapter`** (`server/executionAdapter.ts`) remains fail-closed while `OMNISENT_LIVE_EXECUTION_ENABLED="false"`.
+  - **`PaperSimulatedExecutionAdapter`** routes all orders through contract precision normalization (`src/engine/precision.ts`), the deterministic Risk Engine (`src/engine/riskEngine.ts`), pre-trade live re-quoting (`validateLiveRequotedAutoOrder`), and the 13-state order lifecycle state machine (`src/engine/orderStateMachine.ts`).
 
-## 2. Deterministic Risk Engine & Order Lifecycle
+## 2. Quant, Data Quality & Multi-Agent Pipeline
 
-```
-OrderRequest
-  ├──> validateContractFilters (tickSize, stepSize, minQty, minNotionalUsd)
-  ├──> evaluateOrderRisk (MODE != EMERGENCY_STOP/ANALYSIS_ONLY, LIVE_EXCHANGE, tickerTimestampUtc <= 30s, idempotencyKey, R:R, leverage, single-asset cap)
-  └──> PaperSimulatedExecutionAdapter
-        ├── CREATED -> VALIDATING -> RISK_REJECTED (vetoed orders logged atomically)
-        └── CREATED -> VALIDATING -> SUBMITTED -> ACKNOWLEDGED -> FILLED
-              └── Persists atomic SQLite transaction (orders + positions + portfolio_state + audit_logs + order_state_events)
-```
-
-## 3. Emergency-Stop Unlock Governance
-
-Entering `EMERGENCY_STOP` persists `emergency_stop_state` in SQLite and immediately halts new executions and auto-trading cycles. Leaving `EMERGENCY_STOP` via `POST /api/mode` requires `{ confirmEmergencyReset: true, unlockReason: "<min 3 chars>" }` and records an immutable `EMERGENCY_STOP_UNLOCKED` audit event.
-
-## 4. Real-Time Price Synchronization
-
-1. **Primary Transport**: Server WebSocket (`/ws`) broadcasts `PRICE_TICK_UPDATE` and `TELEMETRY_UPDATE` frames carrying `stateRevision`, tickers, portfolio equity, and positions.
-2. **Fast Bootstrap & Fallback Polling**: `GET /api/sync/bootstrap` delivers single-trip hydration with `wsSupported` and `feedAgeMs` diagnostics; serverless clients automatically fall back to adaptive HTTP polling + Direct OKX Public WebSocket (`wss://ws.okx.com:8443/ws/v5/public`) via `src/pwa/directPriceSync.ts`.
-3. **5-State Feed Health Classification**: `resolveTickerFeedHealthState()` normalizes quotes into `LIVE`, `AGING`, `STALE`, `OFFLINE`, and `ERROR`.
+1. **Market Data & Quality Engine (`server/marketFeed.ts`, `src/engine/priceFeedGuard.ts`)**:
+   - Multi-exchange ingestion across Binance Spot/FAPI, Bybit V5, OKX, Gate.io, Kraken, and Coinbase with per-host circuit breakers, monotonic WS timestamp validation, sub-80ms duplicate tick suppression, crossed-book rejection, and 5-tier feed classification (`LIVE`, `AGING`, `STALE`, `OFFLINE`, `ERROR`).
+2. **Causal Quantitative Engine (`src/engine/*`)**:
+   - NaN/Infinity-sanitized indicators (`indicators.ts`), Huber-robust adaptive Kalman filter, interval-aware Garman-Klass volatility, VPIN & L2 micro-price, CUSUM breakout detection, Conformal calibration, Cross-venue basis radar, Monte Carlo CVaR 99% guard, and strict causal historical backtesting (`backtester.ts`).
+3. **Adversarial Multi-Agent Council (`src/engine/multiAgentPipeline.ts`)**:
+   - 19 specialized agents debating across 7 structured steps (`Propose -> Challenge -> Verdict`), independently audited by Risk Engine veto gates and tracked with empirical Vector Regime Memory (`vectorMemory.ts`).

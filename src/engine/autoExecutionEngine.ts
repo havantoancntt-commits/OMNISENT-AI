@@ -20,9 +20,9 @@ export const DEFAULT_AUTO_EXECUTION_CONFIG: AutoExecutionConfig = {
   enabled: false,
   executionMode: 'SEMI_AUTO',
   scanIntervalSeconds: 25,
-  minConfluenceScore: 72,
-  minExpectedValueR: 0.18,
-  minWinProbability: 0.53,
+  minConfluenceScore: 74,
+  minExpectedValueR: 0.22,
+  minWinProbability: 0.56,
   minRiskReward: 1.75,
   minVolume24hUsd: 5_000_000,
   maxTradesPerHour: 6,
@@ -67,13 +67,13 @@ export function clampAutoExecutionConfig(
       clampNum(partial.scanIntervalSeconds, 15, 300, fallback.scanIntervalSeconds),
     ),
     minConfluenceScore: Math.round(
-      clampNum(partial.minConfluenceScore, 55, 95, fallback.minConfluenceScore),
+      clampNum(partial.minConfluenceScore, 64, 95, fallback.minConfluenceScore),
     ),
     minExpectedValueR: Number(
-      clampNum(partial.minExpectedValueR, 0.05, 2.5, fallback.minExpectedValueR).toFixed(2),
+      clampNum(partial.minExpectedValueR, 0.1, 2.5, fallback.minExpectedValueR).toFixed(2),
     ),
     minWinProbability: Number(
-      clampNum(partial.minWinProbability, 0.45, 0.85, fallback.minWinProbability).toFixed(2),
+      clampNum(partial.minWinProbability, 0.51, 0.85, fallback.minWinProbability).toFixed(2),
     ),
     minRiskReward: Number(
       clampNum(partial.minRiskReward, 1.5, 5.0, fallback.minRiskReward).toFixed(2),
@@ -194,7 +194,7 @@ export interface AutoGateEvaluationInput {
 
 export interface AutoGateEvaluationResult {
   passed: boolean;
-  executionTier: 'CORE_9_GATE' | 'TACTICAL_CONTINUITY';
+  executionTier: 'CORE_9_GATE' | 'PRECISION_CONTINUITY';
   gateFailures: string[];
   maxSameSideCorrelation: number;
   effectiveRiskPct: number;
@@ -257,19 +257,41 @@ export function evaluateAutoExecutionCandidate(
   if (opportunity.spreadBps > 22) {
     gateFailures.push(`Spread (${opportunity.spreadBps} bps) vượt ngưỡng trượt giá an toàn (22 bps).`);
   }
+  if (!(opportunity.spreadBps > 0 || (ticker.bidPrice > 0 && ticker.askPrice > ticker.bidPrice))) {
+    gateFailures.push('Thiếu báo giá Bid/Ask hợp lệ trên sổ lệnh — tạm dừng khớp lệnh tự động.');
+  }
+  const symbolCandles = candlesBySymbol[ticker.symbol];
+  if (symbolCandles && symbolCandles.length > 0 && symbolCandles.length < 24) {
+    gateFailures.push(`Thiếu lịch sử nến (${symbolCandles.length} < 24 nến) để xác thực định lượng.`);
+  }
+  if (signal.quantIntel?.crossExchangeRadar?.singleVenueOutlier) {
+    gateFailures.push(`Cảnh báo lệch giá liên sàn trên ${ticker.exchange} — từ chối khớp lệnh tự động.`);
+  }
+  if (
+    signal.quantIntel?.quantV2?.vpinMicro?.toxicityRegime === 'TOXIC_FLOW' &&
+    signal.quantIntel?.quantV2?.adverseSelectionRisk === 'HIGH'
+  ) {
+    gateFailures.push('Dòng lệnh VPIN độc hại kết hợp rủi ro Adverse Selection cao — bảo vệ khớp lệnh.');
+  }
 
-  // Gate 4: Quantitative Alpha Thresholds (Core 9-Gate vs Tactical Continuity Tier)
+  if (signal.quantIntel?.quantV2?.garmanKlass?.volRegime === 'EXTREME_SHOCK') {
+    gateFailures.push(
+      'Cảnh báo biến động sốc Garman-Klass (EXTREME_SHOCK) — tạm ngưng vào lệnh tự động để bảo vệ vốn.',
+    );
+  }
+
+  // Gate 4: Quantitative Alpha Thresholds (Core 9-Gate vs Precision Continuity Tier)
   const effectiveMinConf = allowTacticalFallback
-    ? Math.max(58, config.minConfluenceScore - 14)
+    ? Math.max(68, config.minConfluenceScore - 5)
     : config.minConfluenceScore;
   const effectiveMinEv = allowTacticalFallback
-    ? Math.min(config.minExpectedValueR, 0.05)
+    ? Math.max(0.15, Number((config.minExpectedValueR - 0.06).toFixed(2)))
     : config.minExpectedValueR;
   const effectiveMinWinProb = allowTacticalFallback
-    ? Math.max(0.47, config.minWinProbability - 0.06)
+    ? Math.max(0.53, Number((config.minWinProbability - 0.03).toFixed(2)))
     : config.minWinProbability;
   const effectiveMinRr = allowTacticalFallback
-    ? Math.max(riskConfig.minRiskReward, Number((config.minRiskReward - 0.3).toFixed(2)))
+    ? Math.max(riskConfig.minRiskReward, Number((config.minRiskReward - 0.15).toFixed(2)))
     : Math.max(config.minRiskReward, riskConfig.minRiskReward);
 
   const confluenceScore = signal.quantAlpha?.confluenceScore ?? opportunity.confluenceScore;
@@ -279,7 +301,7 @@ export function evaluateAutoExecutionCandidate(
     );
   }
   const evR = signal.expectedValueR ?? opportunity.expectedValueR;
-  if (evR < effectiveMinEv) {
+  if (evR <= 0 || evR < effectiveMinEv || signal.quantIntel?.kelly?.positiveEdge === false) {
     gateFailures.push(
       `Expected Value (${evR.toFixed(2)}R) thấp hơn ngưỡng dương kỳ vọng ${effectiveMinEv.toFixed(2)}R.`,
     );
@@ -288,33 +310,31 @@ export function evaluateAutoExecutionCandidate(
     gateFailures.push(`Tỷ lệ R:R (${signal.riskReward.toFixed(2)}) nhỏ hơn mức yêu cầu ${effectiveMinRr.toFixed(2)}.`);
   }
 
-  const winProbabilityEstimate = signal.quantIntel?.kelly.winProbabilityUsed ??
-    Math.min(0.85, Math.max(0.4, (confluenceScore / 100) * 0.72));
+  const winProbabilityEstimate =
+    signal.quantIntel?.conformal?.calibrationStatus === 'CONVERGED'
+      ? signal.quantIntel.conformal.calibratedWinProbPct / 100
+      : (signal.quantIntel?.kelly.winProbabilityUsed ??
+        Math.min(0.85, Math.max(0.35, (confluenceScore / 100) * 0.72)));
   if (winProbabilityEstimate < effectiveMinWinProb) {
     gateFailures.push(
       `Xác suất thắng định lượng (${(winProbabilityEstimate * 100).toFixed(1)}%) thấp hơn ${(effectiveMinWinProb * 100).toFixed(0)}%.`,
     );
   }
 
-  // Gate 5: 4H Multi-Timeframe Alignment
+  // Gate 5: 4H Multi-Timeframe Alignment (never bypass COUNTER_TREND)
   const htf = signal.htfAlignment ?? opportunity.htfAlignment;
-  if (
-    config.requireHtfAlignment &&
-    htf === 'COUNTER_TREND' &&
-    !(allowTacticalFallback && confluenceScore >= 64)
-  ) {
+  if (config.requireHtfAlignment && htf === 'COUNTER_TREND') {
     gateFailures.push('Setup ngược pha khung lớn 4H (COUNTER_TREND) bị chặn bởi bộ lọc xu hướng.');
   }
 
-  // Gate 6: Hurst Regime & Random-Walk Noise Filter
+  // Gate 6: Hurst Regime & Random-Walk Noise Filter (only high-edge volatility squeeze fires can qualify)
   const hurstClass = signal.quantIntel?.hurst.regimeClass;
   const edgeScore = signal.quantIntel?.compositeEdgeScore ?? 50;
   const squeezeFiring = signal.quantIntel?.microstructure.squeezeState === 'SQUEEZE_FIRING';
   if (
     config.avoidRandomWalkHurst &&
     hurstClass === 'RANDOM_WALK_NOISE' &&
-    !(squeezeFiring && edgeScore >= 78) &&
-    !(allowTacticalFallback && edgeScore >= 52 && confluenceScore >= 60)
+    !(squeezeFiring && edgeScore >= 80)
   ) {
     gateFailures.push(
       `Hurst H(2) báo nhiễu ngẫu nhiên (${signal.quantIntel?.hurst.hurstExponent.toFixed(2)}) — chờ thoát nhiễu.`,
@@ -375,7 +395,7 @@ export function evaluateAutoExecutionCandidate(
     config.useKellyAdaptiveRisk && typeof kellyVolRisk === 'number' && kellyVolRisk > 0
       ? Math.min(baseRiskPct, kellyVolRisk)
       : baseRiskPct;
-  const scaledRiskPct = allowTacticalFallback ? rawRiskPct * 0.72 : rawRiskPct;
+  const scaledRiskPct = allowTacticalFallback ? rawRiskPct * 0.75 : rawRiskPct;
   const effectiveRiskPct = Number(
     Math.max(0.1, Math.min(riskConfig.maxRiskPerTradePct, scaledRiskPct)).toFixed(2),
   );
@@ -385,7 +405,7 @@ export function evaluateAutoExecutionCandidate(
   const bucketMinute = Math.floor(nowMs / 60_000);
   const idempotencyKey = `AUTO-${ticker.symbol.replace(/[^A-Z0-9]/gi, '')}-${ticker.marketType}-${side}-${bucketMinute}`;
   const executionTier: AutoGateEvaluationResult['executionTier'] = allowTacticalFallback
-    ? 'TACTICAL_CONTINUITY'
+    ? 'PRECISION_CONTINUITY'
     : 'CORE_9_GATE';
 
   const orderRequest: OrderRequest = {
@@ -399,7 +419,7 @@ export function evaluateAutoExecutionCandidate(
     takeProfit: tpTarget,
     leverage: ticker.marketType === 'SPOT' ? 1 : Math.min(signal.leverage, riskConfig.maxLeverage),
     riskPctOverride: effectiveRiskPct,
-    strategyName: `${allowTacticalFallback ? 'AutoTactical' : 'AutoAlpha'} · ${signal.strategyName}`,
+    strategyName: `${allowTacticalFallback ? 'AutoPrecision' : 'AutoAlpha'} · ${signal.strategyName}`,
     idempotencyKey,
     dataStatus: ticker.dataStatus,
     tradingStatus: ticker.tradingStatus,

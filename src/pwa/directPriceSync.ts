@@ -225,19 +225,8 @@ export function applyDirectExchangeWsTick(
       dataStatus: 'LIVE_EXCHANGE' as const,
       sourceLabel: isOkxNative ? tick.sourceLabel : `${tk.exchange} · ${tick.sourceLabel}`,
       timestampUtc: tick.timestampUtc,
-      latencyMs: Math.max(12, Math.min(450, Math.abs(Date.now() - tick.timestampUtc) || 45)),
-      regime:
-        tk.regime !== 'UNKNOWN_REGIME'
-          ? tk.regime
-          : change24hPct >= 2.5
-            ? 'STRONG_BULL'
-            : change24hPct >= 0.4
-              ? 'BULL'
-              : change24hPct <= -2.5
-                ? 'STRONG_BEAR'
-                : change24hPct <= -0.4
-                  ? 'BEAR'
-                  : 'SIDEWAYS',
+      latencyMs: Math.max(0, Math.min(2000, Date.now() - tick.timestampUtc)),
+      regime: tk.regime,
     };
   });
 

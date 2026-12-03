@@ -640,4 +640,65 @@ test('Execution reconciliation verifies margin & mark-price parity and POST /api
   }
 });
 
+test('marketFeed.applyLiveQuoteTick rejects out-of-order stale exchange clocks and sub-80ms identical duplicate ticks', async () => {
+  const { marketFeed } = await import('./marketFeed.ts');
+  const feedTickers = marketFeed.getTickers();
+  const btcIdx = feedTickers.findIndex(
+    (t) => t.symbol === 'BTC/USDT' && t.marketType === 'PERPETUAL' && t.exchange === 'Binance',
+  );
+  assert.ok(btcIdx >= 0);
+  const prevBtc = feedTickers[btcIdx];
+  const baseNow = Date.now();
+  feedTickers[btcIdx] = {
+    ...prevBtc,
+    lastPrice: 90_000,
+    bidPrice: 89_995,
+    askPrice: 90_005,
+    dataStatus: 'LIVE_EXCHANGE',
+    timestampUtc: baseNow - 500,
+  };
+
+  try {
+    const freshAccepted = marketFeed.applyLiveQuoteTick({
+      exchangeId: 'binance',
+      marketType: 'PERPETUAL',
+      nativeSymbol: 'BTCUSDT',
+      lastPrice: 90_050,
+      bidPrice: 90_045,
+      askPrice: 90_055,
+      sourceLabel: 'Test WS',
+      eventTimeMs: baseNow,
+    });
+    assert.equal(freshAccepted, true);
+
+    // Identical quote within 80ms -> deduplicated
+    const dupRejected = marketFeed.applyLiveQuoteTick({
+      exchangeId: 'binance',
+      marketType: 'PERPETUAL',
+      nativeSymbol: 'BTCUSDT',
+      lastPrice: 90_050,
+      bidPrice: 90_045,
+      askPrice: 90_055,
+      sourceLabel: 'Test WS',
+      eventTimeMs: baseNow + 10,
+    });
+    assert.equal(dupRejected, false);
+
+    // Out-of-order clock >1.5s older than already processed frame -> rejected
+    const staleClockRejected = marketFeed.applyLiveQuoteTick({
+      exchangeId: 'binance',
+      marketType: 'PERPETUAL',
+      nativeSymbol: 'BTCUSDT',
+      lastPrice: 90_020,
+      bidPrice: 90_015,
+      askPrice: 90_025,
+      sourceLabel: 'Test WS',
+      eventTimeMs: baseNow - 5000,
+    });
+    assert.equal(staleClockRejected, false);
+  } finally {
+    feedTickers[btcIdx] = prevBtc;
+  }
+});
+
 

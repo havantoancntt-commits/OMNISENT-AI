@@ -23,6 +23,7 @@ import type {
   RiskCheckResult,
   RiskConfig,
   RiskContext,
+  SmartExecutionRoutePlan,
 } from '../src/engine/types.ts';
 
 export interface ExecutionFillResult {
@@ -39,6 +40,7 @@ export interface ExecutionFillResult {
   riskCheck: RiskCheckResult;
   orderRecord: OrderRecord;
   position?: Position;
+  smartPlan?: SmartExecutionRoutePlan;
   error?: string;
 }
 
@@ -67,8 +69,9 @@ export class PaperSimulatedExecutionAdapter {
     riskContext: RiskContext;
     actor: string;
     slippageBpsOverride?: number;
+    smartPlan?: SmartExecutionRoutePlan;
   }): ExecutionFillResult {
-    const { orderRequest, riskConfig, riskContext, actor } = params;
+    const { orderRequest, riskConfig, riskContext, actor, smartPlan } = params;
     const nowMs = orderRequest.nowMs ?? Date.now();
     const nowIso = new Date(nowMs).toISOString();
     const orderId = `ORD-${nowMs}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
@@ -161,14 +164,22 @@ export class PaperSimulatedExecutionAdapter {
     }
 
     const filter = inferContractFilter(orderRequest.entryPrice, orderRequest.marketType);
+    const isSmartSliced =
+      smartPlan?.routeMode === 'SMART_SLICED' && smartPlan.sliceCount > 1;
     const slipRate =
-      orderRequest.orderType === 'MARKET'
-        ? (params.slippageBpsOverride ?? 3) / 10_000
-        : 0;
+      isSmartSliced
+        ? (smartPlan.expectedSlippageBps / 10_000)
+        : orderRequest.orderType === 'MARKET'
+          ? (params.slippageBpsOverride ?? 3) / 10_000
+          : 0;
+    const referencePrice =
+      isSmartSliced && smartPlan.microPrice > 0
+        ? smartPlan.microPrice
+        : orderRequest.entryPrice;
     const rawExecPrice =
       orderRequest.side === 'LONG'
-        ? orderRequest.entryPrice * (1 + slipRate)
-        : orderRequest.entryPrice * (1 - slipRate);
+        ? referencePrice * (1 + slipRate)
+        : referencePrice * (1 - slipRate);
     const execPrice = roundToTick(rawExecPrice, filter.tickSize) || orderRequest.entryPrice;
 
     const filterCheck = validateContractFilters({
@@ -183,8 +194,11 @@ export class PaperSimulatedExecutionAdapter {
         orderId,
         fromState: 'VALIDATING',
         toState: 'SUBMITTED',
-        reason: 'Gửi lệnh tới Paper Simulated Execution Venue (NOT REAL EXCHANGE)',
+        reason: isSmartSliced
+          ? `VPIN Smart Slicer gửi ${smartPlan.sliceCount} lát cắt bám Micro-Price $${smartPlan.microPrice} (VPIN ${(smartPlan.vpinScore * 100).toFixed(0)}% · ${smartPlan.vpinGuardState})`
+          : 'Gửi lệnh tới Paper Simulated Execution Venue (NOT REAL EXCHANGE)',
         actor: 'EXECUTION_AGENT',
+        metadata: isSmartSliced ? { smartPlan } : undefined,
         nowIso,
       }),
     );
@@ -194,16 +208,22 @@ export class PaperSimulatedExecutionAdapter {
         orderId,
         fromState: 'SUBMITTED',
         toState: 'ACKNOWLEDGED',
-        reason: 'Paper Execution Venue xác nhận nhận lệnh',
+        reason: isSmartSliced
+          ? `Paper Venue xác nhận ${smartPlan.sliceCount} lát cắt (tiết kiệm ước tính ~${smartPlan.estimatedSavingsBps} bps)`
+          : 'Paper Execution Venue xác nhận nhận lệnh',
         actor: 'EXECUTION_AGENT',
         nowIso,
       }),
     );
 
+    const effectiveOrderType =
+      isSmartSliced && smartPlan.vpinGuardState === 'PAUSED_TOXIC'
+        ? 'LIMIT'
+        : orderRequest.orderType;
     const costs = computeUnifiedOrderCosts({
       quantity: finalQty,
       price: execPrice,
-      orderType: orderRequest.orderType,
+      orderType: effectiveOrderType,
     });
     const feeUsd = costs.entryFeeUsd;
     const slippageUsd = roundDecimal(Math.abs(execPrice - orderRequest.entryPrice) * finalQty, 2);
@@ -213,9 +233,17 @@ export class PaperSimulatedExecutionAdapter {
         orderId,
         fromState: 'ACKNOWLEDGED',
         toState: 'FILLED',
-        reason: `Khớp mô phỏng PAPER ${finalQty} ${orderRequest.symbol} @ $${execPrice}`,
+        reason: isSmartSliced
+          ? `Khớp Smart-Sliced PAPER ${finalQty} ${orderRequest.symbol} @ VWAP $${execPrice} (${smartPlan.sliceCount} slices)`
+          : `Khớp mô phỏng PAPER ${finalQty} ${orderRequest.symbol} @ $${execPrice}`,
         actor: 'EXECUTION_AGENT',
-        metadata: { feeUsd, slippageUsd, isSimulated: true },
+        metadata: {
+          feeUsd,
+          slippageUsd,
+          isSimulated: true,
+          executionRoute: smartPlan?.routeMode ?? orderRequest.executionRoute ?? 'DIRECT',
+          sliceCount: smartPlan?.sliceCount ?? 1,
+        },
         nowIso,
       }),
     );
@@ -281,6 +309,8 @@ export class PaperSimulatedExecutionAdapter {
       strategyName: position.strategyName,
       riskDecision: riskCheck.decision,
       createdAtUtc: nowIso,
+      executionRoute: smartPlan?.routeMode ?? orderRequest.executionRoute ?? 'DIRECT',
+      executionSummary: smartPlan,
     };
 
     return {
@@ -297,6 +327,7 @@ export class PaperSimulatedExecutionAdapter {
       riskCheck,
       orderRecord,
       position,
+      smartPlan,
     };
   }
 }

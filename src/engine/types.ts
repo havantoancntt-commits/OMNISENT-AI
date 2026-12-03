@@ -221,6 +221,7 @@ export interface OrderRequest {
   tickerTimestampUtc?: number;
   requireFreshTimestamp?: boolean;
   nowMs?: number;
+  executionRoute?: SmartOrderRouteMode;
 }
 
 export interface RiskContext {
@@ -334,6 +335,8 @@ export interface OrderRecord {
   strategyName: string;
   riskDecision: RiskDecision;
   createdAtUtc: string;
+  executionRoute?: SmartOrderRouteMode;
+  executionSummary?: SmartExecutionRoutePlan;
 }
 
 export interface PortfolioSummary {
@@ -434,6 +437,7 @@ export interface TradingSignal {
   riskCheck: RiskCheckResult;
   quantAlpha?: AdaptiveConfluenceSummary;
   quantIntel?: QuantIntelligenceSnapshot;
+  councilMeta?: CouncilMetaLearningSnapshot;
   htfAlignment?: HtfAlignment;
   expectedValueR?: number;
   recommendedRiskPct?: number;
@@ -449,7 +453,7 @@ export interface TradingSignal {
   };
   uncertaintyNote?: string;
   invalidationConditions?: string[];
-  isProbabilisticConfidenceCalibrated?: false;
+  isProbabilisticConfidenceCalibrated?: boolean;
 }
 
 export type HtfAlignment = 'ALIGNED_BULL' | 'ALIGNED_BEAR' | 'NEUTRAL' | 'COUNTER_TREND';
@@ -503,10 +507,9 @@ export interface AdaptiveConfluenceSummary {
 
 export type BacktestStrategyId =
   | 'ADAPTIVE_CONFLUENCE_ALPHA'
-  | 'EMA_CROSSOVER'
-  | 'RSI_MEAN_REVERSION'
-  | 'BOLLINGER_BREAKOUT'
-  | 'SUPERTREND_MOMENTUM';
+  | 'KALMAN_CUSUM_MOMENTUM'
+  | 'QUANT_LIQUIDITY_REVERSION'
+  | 'INSTITUTIONAL_ALPHA_ENSEMBLE';
 
 export interface BacktestConfig {
   symbol: string;
@@ -943,12 +946,106 @@ export interface QuantAlgorithmsV2Snapshot {
   edgeDeltaScore: number; // -12 to +14
 }
 
+export interface ConformalCalibrationResult {
+  calibratedWinProbPct: number;
+  lowerBoundPct: number;
+  upperBoundPct: number;
+  uncertaintyWidthPct: number;
+  conformalLeverageScale: number; // 0.45 - 1.15
+  sampleSize: number;
+  calibrationStatus: 'CONVERGED' | 'EXPANDING_BAND' | 'COLD_START';
+}
+
+export interface CrossExchangeVenueQuote {
+  exchange: string;
+  marketType: MarketType;
+  symbol: string;
+  lastPrice: number;
+  spreadBps: number;
+  diffFromMedianBps: number;
+  fundingRatePct: number | null;
+  latencyMs: number;
+}
+
+export interface CrossExchangeBasisRadar {
+  baseAsset: string;
+  venueCount: number;
+  leadVenue: string;
+  leadMarketType: MarketType;
+  leadPrice: number;
+  medianPrice: number;
+  leadLagSpreadBps: number;
+  spotPerpBasisBps: number | null;
+  annualizedBasisPct: number | null;
+  fundingBiasPct: number | null;
+  singleVenueOutlier: boolean;
+  venues: CrossExchangeVenueQuote[];
+}
+
+export type SmartOrderRouteMode = 'DIRECT' | 'SMART_SLICED';
+
+export interface SmartExecutionSlice {
+  sliceIndex: number;
+  qtyPct: number;
+  targetPrice: number;
+  delayMs: number;
+  orderType: 'LIMIT' | 'MARKET';
+}
+
+export interface SmartExecutionRoutePlan {
+  routeMode: SmartOrderRouteMode;
+  microPrice: number;
+  midPrice: number;
+  vpinScore: number;
+  vpinGuardState: 'PASS' | 'THROTTLED' | 'PAUSED_TOXIC';
+  sliceCount: number;
+  estimatedSavingsBps: number;
+  expectedSlippageBps: number;
+  slices: SmartExecutionSlice[];
+  reason: string;
+}
+
+export interface AgentMetaWeightEntry {
+  agentId: AgentId;
+  agentName: string;
+  baseWeight: number;
+  multiplier: number;
+  effectiveWeight: number;
+  regimeAlignment: 'BOOSTED' | 'NEUTRAL' | 'DAMPED';
+}
+
+export interface CouncilMetaLearningSnapshot {
+  regimeContext: string;
+  baselineConfidence: number;
+  calibratedConfidence: number;
+  shadowDeltaPct: number;
+  closedTradesEvaluated: number;
+  realizedWinRatePct: number | null;
+  adaptationStatus: 'ADAPTIVE_LIVE' | 'REGIME_PRIOR' | 'COLD_START';
+  effectiveWeights: AgentMetaWeightEntry[];
+}
+
+export interface PortfolioTailRiskSnapshot {
+  var95Usd: number;
+  var99Usd: number;
+  cvar99Usd: number;
+  cvar99PctEquity: number;
+  drawdownBreachProbPct: number;
+  horizonHours: number;
+  simulations: number;
+  dominantRiskDriver: string | null;
+  stressVerdict: 'NOMINAL' | 'ELEVATED' | 'TAIL_ALERT';
+  computedAtUtc: string;
+}
+
 export interface QuantIntelligenceSnapshot {
   hurst: HurstRegimeResult;
   microstructure: MicrostructureIntel;
   kelly: KellyAllocationResult;
   liquidationRadar?: LiquidationRadarSnapshot;
   quantV2?: QuantAlgorithmsV2Snapshot;
+  conformal?: ConformalCalibrationResult;
+  crossExchangeRadar?: CrossExchangeBasisRadar;
   compositeEdgeScore: number; // 0 - 100
   computedAtUtc: string;
 }
@@ -969,6 +1066,7 @@ export interface PortfolioCorrelationGuard {
   netDirectionalExposureUsd: number;
   grossExposureUsd: number;
   pairs: CorrelationPairEntry[];
+  tailRisk?: PortfolioTailRiskSnapshot;
 }
 
 export interface GeminiGroundingSource {
@@ -1054,7 +1152,7 @@ export interface AutoExecutionActivityEntry {
   reason: string;
   alphaScore?: number;
   expectedValueR?: number;
-  tier?: 'CORE_9_GATE' | 'TACTICAL_CONTINUITY';
+  tier?: 'CORE_9_GATE' | 'PRECISION_CONTINUITY';
 }
 
 export interface AutoExecutionEngineStatus {
@@ -1071,5 +1169,41 @@ export interface AutoExecutionEngineStatus {
   symbolCooldowns: Record<string, string>;
   recentActivity: AutoExecutionActivityEntry[];
   pendingProposals: AutoExecutionProposal[];
+  schedulerState?: 'SCHEDULER_ACTIVE' | 'SCHEDULER_PAUSED' | 'SCHEDULER_FAILED' | 'WORKER_HEALTHY' | 'WORKER_OFFLINE';
+  workerHeartbeatUtc?: string | null;
+  lastSchedulerError?: string | null;
+  isServerlessRuntime?: boolean;
 }
 
+export type RegimeMemoryOutcomeStatus = 'ANALYZED' | 'OPEN' | 'WIN' | 'LOSS' | 'EXPIRED';
+
+export interface RegimeMemoryRecord {
+  id: string;
+  symbol: string;
+  exchange: string;
+  marketType: MarketType;
+  regime: string;
+  direction: OrderSide | 'NO_TRADE';
+  confluenceScore: number;
+  outcomeStatus: RegimeMemoryOutcomeStatus;
+  realizedNetUsd: number | null;
+  rMultiple: number | null;
+  summaryText: string;
+  createdAtUtc: string;
+}
+
+export interface RegimeMemoryMatch extends RegimeMemoryRecord {
+  similarity: number;
+  similarityPct: number;
+}
+
+export interface RegimeAnalogSummary {
+  matchCount: number;
+  resolvedCount: number;
+  winCount: number;
+  lossCount: number;
+  analogWinRatePct: number | null;
+  avgRMultiple: number | null;
+  avgSimilarityPct: number;
+  topMatchSymbol: string | null;
+}

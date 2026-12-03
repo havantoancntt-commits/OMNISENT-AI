@@ -1,15 +1,9 @@
 import {
   buildConfluenceSeries,
-  evaluateAdaptiveConfluenceAtBar,
+  evaluateInstitutionalStrategyAtBar,
   STRATEGY_CATALOG,
 } from './adaptiveConfluence.ts';
-import {
-  calculateATR,
-  calculateBollingerBands,
-  calculateEMA,
-  calculateRSI,
-  calculateSupertrend,
-} from './indicators.ts';
+import { calculateATR } from './indicators.ts';
 import { getSmartPriceDecimals } from './symbolSearch.ts';
 import type {
   BacktestConfig,
@@ -67,18 +61,8 @@ export function runBacktest(
     throw new Error('Cần tối thiểu 40 cây nến OHLCV để chạy kiểm thử chiến lược.');
   }
 
-  const closes = candles.map((c) => c.close);
-  const ema9 = calculateEMA(closes, 9);
-  const ema21 = calculateEMA(closes, 21);
-  const rsi14 = calculateRSI(closes, 14);
-  const bb = calculateBollingerBands(closes, 20, 2);
   const atr14 = calculateATR(candles, 14);
-  const supertrend = calculateSupertrend(candles, 10, 3);
-
-  const confluenceSeries =
-    config.strategyId === 'ADAPTIVE_CONFLUENCE_ALPHA'
-      ? buildConfluenceSeries(candles)
-      : null;
+  const confluenceSeries = buildConfluenceSeries(candles);
 
   const feeRate = Math.max(0, config.feeRateBps) / 10_000;
   const slippageRate = Math.max(0, config.slippageBps) / 10_000;
@@ -113,8 +97,7 @@ export function runBacktest(
     tpAtrMult: number;
   } | null = null;
 
-  const trailingEnabled =
-    config.useTrailingProfitLock ?? config.strategyId === 'ADAPTIVE_CONFLUENCE_ALPHA';
+  const trailingEnabled = config.useTrailingProfitLock ?? true;
 
   const trades: BacktestTrade[] = [];
   const equityCurve: EquityPoint[] = [];
@@ -139,7 +122,7 @@ export function runBacktest(
           : rawEntry * (1 - slippageRate);
 
       const stopDist = Math.max(atr * pendingSignal.stopAtrMult, entryPrice * 0.005);
-      const tpDist = Math.max(atr * pendingSignal.tpAtrMult, stopDist * 1.5);
+      const tpDist = Math.max(atr * pendingSignal.tpAtrMult, stopDist * 1.35);
 
       const stopLoss =
         pendingSignal.side === 'LONG' ? entryPrice - stopDist : entryPrice + stopDist;
@@ -173,7 +156,7 @@ export function runBacktest(
       pendingSignal = null;
     }
 
-    // 2. Manage open position on current bar with causal 3-stage Chandelier Profit-Lock
+    // 2. Manage open position on current bar with causal 3-stage Chandelier Profit-Lock (+0.55R/+1.05R/+1.55R)
     if (active) {
       active.barsHeld += 1;
       let exitPrice: number | null = null;
@@ -189,28 +172,28 @@ export function runBacktest(
         } else if (trailingEnabled) {
           if (bar.high > active.peakPrice) active.peakPrice = bar.high;
           const gainDist = active.peakPrice - active.entryPrice;
-          if (gainDist >= active.initialStopDist * 1.65) {
+          if (gainDist >= active.initialStopDist * 1.8) {
             const chandelier = Math.max(
-              active.entryPrice + active.initialStopDist * 0.85,
-              active.peakPrice - barAtr * 1.05,
+              active.entryPrice + active.initialStopDist * 0.95,
+              active.peakPrice - barAtr * 1.0,
             );
             if (chandelier > active.stopLoss) {
               active.breakevenArmed = true;
               active.stopLoss = chandelier;
             }
-          } else if (gainDist >= active.initialStopDist * 1.15) {
-            const stepStop = active.entryPrice + active.initialStopDist * 0.58;
+          } else if (gainDist >= active.initialStopDist * 1.35) {
+            const stepStop = active.entryPrice + active.initialStopDist * 0.65;
             if (stepStop > active.stopLoss) {
               active.breakevenArmed = true;
               active.stopLoss = stepStop;
             }
           } else if (
             !active.breakevenArmed &&
-            gainDist >= active.initialStopDist * 0.65
+            gainDist >= active.initialStopDist * 0.95
           ) {
-            // Arm +0.65R Breakeven Protection (+0.18R) for subsequent bars (strictly causal)
+            // Arm +0.95R Breakeven Protection (+0.20R) for subsequent bars (strictly causal)
             active.breakevenArmed = true;
-            active.stopLoss = active.entryPrice + active.initialStopDist * 0.18;
+            active.stopLoss = active.entryPrice + active.initialStopDist * 0.2;
           }
         }
       } else {
@@ -223,27 +206,27 @@ export function runBacktest(
         } else if (trailingEnabled) {
           if (bar.low < active.peakPrice) active.peakPrice = bar.low;
           const gainDist = active.entryPrice - active.peakPrice;
-          if (gainDist >= active.initialStopDist * 1.65) {
+          if (gainDist >= active.initialStopDist * 1.8) {
             const chandelier = Math.min(
-              active.entryPrice - active.initialStopDist * 0.85,
-              active.peakPrice + barAtr * 1.05,
+              active.entryPrice - active.initialStopDist * 0.95,
+              active.peakPrice + barAtr * 1.0,
             );
             if (chandelier < active.stopLoss) {
               active.breakevenArmed = true;
               active.stopLoss = chandelier;
             }
-          } else if (gainDist >= active.initialStopDist * 1.15) {
-            const stepStop = active.entryPrice - active.initialStopDist * 0.58;
+          } else if (gainDist >= active.initialStopDist * 1.35) {
+            const stepStop = active.entryPrice - active.initialStopDist * 0.65;
             if (stepStop < active.stopLoss) {
               active.breakevenArmed = true;
               active.stopLoss = stepStop;
             }
           } else if (
             !active.breakevenArmed &&
-            gainDist >= active.initialStopDist * 0.65
+            gainDist >= active.initialStopDist * 0.95
           ) {
             active.breakevenArmed = true;
-            active.stopLoss = active.entryPrice - active.initialStopDist * 0.18;
+            active.stopLoss = active.entryPrice - active.initialStopDist * 0.2;
           }
         }
       }
@@ -305,50 +288,19 @@ export function runBacktest(
       }
     }
 
-    // 3. Evaluate strategy signal strictly using closed bar [i] (no future bars)
+    // 3. Evaluate institutional strategy signal strictly using closed bar [i] (zero look-ahead)
     if (!active && i < candles.length - 1) {
-      let signalSide: OrderSide | null = null;
-      let stopMult = config.stopLossAtrMult;
-      let tpMult = config.takeProfitAtrMult;
-
-      if (config.strategyId === 'ADAPTIVE_CONFLUENCE_ALPHA' && confluenceSeries) {
-        const snap = evaluateAdaptiveConfluenceAtBar({
-          candles,
-          series: confluenceSeries,
-          index: i,
-          marketType: config.marketType,
-        });
-        if (snap.direction === 'LONG' || snap.direction === 'SHORT') {
-          signalSide = snap.direction;
-          stopMult = Math.max(config.stopLossAtrMult, snap.stopAtrMult);
-          tpMult = Math.max(config.takeProfitAtrMult, snap.tpAtrMult);
-        }
-      } else if (config.strategyId === 'EMA_CROSSOVER') {
-        const bullCross = ema9[i - 1] <= ema21[i - 1] && ema9[i] > ema21[i];
-        const bearCross = ema9[i - 1] >= ema21[i - 1] && ema9[i] < ema21[i];
-        if (bullCross) signalSide = 'LONG';
-        else if (bearCross && config.marketType !== 'SPOT') signalSide = 'SHORT';
-      } else if (config.strategyId === 'RSI_MEAN_REVERSION') {
-        if (rsi14[i] < 32 && bar.close > bar.open) signalSide = 'LONG';
-        else if (rsi14[i] > 68 && bar.close < bar.open && config.marketType !== 'SPOT') {
-          signalSide = 'SHORT';
-        }
-      } else if (config.strategyId === 'BOLLINGER_BREAKOUT') {
-        if (bar.close > bb.upper[i] && rsi14[i] > 55) signalSide = 'LONG';
-        else if (bar.close < bb.lower[i] && rsi14[i] < 45 && config.marketType !== 'SPOT') {
-          signalSide = 'SHORT';
-        }
-      } else if (config.strategyId === 'SUPERTREND_MOMENTUM') {
-        const flipBull =
-          supertrend[i - 1]?.direction === 'BEARISH' && supertrend[i]?.direction === 'BULLISH';
-        const flipBear =
-          supertrend[i - 1]?.direction === 'BULLISH' && supertrend[i]?.direction === 'BEARISH';
-        if (flipBull) signalSide = 'LONG';
-        else if (flipBear && config.marketType !== 'SPOT') signalSide = 'SHORT';
-      }
-
-      pendingSignal = signalSide
-        ? { side: signalSide, stopAtrMult: stopMult, tpAtrMult: tpMult }
+      const evalSig = evaluateInstitutionalStrategyAtBar({
+        strategyId: config.strategyId,
+        candles,
+        series: confluenceSeries,
+        index: i,
+        marketType: config.marketType,
+        baseStopAtrMult: config.stopLossAtrMult,
+        baseTpAtrMult: config.takeProfitAtrMult,
+      });
+      pendingSignal = evalSig.side
+        ? { side: evalSig.side, stopAtrMult: evalSig.stopAtrMult, tpAtrMult: evalSig.tpAtrMult }
         : null;
     }
 
@@ -564,6 +516,14 @@ function scoreWalkForwardPerformance(res: BacktestResult, initialCapitalUsd: num
 
 function getOosQualityTier(c: OptimizationCandidateSummary): number {
   if (c.outOfSampleTrades <= 0) return 0;
+  if (
+    c.outOfSampleTrades >= 3 &&
+    c.outOfSampleNetProfitUsd > 0 &&
+    c.outOfSampleProfitFactor >= 1.05 &&
+    c.outOfSampleWinRatePct >= 52
+  ) {
+    return 4;
+  }
   if (c.outOfSampleNetProfitUsd > 0 && c.outOfSampleWinRatePct >= 50) return 3;
   if (c.outOfSampleNetProfitUsd > 0) return 2;
   return 1;
@@ -572,7 +532,7 @@ function getOosQualityTier(c: OptimizationCandidateSummary): number {
 /**
  * Chronological Walk-Forward Optimizer:
  * Splits candles into In-Sample (first ~62%) & Out-of-Sample (last ~38% unseen recent bars),
- * evaluates strategy + SL/TP ATR combinations + profit-lock trailing without future leakage,
+ * evaluates 4 institutional strategies x 5 ATR/trailing presets = 20 configs without future leakage,
  * and surfaces the configuration with the highest verified Out-of-Sample Win Rate & Profit Factor.
  */
 export function optimizeStrategyWalkForward(
@@ -592,10 +552,11 @@ export function optimizeStrategyWalkForward(
   const outOfSampleCandles = canSplitOos ? candles.slice(splitIndex) : candles;
 
   const atrPairs: Array<{ sl: number; tp: number; trail: boolean }> = [
-    { sl: 1.4, tp: 2.3, trail: true },
-    { sl: 1.65, tp: 2.75, trail: true },
-    { sl: 1.9, tp: 3.1, trail: true },
-    { sl: 1.6, tp: 2.5, trail: false },
+    { sl: 1.4, tp: 2.15, trail: true },
+    { sl: 1.55, tp: 2.35, trail: true },
+    { sl: 1.65, tp: 2.55, trail: true },
+    { sl: 1.85, tp: 2.95, trail: true },
+    { sl: 1.6, tp: 2.4, trail: false },
   ];
 
   const evaluated: Array<{

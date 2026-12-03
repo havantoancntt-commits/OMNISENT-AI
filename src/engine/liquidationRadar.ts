@@ -46,25 +46,59 @@ export function computeLiquidationRadar(params: {
       ? params.ticker.lastPrice
       : lastCandleClose > 0
         ? lastCandleClose
-        : 100;
+        : 0;
+
+  if (!(markPrice > 0)) {
+    return {
+      markPrice: 0,
+      atr14: 0,
+      fundingRatePct: null,
+      openInterestUsdM: 0,
+      fundingCrowdBias: 'BALANCED',
+      dominantSweepDirection: 'TWO_SIDED',
+      stopHuntRiskScore: 0,
+      nearestLongLiqPrice: null,
+      nearestShortLiqPrice: null,
+      strongestLongWallPrice: null,
+      strongestShortWallPrice: null,
+      recommendedLongSl: 0,
+      recommendedLongTp: 0,
+      recommendedShortSl: 0,
+      recommendedShortTp: 0,
+      longSafetyBufferPct: 0,
+      shortSafetyBufferPct: 0,
+      longClusterAdjustmentApplied: false,
+      shortClusterAdjustmentApplied: false,
+      clusters: [],
+    };
+  }
 
   let atr = params.atr14 && params.atr14 > 0 ? params.atr14 : 0;
   if (!(atr > 0) && candles.length >= 15) {
     const atrSeries = calculateATR(candles, 14);
     atr = atrSeries[atrSeries.length - 1] ?? 0;
   }
-  if (!(atr > 0)) {
-    atr = markPrice * 0.015;
+  if (!(atr > 0) && candles.length > 0) {
+    const tail = candles.slice(-14);
+    atr = tail.reduce((s, c) => s + Math.max(0, c.high - c.low), 0) / tail.length;
   }
   atr = Math.max(atr, markPrice * 0.004);
 
   const fundingRatePct = params.ticker?.fundingRatePct ?? null;
-  const vol24hUsd = params.ticker?.volume24hUsd && params.ticker.volume24hUsd > 0 ? params.ticker.volume24hUsd : 50_000_000;
-  const openInterestUsd =
-    params.ticker?.openInterestUsd && params.ticker.openInterestUsd > 0
+  const candleQuoteVol24 =
+    candles.slice(-24).reduce((s, c) => s + (c.volume > 0 && c.close > 0 ? c.volume * c.close : 0), 0);
+  const vol24hUsd =
+    params.ticker?.volume24hUsd && params.ticker.volume24hUsd > 0
+      ? params.ticker.volume24hUsd
+      : candleQuoteVol24;
+  const realOpenInterestUsd =
+    params.ticker?.marketType !== 'SPOT' &&
+    params.ticker?.openInterestUsd &&
+    params.ticker.openInterestUsd > 0
       ? params.ticker.openInterestUsd
-      : vol24hUsd * 0.22;
-  const openInterestUsdM = Number((openInterestUsd / 1_000_000).toFixed(1));
+      : 0;
+  const openInterestUsdM =
+    realOpenInterestUsd > 0 ? Number((realOpenInterestUsd / 1_000_000).toFixed(1)) : 0;
 
   const fundingCrowdBias: LiquidationRadarSnapshot['fundingCrowdBias'] =
     fundingRatePct !== null && fundingRatePct >= 0.015
@@ -88,6 +122,7 @@ export function computeLiquidationRadar(params: {
   const clusters: LiquidationClusterZone[] = [];
 
   // 1. Multi-tier leverage bands (100x ~ 0.95%, 50x ~ 1.95%, 25x ~ 3.9%, 10x ~ 9.5%)
+  // Built strictly from real Open Interest when available (never fabricated for SPOT or missing OI).
   const tierDefs: Array<{
     tier: LiquidationClusterZone['leverageTier'];
     pctOffset: number;
@@ -102,49 +137,57 @@ export function computeLiquidationRadar(params: {
 
   const bandHalfAtr = atr * 0.22;
 
-  for (const def of tierDefs) {
-    // Downside Long Liquidation band strictly below markPrice
-    const rawLongLevel = Math.min(markPrice * (1 - def.pctOffset * 0.55), anchorBlend * (1 - def.pctOffset));
-    const longLevel = roundSmart(rawLongLevel, markPrice);
-    const longEstM = Number(((openInterestUsdM * def.oiShare * longBiasFactor) || 1.2).toFixed(2));
-    const longIntensity = Math.round(clamp(def.baseIntensity * longBiasFactor, 18, 99));
+  if (openInterestUsdM > 0) {
+    for (const def of tierDefs) {
+      // Downside Long Liquidation band strictly below markPrice
+      const rawLongLevel = Math.min(markPrice * (1 - def.pctOffset * 0.55), anchorBlend * (1 - def.pctOffset));
+      const longLevel = roundSmart(rawLongLevel, markPrice);
+      const longEstM = Number((openInterestUsdM * def.oiShare * longBiasFactor).toFixed(2));
+      const longIntensity = Math.round(clamp(def.baseIntensity * longBiasFactor, 18, 99));
 
-    clusters.push({
-      id: `LIQ-LONG-${def.tier}`,
-      side: 'LONG_LIQ',
-      leverageTier: def.tier,
-      source: 'LEVERAGE_BAND',
-      priceLevel: longLevel,
-      bandLow: roundSmart(longLevel - Math.max(bandHalfAtr, longLevel * 0.0018), markPrice),
-      bandHigh: roundSmart(Math.min(markPrice * 0.9985, longLevel + Math.max(bandHalfAtr, longLevel * 0.0018)), markPrice),
-      distancePct: computeDistancePct(longLevel, markPrice),
-      estimatedUsdM: longEstM,
-      intensityScore: longIntensity,
-    });
+      clusters.push({
+        id: `LIQ-LONG-${def.tier}`,
+        side: 'LONG_LIQ',
+        leverageTier: def.tier,
+        source: 'LEVERAGE_BAND',
+        priceLevel: longLevel,
+        bandLow: roundSmart(longLevel - Math.max(bandHalfAtr, longLevel * 0.0018), markPrice),
+        bandHigh: roundSmart(Math.min(markPrice * 0.9985, longLevel + Math.max(bandHalfAtr, longLevel * 0.0018)), markPrice),
+        distancePct: computeDistancePct(longLevel, markPrice),
+        estimatedUsdM: longEstM,
+        intensityScore: longIntensity,
+      });
 
-    // Upside Short Liquidation band strictly above markPrice
-    const rawShortLevel = Math.max(markPrice * (1 + def.pctOffset * 0.55), anchorBlend * (1 + def.pctOffset));
-    const shortLevel = roundSmart(rawShortLevel, markPrice);
-    const shortEstM = Number(((openInterestUsdM * def.oiShare * shortBiasFactor) || 1.2).toFixed(2));
-    const shortIntensity = Math.round(clamp(def.baseIntensity * shortBiasFactor, 18, 99));
+      // Upside Short Liquidation band strictly above markPrice
+      const rawShortLevel = Math.max(markPrice * (1 + def.pctOffset * 0.55), anchorBlend * (1 + def.pctOffset));
+      const shortLevel = roundSmart(rawShortLevel, markPrice);
+      const shortEstM = Number((openInterestUsdM * def.oiShare * shortBiasFactor).toFixed(2));
+      const shortIntensity = Math.round(clamp(def.baseIntensity * shortBiasFactor, 18, 99));
 
-    clusters.push({
-      id: `LIQ-SHORT-${def.tier}`,
-      side: 'SHORT_LIQ',
-      leverageTier: def.tier,
-      source: 'LEVERAGE_BAND',
-      priceLevel: shortLevel,
-      bandLow: roundSmart(Math.max(markPrice * 1.0015, shortLevel - Math.max(bandHalfAtr, shortLevel * 0.0018)), markPrice),
-      bandHigh: roundSmart(shortLevel + Math.max(bandHalfAtr, shortLevel * 0.0018), markPrice),
-      distancePct: computeDistancePct(shortLevel, markPrice),
-      estimatedUsdM: shortEstM,
-      intensityScore: shortIntensity,
-    });
+      clusters.push({
+        id: `LIQ-SHORT-${def.tier}`,
+        side: 'SHORT_LIQ',
+        leverageTier: def.tier,
+        source: 'LEVERAGE_BAND',
+        priceLevel: shortLevel,
+        bandLow: roundSmart(Math.max(markPrice * 1.0015, shortLevel - Math.max(bandHalfAtr, shortLevel * 0.0018)), markPrice),
+        bandHigh: roundSmart(shortLevel + Math.max(bandHalfAtr, shortLevel * 0.0018), markPrice),
+        distancePct: computeDistancePct(shortLevel, markPrice),
+        estimatedUsdM: shortEstM,
+        intensityScore: shortIntensity,
+      });
+    }
   }
 
   // 2. Structural Swing High / Swing Low Liquidity Pools over last 48 bars
   const swingLookback = candles.slice(-48, -1);
   if (swingLookback.length >= 6) {
+    const volRefM =
+      openInterestUsdM > 0
+        ? openInterestUsdM * 0.095
+        : vol24hUsd > 0
+          ? (vol24hUsd / 1_000_000) * 0.015
+          : 0;
     const belowSwings = swingLookback
       .filter((c) => c.low < markPrice * 0.996 && c.low > markPrice * 0.85)
       .sort((a, b) => b.volume - a.volume || a.low - b.low);
@@ -160,7 +203,7 @@ export function computeLiquidationRadar(params: {
         bandLow: roundSmart(lvl - atr * 0.2, markPrice),
         bandHigh: roundSmart(Math.min(markPrice * 0.9985, lvl + atr * 0.16), markPrice),
         distancePct: computeDistancePct(lvl, markPrice),
-        estimatedUsdM: Number(Math.max(1.5, openInterestUsdM * 0.095 * longBiasFactor).toFixed(2)),
+        estimatedUsdM: Number((volRefM * longBiasFactor).toFixed(2)),
         intensityScore: Math.round(clamp(82 * longBiasFactor, 30, 98)),
       });
     }
@@ -180,7 +223,7 @@ export function computeLiquidationRadar(params: {
         bandLow: roundSmart(Math.max(markPrice * 1.0015, lvl - atr * 0.16), markPrice),
         bandHigh: roundSmart(lvl + atr * 0.2, markPrice),
         distancePct: computeDistancePct(lvl, markPrice),
-        estimatedUsdM: Number(Math.max(1.5, openInterestUsdM * 0.095 * shortBiasFactor).toFixed(2)),
+        estimatedUsdM: Number((volRefM * shortBiasFactor).toFixed(2)),
         intensityScore: Math.round(clamp(82 * shortBiasFactor, 30, 98)),
       });
     }
@@ -248,13 +291,13 @@ export function computeLiquidationRadar(params: {
   const nearestLongLiqPrice = primaryLongPool?.priceLevel ?? null;
   const nearestShortLiqPrice = primaryShortPool?.priceLevel ?? null;
 
-  // Compute Stop-Hunt Risk Score (0-100) based on ATR proximity + crowding
-  const longDistAtr = primaryLongPool ? (markPrice - primaryLongPool.priceLevel) / atr : 3.0;
-  const shortDistAtr = primaryShortPool ? (primaryShortPool.priceLevel - markPrice) / atr : 3.0;
+  // Compute Stop-Hunt Risk Score (0-100) based on ATR proximity + crowding when pools exist
+  const longDistAtr = primaryLongPool ? (markPrice - primaryLongPool.priceLevel) / atr : 4.0;
+  const shortDistAtr = primaryShortPool ? (primaryShortPool.priceLevel - markPrice) / atr : 4.0;
   const minDistAtr = Math.min(longDistAtr, shortDistAtr);
-  const proximityScore = clamp((2.6 - minDistAtr) * 28, 12, 68);
-  const crowdingBoost = fundingCrowdBias === 'BALANCED' ? 8 : 22;
-  const stopHuntRiskScore = Math.round(clamp(proximityScore + crowdingBoost, 10, 96));
+  const proximityScore = clusters.length > 0 ? clamp((2.6 - minDistAtr) * 28, 8, 68) : 0;
+  const crowdingBoost = clusters.length > 0 ? (fundingCrowdBias === 'BALANCED' ? 4 : 22) : 0;
+  const stopHuntRiskScore = clusters.length > 0 ? Math.round(clamp(proximityScore + crowdingBoost, 5, 96)) : 0;
 
   const longMaxIntensity = longPools.reduce((m, c) => Math.max(m, c.intensityScore), 0);
   const shortMaxIntensity = shortPools.reduce((m, c) => Math.max(m, c.intensityScore), 0);

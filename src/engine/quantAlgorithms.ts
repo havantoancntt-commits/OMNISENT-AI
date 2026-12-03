@@ -56,10 +56,43 @@ function computeGarmanKlassBarVariances(candles: Candle[]): number[] {
   return variances;
 }
 
+function inferBarsPerYear(candles: Candle[]): number {
+  const deltas: number[] = [];
+  for (let i = 1; i < candles.length; i++) {
+    const dt = candles[i].timestamp - candles[i - 1].timestamp;
+    if (Number.isFinite(dt) && dt >= 60_000 && dt <= 7 * 86_400_000) {
+      deltas.push(dt);
+    }
+  }
+  if (deltas.length === 0) return 24 * 365;
+  deltas.sort((a, b) => a - b);
+  const medianMs = deltas[Math.floor(deltas.length / 2)];
+  return clamp((365 * 24 * 3_600_000) / medianMs, 52, 525_600);
+}
+
+/**
+ * Normal CDF approximation (Abramowitz & Stegun 7.1.26, error < 1.5e-7)
+ * used for volatility-standardized Bulk Volume Classification (BVC).
+ */
+function standardNormalCdf(z: number): number {
+  const x = clamp(z, -6, 6);
+  const sign = x < 0 ? -1 : 1;
+  const absX = Math.abs(x) / Math.SQRT2;
+  const t = 1 / (1 + 0.3275911 * absX);
+  const y =
+    1 -
+    (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t +
+      0.254829592) *
+      t) *
+      Math.exp(-absX * absX);
+  return 0.5 * (1 + sign * y);
+}
+
 /**
  * 1. Garman-Klass Range-Based Realized Volatility Estimator
  * Compares short-horizon (10 bars) realized vol against baseline (40 bars) to detect
  * quiet volatility compression vs breakout expansion vs extreme tail shock.
+ * Dynamically infers bar interval from candle timestamps for accurate annualization.
  */
 export function computeGarmanKlassVolatility(
   candles: Candle[],
@@ -68,9 +101,9 @@ export function computeGarmanKlassVolatility(
 ): GarmanKlassVolResult {
   if (candles.length < 6) {
     return {
-      shortVolPct: 0.5,
-      baselineVolPct: 0.5,
-      annualizedVolPct: 46.8,
+      shortVolPct: 0,
+      baselineVolPct: 0,
+      annualizedVolPct: 0,
       expansionRatio: 1,
       volRegime: 'NORMAL',
     };
@@ -89,8 +122,8 @@ export function computeGarmanKlassVolatility(
   const expansionRatio = Number(clamp(shortVolBar / baseVolBar, 0.25, 4.0).toFixed(2));
   const shortVolPct = Number((shortVolBar * 100).toFixed(3));
   const baselineVolPct = Number((baseVolBar * 100).toFixed(3));
-  // 1H bar annualization factor sqrt(24 * 365) = 93.59487
-  const annualizedVolPct = Number(clamp(shortVolBar * 93.59487 * 100, 1, 950).toFixed(1));
+  const annualFactor = Math.sqrt(inferBarsPerYear(candles));
+  const annualizedVolPct = Number(clamp(shortVolBar * annualFactor * 100, 0, 950).toFixed(1));
 
   let volRegime: GarmanKlassVolRegime = 'NORMAL';
   if (expansionRatio >= 1.85 || shortVolPct >= 4.5) {
@@ -112,8 +145,8 @@ export function computeGarmanKlassVolatility(
 
 /**
  * 2. Adaptive 2-State Constant-Velocity Kalman Filter over log-price [level, velocity]^T
- * Measurement noise R_t adapts dynamically via Garman-Klass intrabar variance so wicks
- * are attenuated while sustained velocity shifts update trend drift cleanly.
+ * Measurement noise R_t adapts dynamically via Garman-Klass intrabar variance and Huber
+ * outlier-variance gating so single-bar flash wicks are damped while sustained velocity shifts hold cleanly.
  */
 export function computeAdaptiveKalmanFilter(
   candles: Candle[],
@@ -165,12 +198,18 @@ export function computeAdaptiveKalmanFilter(
     const predP11 = fp11 + q11;
 
     // Adaptive measurement variance R_t from intrabar Garman-Klass range variance
-    const obsVar = clamp(gkVars[i] * 1.15, baseVar * 0.35, baseVar * 6.0);
+    const baseObsVar = clamp(gkVars[i] * 1.15, baseVar * 0.35, baseVar * 6.0);
     const y = Math.log(valid[i].close);
     const innovation = y - predX0;
+    const prelimS = Math.max(1e-10, predP00 + baseObsVar);
+    const prelimZ = innovation / Math.sqrt(prelimS);
+
+    // Huber-type outlier inflation dampens isolated wick spikes (> 2 sigma) from distorting trend velocity
+    const huberExcess = Math.max(0, Math.abs(prelimZ) - 2.0);
+    const obsVar = baseObsVar * (1 + huberExcess * huberExcess);
     const S = Math.max(1e-10, predP00 + obsVar);
 
-    lastInnovationZ = innovation / Math.sqrt(S);
+    lastInnovationZ = prelimZ;
 
     // Kalman gain K = P_{t|t-1} H^T / S where H = [1, 0]
     const k0 = predP00 / S;
@@ -214,32 +253,54 @@ export function computeAdaptiveKalmanFilter(
 }
 
 /**
- * 3. VPIN (Volume-Synchronized Probability of Informed Trading) via Bulk Volume Classification
- *    + L2 Weighted Micro-Price Skew & Book Depth Slope Ratio.
+ * 3. VPIN (Volume-Synchronized Probability of Informed Trading) via volatility-standardized
+ *    Bulk Volume Classification (Easley-Lopez de Prado-O'Hara) + Authentic L2 Weighted Micro-Price.
  */
 export function computeVpinAndMicroPrice(
   candles: Candle[],
   orderBook?: OrderBookSnapshot | null,
   ticker?: MarketTicker | null,
 ): VpinMicroPriceResult {
-  const recent = candles.slice(-36).filter((c) => Number.isFinite(c.volume) && c.volume > 0);
+  const recent = candles.slice(-36).filter((c) => Number.isFinite(c.volume) && c.volume > 0 && c.close > 0);
   const targetBuckets = 12;
 
-  let vpinScore = 0.25;
+  let vpinScore = 0;
   let bucketCount = 0;
 
   const totalVolume = recent.reduce((sum, c) => sum + c.volume, 0);
   if (recent.length >= 6 && totalVolume > 0) {
+    // Estimate bar return std dev for volatility-standardized BVC
+    const barChanges: number[] = [];
+    for (let i = 0; i < recent.length; i++) {
+      const c = recent[i];
+      if (c.open > 0) {
+        barChanges.push(Math.log(c.close / c.open));
+      }
+      if (i > 0 && recent[i - 1].close > 0) {
+        barChanges.push(Math.log(c.close / recent[i - 1].close));
+      }
+    }
+    const meanSq =
+      barChanges.length > 0
+        ? barChanges.reduce((s, r) => s + r * r, 0) / barChanges.length
+        : 1e-6;
+    const sigmaRet = Math.max(0.001, Math.sqrt(meanSq));
+
     const bucketSize = totalVolume / targetBuckets;
     let curFill = 0;
     let curBuy = 0;
     let curSell = 0;
     const imbalances: number[] = [];
 
-    for (const c of recent) {
+    for (let i = 0; i < recent.length; i++) {
+      const c = recent[i];
+      const ocRet = c.open > 0 ? Math.log(c.close / c.open) : 0;
+      const ccRet = i > 0 && recent[i - 1].close > 0 ? Math.log(c.close / recent[i - 1].close) : ocRet;
+      const bvcProb = standardNormalCdf((0.6 * ocRet + 0.4 * ccRet) / sigmaRet);
+
       const range = c.high - c.low;
-      const rawLoc = range > 1e-12 ? (2 * (c.close - c.low)) / range - 1 : 0;
-      const buyProb = clamp(0.5 + 0.46 * rawLoc, 0.04, 0.96);
+      const rangeLocProb = range > 1e-12 ? clamp((c.close - c.low) / range, 0.04, 0.96) : 0.5;
+      const buyProb = clamp(0.65 * bvcProb + 0.35 * rangeLocProb, 0.03, 0.97);
 
       let remVol = c.volume;
       while (remVol > 1e-9 && imbalances.length < targetBuckets) {
@@ -267,43 +328,60 @@ export function computeVpinAndMicroPrice(
   }
 
   let toxicityRegime: VpinToxicityRegime = 'CLEAN_FLOW';
-  if (vpinScore >= 0.68) {
+  if (bucketCount > 0 && vpinScore >= 0.68) {
     toxicityRegime = 'TOXIC_FLOW';
-  } else if (vpinScore >= 0.45) {
+  } else if (bucketCount > 0 && vpinScore >= 0.45) {
     toxicityRegime = 'ELEVATED';
   }
 
   // L2 Weighted Micro-Price = (P_ask * Q_bid + P_bid * Q_ask) / (Q_bid + Q_ask)
+  // Computed strictly from real positive top-of-book depth; never fabricates Q_bid = 1 / Q_ask = 1.
   const bestBid = orderBook?.bids?.[0];
   const bestAsk = orderBook?.asks?.[0];
   const fallbackPx = ticker?.lastPrice ?? candles[candles.length - 1]?.close ?? 0;
-  const pBid = bestBid?.price ?? (ticker?.bidPrice && ticker.bidPrice > 0 ? ticker.bidPrice : fallbackPx);
-  const pAsk = bestAsk?.price ?? (ticker?.askPrice && ticker.askPrice > 0 ? ticker.askPrice : fallbackPx);
-  const qBid = bestBid?.quantity ?? 1;
-  const qAsk = bestAsk?.quantity ?? 1;
+  const hasRealL2Top =
+    Boolean(
+      orderBook &&
+        orderBook.dataStatus !== 'UNAVAILABLE' &&
+        bestBid &&
+        bestAsk &&
+        bestBid.price > 0 &&
+        bestAsk.price >= bestBid.price &&
+        bestBid.quantity > 0 &&
+        bestAsk.quantity > 0,
+    );
+
+  const pBid = hasRealL2Top
+    ? bestBid!.price
+    : ticker?.bidPrice && ticker.bidPrice > 0
+      ? ticker.bidPrice
+      : fallbackPx;
+  const pAsk = hasRealL2Top
+    ? bestAsk!.price
+    : ticker?.askPrice && ticker.askPrice >= pBid
+      ? ticker.askPrice
+      : fallbackPx;
 
   const midPrice = pBid > 0 && pAsk > 0 ? (pBid + pAsk) / 2 : fallbackPx;
-  const totalTopQty = qBid + qAsk;
-  const rawMicroPrice =
-    totalTopQty > 0 && pBid > 0 && pAsk > 0
-      ? (pAsk * qBid + pBid * qAsk) / totalTopQty
-      : midPrice;
+  const rawMicroPrice = hasRealL2Top
+    ? (pAsk * bestBid!.quantity + pBid * bestAsk!.quantity) / (bestBid!.quantity + bestAsk!.quantity)
+    : midPrice;
   const microPrice = roundPrice(rawMicroPrice, fallbackPx);
   const microPriceSkewBps =
-    midPrice > 0
+    hasRealL2Top && midPrice > 0
       ? Number(clamp(((rawMicroPrice - midPrice) / midPrice) * 10_000, -150, 150).toFixed(2))
       : 0;
 
-  const top3BidNotional = (orderBook?.bids ?? [])
-    .slice(0, 3)
-    .reduce((sum, lvl) => sum + lvl.price * lvl.quantity, 0);
-  const top3AskNotional = (orderBook?.asks ?? [])
-    .slice(0, 3)
-    .reduce((sum, lvl) => sum + lvl.price * lvl.quantity, 0);
+  const top3BidNotional = hasRealL2Top
+    ? (orderBook?.bids ?? []).slice(0, 3).reduce((sum, lvl) => sum + lvl.price * lvl.quantity, 0)
+    : 0;
+  const top3AskNotional = hasRealL2Top
+    ? (orderBook?.asks ?? []).slice(0, 3).reduce((sum, lvl) => sum + lvl.price * lvl.quantity, 0)
+    : 0;
   const bookDepthSlopeRatio =
     top3BidNotional > 0 && top3AskNotional > 0
       ? Number(clamp(top3BidNotional / top3AskNotional, 0.1, 10).toFixed(2))
-      : 1;
+      : 0;
 
   return {
     vpinScore,

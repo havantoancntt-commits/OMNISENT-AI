@@ -2,6 +2,17 @@ import crypto from 'node:crypto';
 import type express from 'express';
 import type http from 'node:http';
 import { isPersistentVaultKeyConfigured, isStrictProductionRuntime } from './cryptoVault.ts';
+import {
+  clearAllAuthSessionRecords,
+  deleteAuthSessionRecord,
+  getAuthSessionRecord,
+  saveAuthSessionRecord,
+} from './db.ts';
+import {
+  deleteDistributedSession,
+  getDistributedSession,
+  putDistributedSession,
+} from './dbAdapter.ts';
 
 export type Role =
   | 'PUBLIC_READ'
@@ -108,6 +119,8 @@ export function issueInMemorySessionToken(actor: string, role: Role): {
     actor,
     expiresAtMs,
   });
+  saveAuthSessionRecord({ tokenHash, actor, role, expiresAtMs });
+  void putDistributedSession(tokenHash, { role, actor, expiresAtMs });
   // Prune expired sessions
   if (activeSessions.size > 500) {
     const now = Date.now();
@@ -125,11 +138,16 @@ export function issueInMemorySessionToken(actor: string, role: Role): {
 
 export function revokeInMemorySessionToken(token: string): boolean {
   if (!token) return false;
-  return activeSessions.delete(sha256Hex(token));
+  const hash = sha256Hex(token);
+  const memDeleted = activeSessions.delete(hash);
+  const dbDeleted = deleteAuthSessionRecord(hash);
+  void deleteDistributedSession(hash);
+  return memDeleted || dbDeleted;
 }
 
 export function clearAllInMemorySessions(): void {
   activeSessions.clear();
+  clearAllAuthSessionRecords();
 }
 
 export function getConfiguredEnvTokens(): Array<{ token: string; role: Role; actor: string }> {
@@ -164,6 +182,108 @@ export function extractBearerOrAdminToken(headers: http.IncomingHttpHeaders): st
   return bearerToken || headerToken;
 }
 
+function normalizeRole(roleRaw: string): Role {
+  if (
+    roleRaw === 'TRADER' ||
+    roleRaw === 'RISK_OFFICER' ||
+    roleRaw === 'EXCHANGE_ADMIN' ||
+    roleRaw === 'SYSTEM_ADMIN'
+  ) {
+    return roleRaw;
+  }
+  return 'TRADER';
+}
+
+export function verifySuppliedToken(supplied: string): AuthContext {
+  const clean = supplied.trim();
+  if (!clean) {
+    return {
+      authenticated: false,
+      role: 'PUBLIC_READ',
+      actor: 'ANONYMOUS',
+      method: 'NONE',
+    };
+  }
+
+  for (const entry of getConfiguredEnvTokens()) {
+    if (timingSafeTokenEqual(entry.token, clean)) {
+      return {
+        authenticated: true,
+        role: entry.role,
+        actor: entry.actor,
+        method: 'ENV_TOKEN',
+      };
+    }
+  }
+
+  const hash = sha256Hex(clean);
+  const memSess = activeSessions.get(hash);
+  if (memSess && memSess.expiresAtMs > Date.now()) {
+    return {
+      authenticated: true,
+      role: memSess.role,
+      actor: memSess.actor,
+      method: 'SESSION_TOKEN',
+    };
+  }
+
+  const dbSess = getAuthSessionRecord(hash);
+  if (dbSess && dbSess.expiresAtMs > Date.now()) {
+    const role = normalizeRole(dbSess.role);
+    activeSessions.set(hash, {
+      tokenHash: hash,
+      role,
+      actor: dbSess.actor,
+      expiresAtMs: dbSess.expiresAtMs,
+    });
+    return {
+      authenticated: true,
+      role,
+      actor: dbSess.actor,
+      method: 'SESSION_TOKEN',
+    };
+  }
+
+  return {
+    authenticated: false,
+    role: 'PUBLIC_READ',
+    actor: 'ANONYMOUS',
+    method: 'NONE',
+  };
+}
+
+export async function verifySuppliedTokenDistributed(supplied: string): Promise<AuthContext> {
+  const local = verifySuppliedToken(supplied);
+  if (local.authenticated) return local;
+  const clean = supplied.trim();
+  if (!clean) return local;
+
+  const hash = sha256Hex(clean);
+  const remoteSess = await getDistributedSession(hash);
+  if (remoteSess && remoteSess.expiresAtMs > Date.now()) {
+    const role = normalizeRole(remoteSess.role);
+    activeSessions.set(hash, {
+      tokenHash: hash,
+      role,
+      actor: remoteSess.actor,
+      expiresAtMs: remoteSess.expiresAtMs,
+    });
+    saveAuthSessionRecord({
+      tokenHash: hash,
+      actor: remoteSess.actor,
+      role,
+      expiresAtMs: remoteSess.expiresAtMs,
+    });
+    return {
+      authenticated: true,
+      role,
+      actor: remoteSess.actor,
+      method: 'SESSION_TOKEN',
+    };
+  }
+  return local;
+}
+
 export function resolveAuthFromHeaders(
   headers: http.IncomingHttpHeaders,
   hasClaimedCredentialFn?: () => boolean,
@@ -171,31 +291,7 @@ export function resolveAuthFromHeaders(
   const supplied = extractBearerOrAdminToken(headers);
 
   if (supplied) {
-    for (const entry of getConfiguredEnvTokens()) {
-      if (timingSafeTokenEqual(entry.token, supplied)) {
-        return {
-          authenticated: true,
-          role: entry.role,
-          actor: entry.actor,
-          method: 'ENV_TOKEN',
-        };
-      }
-    }
-    const sess = activeSessions.get(sha256Hex(supplied));
-    if (sess && sess.expiresAtMs > Date.now()) {
-      return {
-        authenticated: true,
-        role: sess.role,
-        actor: sess.actor,
-        method: 'SESSION_TOKEN',
-      };
-    }
-    return {
-      authenticated: false,
-      role: 'PUBLIC_READ',
-      actor: 'ANONYMOUS',
-      method: 'NONE',
-    };
+    return verifySuppliedToken(supplied);
   }
 
   if (!isAuthEnforced(hasClaimedCredentialFn)) {
@@ -569,6 +665,26 @@ export function createRateLimiter(options: {
 
 // --- Safe Global Error Handler ---
 
+export function logStructuredEvent(
+  level: 'INFO' | 'WARN' | 'ERROR',
+  event: string,
+  fields: Record<string, unknown> = {},
+): void {
+  const safeFields: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(fields)) {
+    safeFields[k] = typeof v === 'string' ? redactSecrets(v) : v;
+  }
+  const line = JSON.stringify({
+    ts: new Date().toISOString(),
+    level,
+    event,
+    ...safeFields,
+  });
+  if (level === 'ERROR') console.error(line);
+  else if (level === 'WARN') console.warn(line);
+  else if (process.env.OMNISENT_JSON_LOGS === '1') console.info(line);
+}
+
 export function globalErrorMiddleware(): express.ErrorRequestHandler {
   return (err, req, res, _next) => {
     const requestId = (req as AuthenticatedRequest).requestId;
@@ -580,7 +696,12 @@ export function globalErrorMiddleware(): express.ErrorRequestHandler {
       return;
     }
     const rawMsg = err instanceof Error ? err.message : String(err ?? 'Unknown error');
-    console.error(`[HTTP ERROR] ${req.method} ${req.path} [${requestId ?? '-'}]: ${redactSecrets(rawMsg)}`);
+    logStructuredEvent('ERROR', 'HTTP_UNHANDLED_ERROR', {
+      method: req.method,
+      path: req.path,
+      requestId: requestId ?? null,
+      message: rawMsg,
+    });
     if (!res.headersSent) {
       res.status(500).json({
         error: 'Lỗi hệ thống nội bộ — vui lòng thử lại.',

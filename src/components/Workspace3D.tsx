@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
@@ -12,6 +12,7 @@ import {
   Eye,
   Layers,
   Maximize2,
+  MessageCircle,
   MessageSquare,
   Pause,
   Play,
@@ -30,6 +31,13 @@ import type {
   TradingSignal,
 } from '../engine/types';
 import { CompanyDossierModal } from './CompanyProfileBoard';
+import {
+  buildLiveWorkDialogues,
+  resolveBubbleScreenPlacements,
+  type AgentDialogueBubble,
+  type LiveWorkDialogueFrame,
+  type ProjectedAnchor,
+} from './trading3d/agentDialogue';
 import { buildTradingRoomEnvironment, type RoomScreens } from './trading3d/roomBuilder';
 import {
   buildRobotTradingStaff,
@@ -62,7 +70,7 @@ const CAMERA_TARGETS: Record<
   CameraPreset,
   { pos: [number, number, number]; target: [number, number, number]; labelKey: TranslationKey }
 > = {
-  ROOM_WIDE: { pos: [0, 5.8, 12.2], target: [0, 1.35, -0.6], labelKey: 'room.cam.ROOM_WIDE' },
+  ROOM_WIDE: { pos: [0, 5.35, 12.3], target: [0, 1.55, -0.6], labelKey: 'room.cam.ROOM_WIDE' },
   DEBATE_TABLE: { pos: [0, 3.6, 7.6], target: [0, 1.1, 0], labelKey: 'room.cam.DEBATE_TABLE' },
   ORDERBOOK: { pos: [10.6, 4.4, 8.2], target: [0, 0.8, 0], labelKey: 'room.cam.ORDERBOOK' },
   RISK_ENFORCER: { pos: [-5.8, 3.1, 6.8], target: [1.6, 0.9, 1.8], labelKey: 'room.cam.RISK_ENFORCER' },
@@ -78,6 +86,11 @@ const _color = new THREE.Color();
 const _p0 = new THREE.Vector3();
 const _p1 = new THREE.Vector3();
 const _p2 = new THREE.Vector3();
+const _s0 = new THREE.Vector3();
+const _s1 = new THREE.Vector3();
+const _s2 = new THREE.Vector3();
+const _projVec3 = new THREE.Vector3();
+const _projAnchors: ProjectedAnchor[] = [];
 
 function detectSoftwareGl(): boolean {
   try {
@@ -94,7 +107,7 @@ function detectSoftwareGl(): boolean {
   }
 }
 
-function getPhaseColorHex(phase?: DebateTurn['phase']): number {
+function getPhaseColorHex(phase?: string): number {
   switch (phase) {
     case 'PROPOSE':
       return 0x22d3ee;
@@ -105,7 +118,11 @@ function getPhaseColorHex(phase?: DebateTurn['phase']): number {
     case 'VETO':
       return 0xf43f5e;
     case 'VERDICT':
+    case 'RISK':
       return 0x10b981;
+    case 'EXEC':
+      return 0x34d399;
+    case 'SYNC':
     default:
       return 0x38bdf8;
   }
@@ -140,8 +157,10 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
   );
   const [showOrderBook3D, setShowOrderBook3D] = useState(true);
   const [showDebateBeams, setShowDebateBeams] = useState(true);
+  const [showSpeechBubbles, setShowSpeechBubbles] = useState(true);
   const [debatePlaying, setDebatePlaying] = useState(true);
   const [activeTurnIdx, setActiveTurnIdx] = useState(0);
+  const [liveTickIdx, setLiveTickIdx] = useState(0);
   const [inspectedAgentId, setInspectedAgentId] = useState<string | null>(
     agents[0]?.id ?? null,
   );
@@ -171,8 +190,71 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
     return () => window.clearInterval(id);
   }, [debatePlaying, debateRounds.length]);
 
+  // Continuously rotate live peer-to-peer Crypto Quant work communication threads every 3.8s
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      setLiveTickIdx((prev) => prev + 1);
+    }, 3800);
+    return () => window.clearInterval(id);
+  }, []);
+
   const activeTurn: DebateTurn | null =
     debateRounds.length > 0 ? debateRounds[activeTurnIdx % debateRounds.length] : null;
+
+  const effectiveOpenPosCount = openPositionsCount ?? (portfolio.usedMarginUsd > 0 ? 1 : 0);
+
+  // Synthesize live, real-data Crypto Quant conversations across agents
+  const liveDialogue: LiveWorkDialogueFrame = useMemo(
+    () =>
+      buildLiveWorkDialogues({
+        agents,
+        ticker: selectedTicker,
+        orderBook,
+        portfolio,
+        signal: latestSignal,
+        activeTurn,
+        tradingMode,
+        openPositionsCount: effectiveOpenPosCount,
+        tickIndex: liveTickIdx,
+        locale,
+        maxBubbles: compact ? 2 : 3,
+      }),
+    [
+      agents,
+      selectedTicker,
+      orderBook,
+      portfolio,
+      latestSignal,
+      activeTurn,
+      tradingMode,
+      effectiveOpenPosCount,
+      liveTickIdx,
+      locale,
+      compact,
+    ],
+  );
+
+  const activeBubblesByAgent = useMemo(() => {
+    const map: Record<string, AgentDialogueBubble> = {};
+    for (const b of liveDialogue.bubbles) {
+      map[b.agentId] = b;
+    }
+    return map;
+  }, [liveDialogue]);
+
+  const visibleBubbles = useMemo(() => {
+    if (!showSpeechBubbles || webglUnavailable) return [];
+    if (focusedAgentId) {
+      return liveDialogue.bubbles.filter((b) => b.agentId === focusedAgentId);
+    }
+    return liveDialogue.bubbles;
+  }, [showSpeechBubbles, webglUnavailable, focusedAgentId, liveDialogue]);
+
+  // DOM element refs for zero-React-rerender 60fps speech bubble positioning
+  const bubbleCardRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const bubbleTailRefs = useRef<Record<string, HTMLSpanElement | null>>({});
+  const syncBubblesRef = useRef<(() => void) | null>(null);
 
   // Refs synced from React props so WebGL canvas never tears down on telemetry ticks
   const agentsRef = useRef(agents);
@@ -189,15 +271,24 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
   signalRef.current = latestSignal;
   const activeTurnRef = useRef(activeTurn);
   activeTurnRef.current = activeTurn;
-  const openPositionsCountRef = useRef(
-    openPositionsCount ?? (portfolio.usedMarginUsd > 0 ? 1 : 0),
-  );
-  openPositionsCountRef.current =
-    openPositionsCount ?? (portfolio.usedMarginUsd > 0 ? 1 : 0);
+  const liveDialogueRef = useRef(liveDialogue);
+  liveDialogueRef.current = liveDialogue;
+  const activeBubblesByAgentRef = useRef(activeBubblesByAgent);
+  activeBubblesByAgentRef.current = activeBubblesByAgent;
+  const visibleBubblesRef = useRef(visibleBubbles);
+  visibleBubblesRef.current = visibleBubbles;
+  const openPositionsCountRef = useRef(effectiveOpenPosCount);
+  openPositionsCountRef.current = effectiveOpenPosCount;
   const showObRef = useRef(showOrderBook3D);
   showObRef.current = showOrderBook3D;
   const showBeamsRef = useRef(showDebateBeams);
   showBeamsRef.current = showDebateBeams;
+  const showBubblesRef = useRef(showSpeechBubbles);
+  showBubblesRef.current = showSpeechBubbles;
+  const dockOpenRef = useRef(dockOpen);
+  dockOpenRef.current = dockOpen;
+  const compactRef = useRef(compact);
+  compactRef.current = compact;
   const onSelectAgentRef = useRef(onSelectAgent);
   onSelectAgentRef.current = onSelectAgent;
   const localeRef = useRef<Locale>(locale);
@@ -224,13 +315,20 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
     activeTurnIdx,
     activeTurn?.step,
     activeTurn?.speakerId,
+    liveTickIdx,
+    liveDialogue.headline,
     tradingMode,
     portfolio.totalEquityUsd,
     portfolio.unrealizedPnlUsd,
     portfolio.totalClosedTrades,
-    openPositionsCount,
+    effectiveOpenPosCount,
     agentStateFingerprint,
   ]);
+
+  // Immediately re-project speech bubbles whenever active bubbles or dock layout changes
+  useEffect(() => {
+    syncBubblesRef.current?.();
+  }, [visibleBubbles, dockOpen, compact, focusedAgentId]);
 
   const robotRigsRef = useRef<Map<string, RobotRig>>(new Map());
 
@@ -291,7 +389,7 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.15;
     renderer.setPixelRatio(
-      isSoftwareGl ? 1 : isMobileViewport ? 1 : Math.min(window.devicePixelRatio, 1.5),
+      isSoftwareGl ? 1 : isMobileViewport ? 1 : Math.min(window.devicePixelRatio, compact ? 1.25 : 1.5),
     );
     renderer.shadowMap.enabled = !isLowPowerMode;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -307,7 +405,7 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0x060a11);
-    scene.fog = new THREE.FogExp2(0x060a11, 0.022);
+    scene.fog = new THREE.FogExp2(0x060a11, 0.02);
 
     const pmremGenerator = new THREE.PMREMGenerator(renderer);
     scene.environment = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
@@ -328,10 +426,10 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
     });
 
     // Three-point warm/cool institutional lighting rig
-    const hemiLight = new THREE.HemisphereLight(0x7dd3fc, 0x0f172a, 0.9);
+    const hemiLight = new THREE.HemisphereLight(0x7dd3fc, 0x0f172a, 0.92);
     scene.add(hemiLight);
 
-    const keyLight = new THREE.DirectionalLight(0xfff1e0, 2.1);
+    const keyLight = new THREE.DirectionalLight(0xfff1e0, 2.15);
     keyLight.position.set(8, 13, 9);
     if (!isLowPowerMode) {
       keyLight.castShadow = true;
@@ -344,11 +442,11 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
     }
     scene.add(keyLight);
 
-    const rimLight = new THREE.DirectionalLight(0x06b6d4, 1.35);
+    const rimLight = new THREE.DirectionalLight(0x06b6d4, 1.4);
     rimLight.position.set(-9, 6, -8);
     scene.add(rimLight);
 
-    // Build Institutional 3D Trading Room + Panoramic Wall Holo-Screens
+    // Build Institutional Crypto Quant 3D Trading Room + Panoramic Wall Holo-Screens
     const maxAniso = renderer.capabilities.getMaxAnisotropy();
     const room = buildTradingRoomEnvironment(scene, maxAniso);
     const screens: RoomScreens = room.screens;
@@ -356,7 +454,12 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
     // Build Composite Articulated 3D Robot Trading Staff + Individual Live Workstation Monitors
     let robotRigs = new Map<string, RobotRig>();
     let interactables: THREE.Object3D[] = [room.companyBoardProxy];
-    let updateRobotScreensFn: ((agents: AgentState[], ctxData: Parameters<ReturnType<typeof buildRobotTradingStaff>['updateScreens']>[1]) => void) | null = null;
+    let updateRobotScreensFn:
+      | ((
+          agents: AgentState[],
+          ctxData: Parameters<ReturnType<typeof buildRobotTradingStaff>['updateScreens']>[1],
+        ) => void)
+      | null = null;
     let disposeRobotsFn: (() => void) | null = null;
     const ensureRobotsBuilt = () => {
       if (robotRigs.size === 0 && agentsRef.current.length > 0) {
@@ -383,7 +486,7 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
     obInstanced.frustumCulled = false;
     scene.add(obInstanced);
 
-    // --- 3D Debate Beam Arc + Traveling Logic Pulses between debating robots ---
+    // --- Primary 3D Inter-Agent Comms / Debate Beam Arc + Traveling Logic Pulses ---
     const arcSegments = 24;
     const arcPoints: THREE.Vector3[] = Array.from(
       { length: arcSegments + 1 },
@@ -393,7 +496,7 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
     const arcMat = new THREE.LineBasicMaterial({
       color: 0x22d3ee,
       transparent: true,
-      opacity: 0.85,
+      opacity: 0.88,
     });
     const debateArcLine = new THREE.Line(arcGeo, arcMat);
     debateArcLine.frustumCulled = false;
@@ -405,6 +508,111 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
     const pulseInstanced = new THREE.InstancedMesh(pulseGeo, pulseMat, pulseCount);
     pulseInstanced.frustumCulled = false;
     scene.add(pulseInstanced);
+
+    // --- Secondary Peer Synchronization Arc + Packets ---
+    const secArcPoints: THREE.Vector3[] = Array.from(
+      { length: arcSegments + 1 },
+      () => new THREE.Vector3(),
+    );
+    const secArcGeo = new THREE.BufferGeometry().setFromPoints(secArcPoints);
+    const secArcMat = new THREE.LineBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.42,
+    });
+    const secondaryArcLine = new THREE.Line(secArcGeo, secArcMat);
+    secondaryArcLine.frustumCulled = false;
+    scene.add(secondaryArcLine);
+
+    const secPulseCount = 5;
+    const secPulseGeo = new THREE.SphereGeometry(0.055, 6, 6);
+    const secPulseMat = new THREE.MeshBasicMaterial({ color: 0x10b981 });
+    const secPulseInstanced = new THREE.InstancedMesh(secPulseGeo, secPulseMat, secPulseCount);
+    secPulseInstanced.frustumCulled = false;
+    scene.add(secPulseInstanced);
+
+    // Project active conversing robot head positions to crisp HTML Speech Bubbles
+    const updateSpeechBubbleDom = () => {
+      if (!showBubblesRef.current || !container) return;
+      const bubbles = visibleBubblesRef.current;
+      if (bubbles.length === 0) return;
+
+      const viewW = container.clientWidth;
+      const viewH = container.clientHeight;
+      if (viewW <= 0 || viewH <= 0) return;
+
+      camera.updateMatrixWorld();
+      _projAnchors.length = 0;
+
+      for (let i = 0; i < bubbles.length; i++) {
+        const b = bubbles[i];
+        const rig = robotRigs.get(b.agentId);
+        if (!rig) continue;
+        _projVec3.set(
+          rig.group.position.x,
+          rig.group.position.y + rig.headCrownLocalY * rig.scale,
+          rig.group.position.z,
+        );
+        _projVec3.project(camera);
+
+        const sx = ((_projVec3.x + 1) * 0.5) * viewW;
+        const sy = (-(_projVec3.y - 1) * 0.5) * viewH;
+        _projAnchors.push({
+          agentId: b.agentId,
+          x: sx,
+          y: sy,
+          ndcZ: _projVec3.z,
+          priority: b.priority,
+          visible: _projVec3.z >= -1 && _projVec3.z <= 1,
+        });
+      }
+
+      const isCompact = compactRef.current || viewW < 640;
+      const boxW = isCompact
+        ? viewW < 420
+          ? Math.min(196, Math.max(170, Math.round(viewW * 0.48)))
+          : Math.min(204, Math.max(164, Math.round(viewW * 0.42)))
+        : Math.min(244, Math.max(200, Math.round(viewW * 0.22)));
+      const boxH = isCompact ? 70 : 76;
+      const bottomSafe = isCompact
+        ? dockOpenRef.current
+          ? 195
+          : 58
+        : dockOpenRef.current
+          ? 248
+          : 68;
+
+      const placements = resolveBubbleScreenPlacements(_projAnchors, viewW, viewH, {
+        boxWidth: boxW,
+        boxHeight: boxH,
+        topSafe: 54,
+        bottomSafe,
+        sidePad: 10,
+      });
+
+      for (let i = 0; i < bubbles.length; i++) {
+        const b = bubbles[i];
+        const el = bubbleCardRefs.current[b.agentId];
+        if (!el) continue;
+        const p = placements.get(b.agentId);
+        if (!p || !p.visible) {
+          el.style.opacity = '0';
+          el.style.pointerEvents = 'none';
+          el.style.transform = 'translate3d(-9999px, -9999px, 0)';
+          continue;
+        }
+        el.style.width = `${p.boxWidth}px`;
+        el.style.transform = `translate3d(${p.boxLeft}px, ${p.boxTop}px, 0)`;
+        el.style.opacity = '1';
+        el.style.pointerEvents = 'auto';
+
+        const tailEl = bubbleTailRefs.current[b.agentId];
+        if (tailEl) {
+          tailEl.style.transform = `translate3d(${p.tailOffsetX - 5}px, 0, 0) rotate(45deg)`;
+        }
+      }
+    };
+    syncBubblesRef.current = updateSpeechBubbleDom;
 
     // Raycasting setup (Layer 1 simplified proxies)
     const raycaster = new THREE.Raycaster();
@@ -450,6 +658,7 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h);
+      updateSpeechBubbleDom();
     });
     ro.observe(container);
 
@@ -505,7 +714,7 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
 
       ensureRobotsBuilt();
 
-      // Redraw wall screens only when state/debate turn/locale changes
+      // Redraw wall screens only when telemetry / dialogue / locale changes
       if (screensDirtyRef.current) {
         screensDirtyRef.current = false;
         screens.drawScreens({
@@ -513,12 +722,13 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
           orderBook: orderBookRef.current,
           signal: signalRef.current,
           activeTurn: activeTurnRef.current,
+          liveDialogue: liveDialogueRef.current,
           tradingMode: tradingModeRef.current,
           locale: localeRef.current,
         });
       }
 
-      // Redraw individual robot workstation screens selectively (only changed signatures)
+      // Redraw individual robot workstation screens selectively
       if (robotScreensDirtyRef.current && updateRobotScreensFn) {
         robotScreensDirtyRef.current = false;
         updateRobotScreensFn(agentsRef.current, {
@@ -527,6 +737,7 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
           portfolio: portfolioRef.current,
           signal: signalRef.current,
           activeTurn: activeTurnRef.current,
+          activeBubblesByAgent: activeBubblesByAgentRef.current,
           tradingMode: tradingModeRef.current,
           openPositionsCount: openPositionsCountRef.current,
           locale: localeRef.current,
@@ -550,7 +761,7 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
       }
       controls.update();
 
-      // Rotate Master AI Hologram above Conference Table
+      // Rotate Master AI Hologram & Quantum Chandelier above Conference Table
       const isEmergency = tradingModeRef.current === 'EMERGENCY_STOP';
       const spinMult = isEmergency ? 0.15 : 1.0;
       room.masterCrystal.rotation.y += dt * 0.65 * spinMult;
@@ -558,6 +769,8 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
       room.gimbalOuter.rotation.y += dt * 0.35 * spinMult;
       room.gimbalOuter.rotation.x += dt * 0.18 * spinMult;
       room.gimbalInner.rotation.z -= dt * 0.45 * spinMult;
+      room.orbitalRing.rotation.z += dt * 0.55 * spinMult;
+      room.chandelierOuter.rotation.z -= dt * 0.06 * spinMult;
 
       // Update Risk Shield Color
       const dd = portfolioRef.current.currentDrawdownPct;
@@ -604,20 +817,32 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
       room.holoBars.instanceMatrix.needsUpdate = true;
       if (room.holoBars.instanceColor) room.holoBars.instanceColor.needsUpdate = true;
 
-      // Animate Articulated Robot Trading Staff & Debate Choreography
+      // Animate Articulated Robot Trading Staff & Active Inter-Agent Collaboration
       const turn = activeTurnRef.current;
-      const speakerRig = turn ? robotRigs.get(turn.speakerId) : undefined;
-      const targetRig = turn ? robotRigs.get(turn.targetId) : undefined;
+      const dlg = liveDialogueRef.current;
+      const primarySpeakerId = turn ? turn.speakerId : dlg.primaryPair[0];
+      const primaryTargetId = turn ? turn.targetId : dlg.primaryPair[1];
+      const secondarySpeakerId = dlg.secondaryPair?.[0] ?? null;
+      const secondaryPartnerId = dlg.secondaryPair?.[1] ?? null;
+
+      const speakerRig = robotRigs.get(primarySpeakerId);
+      const targetRig = robotRigs.get(primaryTargetId);
+      const secSpeakerRig = secondarySpeakerId ? robotRigs.get(secondarySpeakerId) : undefined;
+      const secTargetRig = secondaryPartnerId ? robotRigs.get(secondaryPartnerId) : undefined;
+
+      const activePhase = turn ? turn.phase : dlg.bubbles[0]?.phase ?? 'SYNC';
+      const phaseHex = getPhaseColorHex(activePhase);
 
       for (const ag of agentsRef.current) {
         const rig = robotRigs.get(ag.id);
         if (!rig) continue;
 
-        const isSpeaker = Boolean(turn && ag.id === turn.speakerId);
-        const isTarget = Boolean(turn && ag.id === turn.targetId);
+        const isSpeaker = ag.id === primarySpeakerId;
+        const isTarget = ag.id === primaryTargetId;
+        const isPeerActive = ag.id === secondarySpeakerId || ag.id === secondaryPartnerId;
         const roleHex = getAgentRoleColor(ag.category, ag.status);
 
-        // Turn head smoothly toward partner during debate, else face table center
+        // Turn head smoothly toward conversing partner!
         let desiredHeadYaw = 0;
         if (isSpeaker && targetRig) {
           const toTargetYaw = Math.atan2(
@@ -631,8 +856,14 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
             speakerRig.seatPos.z - rig.seatPos.z,
           );
           desiredHeadYaw = normalizeAngleDelta(toSpeakerYaw - rig.baseYaw);
+        } else if (ag.id === secondarySpeakerId && secTargetRig) {
+          const toPeerYaw = Math.atan2(
+            secTargetRig.seatPos.x - rig.seatPos.x,
+            secTargetRig.seatPos.z - rig.seatPos.z,
+          );
+          desiredHeadYaw = normalizeAngleDelta(toPeerYaw - rig.baseYaw);
         } else if (ag.enabled && ag.status === 'ONLINE') {
-          desiredHeadYaw = Math.sin(elapsed * 0.7 + rig.baseYaw) * 0.14;
+          desiredHeadYaw = Math.sin(elapsed * 0.75 + rig.baseYaw) * 0.16;
         }
         rig.headPivot.rotation.y = THREE.MathUtils.damp(
           rig.headPivot.rotation.y,
@@ -641,12 +872,14 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
           dt,
         );
 
-        // Speaker raises gesturing arm & leans slightly forward; others rest calmly
+        // Speaker raises gesturing arm dynamically while conversing
         const desiredArmX = isSpeaker
-          ? -1.15 + Math.sin(elapsed * 5.2) * 0.16
+          ? -1.08 + Math.sin(elapsed * 5.0) * 0.16
           : isTarget
-            ? -0.45
-            : 0;
+            ? -0.45 + Math.sin(elapsed * 2.4) * 0.06
+            : isPeerActive
+              ? -0.32
+              : 0;
         rig.armPivot.rotation.x = THREE.MathUtils.damp(
           rig.armPivot.rotation.x,
           desiredArmX,
@@ -654,7 +887,7 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
           dt,
         );
 
-        const liftY = isSpeaker ? 0.08 + Math.sin(elapsed * 3.0) * 0.025 : 0;
+        const liftY = isSpeaker ? 0.08 + Math.sin(elapsed * 3.0) * 0.025 : isPeerActive ? 0.03 : 0;
         rig.group.position.y = THREE.MathUtils.damp(
           rig.group.position.y,
           rig.seatPos.y + liftY,
@@ -662,8 +895,7 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
           dt,
         );
 
-        // Highlight active speaker & target visors/torsos
-        const phaseHex = getPhaseColorHex(turn?.phase);
+        // Highlight active conversing visors, torsos & floor rings
         if (isSpeaker) {
           rig.torsoMat.color.setHex(phaseHex);
           rig.torsoMat.emissive.setHex(phaseHex);
@@ -672,14 +904,14 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
           rig.deskScreenMat.color.setHex(phaseHex);
           rig.haloMat.color.setHex(phaseHex);
           rig.haloMat.opacity = 1.0;
-        } else if (isTarget) {
+        } else if (isTarget || isPeerActive) {
           rig.torsoMat.color.setHex(roleHex);
           rig.torsoMat.emissive.setHex(phaseHex);
-          rig.torsoMat.emissiveIntensity = 0.55;
+          rig.torsoMat.emissiveIntensity = isTarget ? 0.55 : 0.42;
           rig.visorMat.color.setHex(phaseHex);
           rig.deskScreenMat.color.setHex(phaseHex);
           rig.haloMat.color.setHex(phaseHex);
-          rig.haloMat.opacity = 0.85;
+          rig.haloMat.opacity = isTarget ? 0.88 : 0.76;
         } else {
           rig.torsoMat.color.setHex(roleHex);
           rig.torsoMat.emissive.setHex(roleHex);
@@ -691,57 +923,100 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
         }
       }
 
-      // 3D Debate Beam Arc + Animated Pulses across the War-Room Table
-      const showDebateBeam = Boolean(showBeamsRef.current && !isEmergency && speakerRig && targetRig);
-      debateArcLine.visible = showDebateBeam;
-      pulseInstanced.visible = showDebateBeam;
+      // Primary 3D Comms Beam Arc + Animated Packets between Speaker & Partner
+      const showPrimaryBeam = Boolean(showBeamsRef.current && !isEmergency && speakerRig && targetRig);
+      debateArcLine.visible = showPrimaryBeam;
+      pulseInstanced.visible = showPrimaryBeam;
 
-      if (showDebateBeam && speakerRig && targetRig) {
-        const beamHex = getPhaseColorHex(turn?.phase);
-        arcMat.color.setHex(beamHex);
-        pulseMat.color.setHex(beamHex);
+      if (showPrimaryBeam && speakerRig && targetRig) {
+        arcMat.color.setHex(phaseHex);
+        pulseMat.color.setHex(phaseHex);
 
         _p0.set(speakerRig.seatPos.x, speakerRig.seatPos.y + 1.15, speakerRig.seatPos.z);
         _p2.set(targetRig.seatPos.x, targetRig.seatPos.y + 1.15, targetRig.seatPos.z);
         _p1.set(
           (_p0.x + _p2.x) * 0.5,
-          Math.max(_p0.y, _p2.y) + 1.35,
+          Math.max(_p0.y, _p2.y) + 1.32,
           (_p0.z + _p2.z) * 0.5,
         );
 
         const posAttr = arcGeo.getAttribute('position') as THREE.BufferAttribute;
         for (let i = 0; i <= arcSegments; i++) {
-          const t = i / arcSegments;
-          const inv = 1 - t;
-          const x = inv * inv * _p0.x + 2 * inv * t * _p1.x + t * t * _p2.x;
-          const y = inv * inv * _p0.y + 2 * inv * t * _p1.y + t * t * _p2.y;
-          const z = inv * inv * _p0.z + 2 * inv * t * _p1.z + t * t * _p2.z;
-          posAttr.setXYZ(i, x, y, z);
+          const tNorm = i / arcSegments;
+          const inv = 1 - tNorm;
+          posAttr.setXYZ(
+            i,
+            inv * inv * _p0.x + 2 * inv * tNorm * _p1.x + tNorm * tNorm * _p2.x,
+            inv * inv * _p0.y + 2 * inv * tNorm * _p1.y + tNorm * tNorm * _p2.y,
+            inv * inv * _p0.z + 2 * inv * tNorm * _p1.z + tNorm * tNorm * _p2.z,
+          );
         }
         posAttr.needsUpdate = true;
 
         for (let i = 0; i < pulseCount; i++) {
-          const t = (elapsed * 0.85 + i / pulseCount) % 1;
-          const inv = 1 - t;
+          const tNorm = (elapsed * 0.85 + i / pulseCount) % 1;
+          const inv = 1 - tNorm;
           _vec3.set(
-            inv * inv * _p0.x + 2 * inv * t * _p1.x + t * t * _p2.x,
-            inv * inv * _p0.y + 2 * inv * t * _p1.y + t * t * _p2.y,
-            inv * inv * _p0.z + 2 * inv * t * _p1.z + t * t * _p2.z,
+            inv * inv * _p0.x + 2 * inv * tNorm * _p1.x + tNorm * tNorm * _p2.x,
+            inv * inv * _p0.y + 2 * inv * tNorm * _p1.y + tNorm * tNorm * _p2.y,
+            inv * inv * _p0.z + 2 * inv * tNorm * _p1.z + tNorm * tNorm * _p2.z,
           );
           _dummy.position.copy(_vec3);
-          _dummy.scale.setScalar(0.85 + Math.sin(t * Math.PI) * 0.45);
+          _dummy.scale.setScalar(0.85 + Math.sin(tNorm * Math.PI) * 0.45);
           _dummy.updateMatrix();
           pulseInstanced.setMatrixAt(i, _dummy.matrix);
         }
         pulseInstanced.instanceMatrix.needsUpdate = true;
       }
 
+      // Secondary Peer Synchronization Arc
+      const showSecondaryBeam = Boolean(
+        showBeamsRef.current && !isEmergency && secSpeakerRig && secTargetRig,
+      );
+      secondaryArcLine.visible = showSecondaryBeam;
+      secPulseInstanced.visible = showSecondaryBeam;
+
+      if (showSecondaryBeam && secSpeakerRig && secTargetRig) {
+        _s0.set(secSpeakerRig.seatPos.x, secSpeakerRig.seatPos.y + 1.05, secSpeakerRig.seatPos.z);
+        _s2.set(secTargetRig.seatPos.x, secTargetRig.seatPos.y + 1.05, secTargetRig.seatPos.z);
+        _s1.set(
+          (_s0.x + _s2.x) * 0.5,
+          Math.max(_s0.y, _s2.y) + 0.95,
+          (_s0.z + _s2.z) * 0.5,
+        );
+
+        const secPosAttr = secArcGeo.getAttribute('position') as THREE.BufferAttribute;
+        for (let i = 0; i <= arcSegments; i++) {
+          const tNorm = i / arcSegments;
+          const inv = 1 - tNorm;
+          secPosAttr.setXYZ(
+            i,
+            inv * inv * _s0.x + 2 * inv * tNorm * _s1.x + tNorm * tNorm * _s2.x,
+            inv * inv * _s0.y + 2 * inv * tNorm * _s1.y + tNorm * tNorm * _s2.y,
+            inv * inv * _s0.z + 2 * inv * tNorm * _s1.z + tNorm * tNorm * _s2.z,
+          );
+        }
+        secPosAttr.needsUpdate = true;
+
+        for (let i = 0; i < secPulseCount; i++) {
+          const tNorm = (elapsed * 0.65 + i / secPulseCount) % 1;
+          const inv = 1 - tNorm;
+          _vec3.set(
+            inv * inv * _s0.x + 2 * inv * tNorm * _s1.x + tNorm * tNorm * _s2.x,
+            inv * inv * _s0.y + 2 * inv * tNorm * _s1.y + tNorm * tNorm * _s2.y,
+            inv * inv * _s0.z + 2 * inv * tNorm * _s1.z + tNorm * tNorm * _s2.z,
+          );
+          _dummy.position.copy(_vec3);
+          _dummy.scale.setScalar(0.8 + Math.sin(tNorm * Math.PI) * 0.35);
+          _dummy.updateMatrix();
+          secPulseInstanced.setMatrixAt(i, _dummy.matrix);
+        }
+        secPulseInstanced.instanceMatrix.needsUpdate = true;
+      }
+
       // Update 3D Order Book Depth Towers flanking the room wings
       obInstanced.visible = showObRef.current;
       if (showObRef.current) {
-        const book = orderBookRef.current;
-        const bids = book?.bids ?? [];
-        const asks = book?.asks ?? [];
         const maxUsd = Math.max(
           1,
           ...bids.map((b) => b.totalUsd),
@@ -771,6 +1046,9 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
         if (obInstanced.instanceColor) obInstanced.instanceColor.needsUpdate = true;
       }
 
+      // Project floating inter-agent speech bubbles right above robot heads at 60fps
+      updateSpeechBubbleDom();
+
       renderer.render(scene, camera);
       if (isSoftwareGl) afterDraw(tick);
       else frameId = requestAnimationFrame(tick);
@@ -780,13 +1058,25 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
 
     return () => {
       disposed = true;
+      syncBubblesRef.current = null;
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
       ro.disconnect();
       renderer.domElement.removeEventListener('pointerdown', handlePointerDown);
       renderer.domElement.removeEventListener('pointerup', handlePointerUp);
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
+      obGeo.dispose();
+      obMat.dispose();
+      arcGeo.dispose();
+      arcMat.dispose();
+      pulseGeo.dispose();
+      pulseMat.dispose();
+      secArcGeo.dispose();
+      secArcMat.dispose();
+      secPulseGeo.dispose();
+      secPulseMat.dispose();
       screens.dispose();
+      room.disposeGeometryAndMaterials();
       disposeRobotsFn?.();
       robotRigsRef.current = new Map();
       controls.dispose();
@@ -806,8 +1096,9 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
         portfolio,
         signal: latestSignal,
         activeTurn,
+        activeBubblesByAgent,
         tradingMode,
-        openPositionsCount: openPositionsCount ?? (portfolio.usedMarginUsd > 0 ? 1 : 0),
+        openPositionsCount: effectiveOpenPosCount,
         locale,
       })
     : null;
@@ -840,10 +1131,14 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
     }
   };
 
+  const primaryBubble = liveDialogue.bubbles[0];
+
   return (
     <div
       className={`relative w-full overflow-hidden rounded-xl border border-slate-800/90 bg-[#060A11] ${
-        compact ? 'h-[340px] sm:h-[410px]' : 'h-[calc(100vh-140px)] min-h-[520px]'
+        compact
+          ? 'h-[360px] sm:h-[430px]'
+          : 'h-[calc(100vh-235px)] min-h-[450px] sm:h-[calc(100vh-140px)] sm:min-h-[540px]'
       }`}
       data-testid="workspace-3d-container"
     >
@@ -862,7 +1157,58 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
         <div ref={mountRef} className="h-full w-full touch-none" />
       )}
 
-      {/* Top-Left Context Strip & Focused Return Control (Zero Mobile Overlap) */}
+      {/* Floating 3D-Projected Inter-Agent Work Speech Bubbles ("Bóng bóng giao tiếp") */}
+      {showSpeechBubbles && !webglUnavailable && visibleBubbles.length > 0 && (
+        <div
+          className="pointer-events-none absolute inset-0 z-[6] overflow-hidden"
+          data-testid="speech-bubble-layer"
+        >
+          {visibleBubbles.map((b) => (
+            <button
+              key={b.id}
+              type="button"
+              ref={(el) => {
+                bubbleCardRefs.current[b.agentId] = el;
+              }}
+              onClick={() => {
+                focusRobotById(b.agentId);
+                const found = agents.find((a) => a.id === b.agentId);
+                if (found) onSelectAgent?.(found);
+              }}
+              data-testid={`speech-bubble-${b.agentId}`}
+              style={{
+                transform: 'translate3d(-9999px, -9999px, 0)',
+                opacity: 0,
+                borderColor: `${b.accentCss}66`,
+              }}
+              className="group pointer-events-auto absolute top-0 left-0 rounded-xl border bg-[#07101E]/95 px-2.5 py-1.5 text-left shadow-[0_10px_28px_rgba(2,6,23,0.88)] transition-[opacity,border-color] duration-150 hover:border-cyan-300/80"
+            >
+              <div className="flex items-center justify-between gap-2 text-[10px] font-mono leading-none">
+                <span className="truncate font-semibold" style={{ color: b.accentCss }}>
+                  {b.shortTag} → {b.partnerTag}
+                </span>
+                <span className="shrink-0 text-slate-400">{b.phase}</span>
+              </div>
+              <p className="mt-0.5 line-clamp-2 text-[11px] font-medium leading-[1.28] text-slate-100">
+                {b.message}
+              </p>
+              <div className="mt-0.5 flex items-center justify-between gap-1.5 text-[10px] font-mono tabular-nums text-cyan-300">
+                <span className="truncate">{b.metricText}</span>
+              </div>
+              <span
+                ref={(el) => {
+                  bubbleTailRefs.current[b.agentId] = el;
+                }}
+                aria-hidden="true"
+                style={{ borderColor: `${b.accentCss}66` }}
+                className="pointer-events-none absolute -bottom-[6px] left-0 h-2.5 w-2.5 border-r border-b bg-[#07101E]"
+              />
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* Top-Left Context Strip & Focused Return Control */}
       <div
         className={`absolute top-3 left-3 z-10 flex items-center gap-2 ${
           (compact && onExpandFull) || (!compact && onRunDebate)
@@ -944,7 +1290,7 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
 
       {/* Collapsible Bottom Control & Robot Debate Dock (Zero Viewport Occlusion) */}
       <div className="absolute bottom-3 left-1/2 z-10 w-[min(940px,calc(100%-24px))] -translate-x-1/2">
-        <div className="mb-1.5 flex justify-center">
+        <div className="mb-1.5 flex justify-center gap-2">
           <button
             type="button"
             onClick={() => setDockOpen((v) => !v)}
@@ -965,8 +1311,8 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
         </div>
 
         {dockOpen && (
-          <div className="max-h-[230px] space-y-2 overflow-y-auto rounded-xl border border-slate-800 bg-[#0B111D]/95 p-2.5 shadow-2xl sm:max-h-none sm:space-y-2.5 sm:p-3">
-            {/* Row 1: Camera Presets & 3D Layers (single horizontal scroll strip on mobile) */}
+          <div className="max-h-[235px] space-y-2 overflow-y-auto rounded-xl border border-slate-800 bg-[#0B111D]/95 p-2.5 shadow-2xl sm:max-h-none sm:space-y-2.5 sm:p-3">
+            {/* Row 1: Camera Presets & 3D Layers */}
             <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 md:flex-wrap md:justify-between md:overflow-visible md:pb-0">
               <div className="flex shrink-0 items-center gap-1.5">
                 {(Object.keys(CAMERA_TARGETS) as CameraPreset[]).map((key) => (
@@ -994,6 +1340,19 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
               </div>
 
               <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setShowSpeechBubbles((v) => !v)}
+                  aria-label={t('room.btn.bubblesAria')}
+                  className={`flex min-h-[34px] shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium whitespace-nowrap ${
+                    showSpeechBubbles
+                      ? 'border-sky-500/40 bg-sky-500/15 text-sky-300'
+                      : 'border-slate-800 bg-slate-900 text-slate-400'
+                  }`}
+                >
+                  <MessageCircle className="h-3.5 w-3.5" />
+                  <span>{t('room.btn.bubbles')}</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => setShowOrderBook3D((v) => !v)}
@@ -1030,7 +1389,7 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
               </div>
             </div>
 
-            {/* Row 2: Live Adversarial Robot Debate Transcript & Final Precision Signal */}
+            {/* Row 2: Live Adversarial Debate OR Live Peer Inter-Agent Work Thread */}
             <div className="rounded-lg border border-slate-800/90 bg-[#070B12] p-2.5">
               {activeTurn ? (
                 <div className="space-y-1.5">
@@ -1119,10 +1478,24 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
                 </div>
               ) : (
                 <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                  <p className="text-xs text-slate-400">
-                    {t('room.debate.idlePrefix')}{' '}
-                    <strong className="text-cyan-300">RUN</strong> {t('room.debate.idleSuffix')}
-                  </p>
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+                      <span className="font-semibold text-cyan-300">{t('room.comms.liveLabel')}</span>
+                      <span className="text-slate-600" aria-hidden="true">·</span>
+                      <span className="text-slate-200">{liveDialogue.headline}</span>
+                      {primaryBubble && (
+                        <>
+                          <span className="text-slate-600" aria-hidden="true">·</span>
+                          <span className="tabular-nums text-emerald-300">{primaryBubble.metricText}</span>
+                        </>
+                      )}
+                    </div>
+                    <p className="truncate text-xs text-slate-300">
+                      {primaryBubble
+                        ? primaryBubble.message
+                        : `${t('room.debate.idlePrefix')} RUN ${t('room.debate.idleSuffix')}`}
+                    </p>
+                  </div>
                   {onRunDebate && (
                     <button
                       type="button"
@@ -1156,7 +1529,7 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
                     </span>
                     {inspectedWorkView && (
                       <>
-                        <span className="text-slate-600 hidden sm:inline" aria-hidden="true">·</span>
+                        <span className="hidden text-slate-600 sm:inline" aria-hidden="true">·</span>
                         <span className="hidden font-mono text-[11px] text-emerald-300 sm:inline">
                           {inspectedWorkView.metricLabel}: {inspectedWorkView.metricValue}
                         </span>
@@ -1164,7 +1537,9 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
                     )}
                   </div>
                   <p className="mt-0.5 truncate text-[11px] text-slate-300">
-                    {inspectedWorkView ? `${inspectedWorkView.headline} — ${inspectedWorkView.body}` : inspectedAgent.currentTask}
+                    {inspectedWorkView
+                      ? `${inspectedWorkView.headline} — ${inspectedWorkView.body}`
+                      : inspectedAgent.currentTask}
                   </p>
                 </div>
 

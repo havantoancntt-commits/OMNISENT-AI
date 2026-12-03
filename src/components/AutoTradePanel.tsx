@@ -153,6 +153,20 @@ export const AutoTradePanel: React.FC<AutoTradePanelProps> = ({
               >
                 {badgeStateLabel}
               </span>
+              {status.schedulerState && (
+                <span
+                  data-testid="auto-scheduler-state"
+                  className={`rounded-md border px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                    status.schedulerState === 'SCHEDULER_FAILED' || status.schedulerState === 'WORKER_OFFLINE'
+                      ? 'border-rose-500/40 bg-rose-500/10 text-rose-300'
+                      : status.schedulerState === 'SCHEDULER_ACTIVE' || status.schedulerState === 'WORKER_HEALTHY'
+                        ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                        : 'border-slate-700 bg-slate-900 text-slate-400'
+                  }`}
+                >
+                  {status.schedulerState}
+                </span>
+              )}
               {status.pendingProposals.length > 0 && (
                 <span className="rounded-md border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-amber-300">
                   {t('auto.kpi.pendingCount', { count: status.pendingProposals.length })}
@@ -457,7 +471,7 @@ export const AutoTradePanel: React.FC<AutoTradePanelProps> = ({
             </label>
             <input
               type="number"
-              min={55}
+              min={64}
               max={95}
               step={1}
               value={draft.minConfluenceScore}
@@ -471,7 +485,7 @@ export const AutoTradePanel: React.FC<AutoTradePanelProps> = ({
             <label className="block text-[11px] text-slate-400">{t('auto.param.minEv')}</label>
             <input
               type="number"
-              min={0.05}
+              min={0.1}
               max={2.5}
               step={0.05}
               value={draft.minExpectedValueR}
@@ -487,7 +501,7 @@ export const AutoTradePanel: React.FC<AutoTradePanelProps> = ({
             </label>
             <input
               type="number"
-              min={45}
+              min={51}
               max={85}
               step={1}
               value={Math.round(draft.minWinProbability * 100)}
@@ -789,13 +803,11 @@ export const AutoTradePanel: React.FC<AutoTradePanelProps> = ({
                       <span className="font-semibold text-slate-100">
                         {act.symbol} · {act.side}
                       </span>
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex items-center gap-2">
                         {act.tier && (
                           <span
-                            className={`rounded border px-1.5 py-0.5 text-[10px] ${
-                              act.tier === 'CORE_9_GATE'
-                                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
-                                : 'border-cyan-500/40 bg-cyan-500/10 text-cyan-300'
+                            className={`font-mono text-[10px] font-medium ${
+                              act.tier === 'CORE_9_GATE' ? 'text-emerald-400' : 'text-cyan-400'
                             }`}
                           >
                             {act.tier === 'CORE_9_GATE' ? t('auto.tier.core') : t('auto.tier.tactical')}

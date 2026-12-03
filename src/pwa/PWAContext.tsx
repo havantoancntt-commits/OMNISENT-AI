@@ -414,8 +414,55 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, []);
 
   useEffect(() => {
-    initPWABootstrapListeners();
-    setSnap({ ...bootstrapState });
+    let idleHandle: number | null = null;
+    let delayHandle: number | null = null;
+
+    const runDeferredPwaInit = () => {
+      initPWABootstrapListeners();
+      setSnap({ ...bootstrapState });
+
+      // Verify live Web App Manifest compliance
+      fetch('/manifest.webmanifest', { cache: 'no-store' })
+        .then(async (res) => {
+          if (!res.ok) {
+            setManifestAudit({
+              checked: true,
+              valid: false,
+              has192: false,
+              has512: false,
+              hasMaskable: false,
+              shortcutCount: 0,
+              display: null,
+              issues: [`HTTP_${res.status}`],
+            });
+            return;
+          }
+          const json = await res.json();
+          setManifestAudit(validateManifestPayload(json));
+        })
+        .catch(() => {
+          setManifestAudit({
+            checked: true,
+            valid: false,
+            has192: false,
+            has512: false,
+            hasMaskable: false,
+            shortcutCount: 0,
+            display: null,
+            issues: ['FETCH_FAILED'],
+          });
+        });
+    };
+
+    const winWithIdle = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof winWithIdle.requestIdleCallback === 'function') {
+      idleHandle = winWithIdle.requestIdleCallback(runDeferredPwaInit, { timeout: 600 });
+    } else {
+      delayHandle = window.setTimeout(runDeferredPwaInit, 180);
+    }
 
     const onUpdate = () => setSnap({ ...bootstrapState });
     subscribers.add(onUpdate);
@@ -434,39 +481,13 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       mq.addEventListener?.('change', handleDisplayChange);
     }
 
-    // Verify live Web App Manifest compliance
-    fetch('/manifest.webmanifest', { cache: 'no-store' })
-      .then(async (res) => {
-        if (!res.ok) {
-          setManifestAudit({
-            checked: true,
-            valid: false,
-            has192: false,
-            has512: false,
-            hasMaskable: false,
-            shortcutCount: 0,
-            display: null,
-            issues: [`HTTP_${res.status}`],
-          });
-          return;
-        }
-        const json = await res.json();
-        setManifestAudit(validateManifestPayload(json));
-      })
-      .catch(() => {
-        setManifestAudit({
-          checked: true,
-          valid: false,
-          has192: false,
-          has512: false,
-          hasMaskable: false,
-          shortcutCount: 0,
-          display: null,
-          issues: ['FETCH_FAILED'],
-        });
-      });
-
     return () => {
+      if (idleHandle !== null && typeof winWithIdle.cancelIdleCallback === 'function') {
+        winWithIdle.cancelIdleCallback(idleHandle);
+      }
+      if (delayHandle !== null) {
+        window.clearTimeout(delayHandle);
+      }
       subscribers.delete(onUpdate);
       for (const mq of mediaQueries) {
         mq.removeEventListener?.('change', handleDisplayChange);

@@ -23,6 +23,7 @@ import {
   computeCrossVenueBasisBps,
   mergeLiveTickIntoCandles,
 } from '../engine/priceFeedGuard';
+import { computeSmartExecutionRoutePlan } from '../engine/institutionalAlphaV3';
 import { apiFetch } from '../lib/apiClient';
 import type {
   Candle,
@@ -36,11 +37,14 @@ import type {
   OrderSide,
   OrderType,
   PnlHistoryPoint,
+  PortfolioCorrelationGuard,
   PortfolioSummary,
   Position,
   QuantIntelligenceSnapshot,
   RiskCheckResult,
   RiskConfig,
+  SmartExecutionRoutePlan,
+  SmartOrderRouteMode,
   TechnicalIndicators,
   TradingMode,
   TradingSignal,
@@ -74,6 +78,7 @@ interface MarketScannerProps {
     portfolio?: PortfolioSummary;
     positions?: Position[];
     orders?: OrderRecord[];
+    correlationGuard?: PortfolioCorrelationGuard;
     ticker?: MarketTicker;
     pnlPoint?: PnlHistoryPoint | null;
     stateRevision?: number;
@@ -129,6 +134,8 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
   const [stopLoss, setStopLoss] = useState<string>('');
   const [takeProfit, setTakeProfit] = useState<string>('');
   const [leverage, setLeverage] = useState<number>(riskConfig.defaultLeverage);
+  const [executionRoute, setExecutionRoute] = useState<SmartOrderRouteMode>('SMART_SLICED');
+  const [smartExecutionPlan, setSmartExecutionPlan] = useState<SmartExecutionRoutePlan | null>(null);
   const [riskCheck, setRiskCheck] = useState<RiskCheckResult | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [orderFeedback, setOrderFeedback] = useState<{ ok: boolean; text: string } | null>(null);
@@ -172,6 +179,26 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
     () => (active ? computeCrossVenueBasisBps(tickers, active) : { medianRefPrice: 0, basisBps: 0, peerCount: 0 }),
     [tickers, active],
   );
+
+  const liveRoutePlanPreview = useMemo(() => {
+    if (!active || !(active.lastPrice > 0)) return null;
+    if (smartExecutionPlan && smartExecutionPlan.routeMode === executionRoute) {
+      return smartExecutionPlan;
+    }
+    return computeSmartExecutionRoutePlan({
+      orderRequest: {
+        symbol: active.symbol,
+        marketType: active.marketType,
+        side,
+        orderType,
+        entryPrice: orderType === 'MARKET' ? active.lastPrice : Number(entryPrice) || active.lastPrice,
+        quantity: riskCheck?.recommendedQuantity,
+      },
+      orderBook,
+      quantV2: quantIntel?.quantV2 ?? null,
+      requestedRoute: executionRoute,
+    });
+  }, [active, smartExecutionPlan, executionRoute, side, orderType, entryPrice, riskCheck?.recommendedQuantity, orderBook, quantIntel?.quantV2]);
 
   const matchedSignal =
     active && latestSignal && isSameTickerSelection(active, latestSignal)
@@ -375,16 +402,18 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
           stopLoss: sl,
           takeProfit: tp,
           leverage: active.marketType === 'SPOT' ? 1 : leverage,
+          executionRoute,
         }),
       })
         .then((r) => r.json())
         .then((d) => {
           if (d.riskCheck) setRiskCheck(d.riskCheck);
+          if (d.smartExecutionPlan) setSmartExecutionPlan(d.smartExecutionPlan);
         })
         .catch(() => {});
     }, 180);
     return () => clearTimeout(timer);
-  }, [active?.symbol, active?.marketType, active?.exchange, active?.lastPrice, side, orderType, entryPrice, stopLoss, takeProfit, leverage]);
+  }, [active?.symbol, active?.marketType, active?.exchange, active?.lastPrice, side, orderType, entryPrice, stopLoss, takeProfit, leverage, executionRoute]);
 
   const handleSubmitOrder = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -409,6 +438,7 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
           stopLoss: Number(stopLoss),
           takeProfit: Number(takeProfit),
           leverage: active.marketType === 'SPOT' ? 1 : leverage,
+          executionRoute,
           idempotencyKey,
         }),
       });
@@ -1133,6 +1163,70 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
                   </div>
                 </div>
               )}
+
+              {(quantIntel?.conformal || quantIntel?.crossExchangeRadar) && (
+                <div
+                  data-testid="alpha-v3-strip"
+                  className="mt-3 grid grid-cols-1 gap-3 border-t border-slate-800/70 pt-3 text-xs sm:grid-cols-2"
+                >
+                  {quantIntel.conformal && (
+                    <div>
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-slate-400">{t('alphaV3.conformalLabel')}</p>
+                        <span
+                          className={`font-mono text-[10px] font-semibold ${
+                            quantIntel.conformal.calibrationStatus === 'CONVERGED'
+                              ? 'text-emerald-400'
+                              : quantIntel.conformal.calibrationStatus === 'EXPANDING_BAND'
+                                ? 'text-amber-300'
+                                : 'text-slate-400'
+                          }`}
+                        >
+                          {t(`alphaV3.conformal.${quantIntel.conformal.calibrationStatus}`)}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 font-mono font-semibold tabular-nums text-slate-100">
+                        {quantIntel.conformal.calibratedWinProbPct.toFixed(1)}% [
+                        {quantIntel.conformal.lowerBoundPct.toFixed(1)}–
+                        {quantIntel.conformal.upperBoundPct.toFixed(1)}%]
+                      </p>
+                      <p className="mt-0.5 font-mono text-[10px] tabular-nums text-slate-400">
+                        {t('alphaV3.conformalScale', {
+                          scale: quantIntel.conformal.conformalLeverageScale.toFixed(2),
+                          band: (quantIntel.conformal.uncertaintyWidthPct / 2).toFixed(1),
+                        })}
+                      </p>
+                    </div>
+                  )}
+
+                  {quantIntel.crossExchangeRadar && (
+                    <div>
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-slate-400">{t('alphaV3.basisLabel')}</p>
+                        {quantIntel.crossExchangeRadar.singleVenueOutlier && (
+                          <span className="font-mono text-[10px] font-semibold text-rose-400">
+                            {t('alphaV3.outlierAlert')}
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-0.5 font-mono font-semibold tabular-nums text-cyan-300">
+                        {t('alphaV3.leadVenue', {
+                          venue: quantIntel.crossExchangeRadar.leadVenue,
+                          spread: quantIntel.crossExchangeRadar.leadLagSpreadBps.toFixed(1),
+                        })}
+                      </p>
+                      <p className="mt-0.5 font-mono text-[10px] tabular-nums text-slate-400">
+                        {quantIntel.crossExchangeRadar.spotPerpBasisBps !== null
+                          ? t('alphaV3.basisLine', {
+                              bps: `${quantIntel.crossExchangeRadar.spotPerpBasisBps >= 0 ? '+' : ''}${quantIntel.crossExchangeRadar.spotPerpBasisBps.toFixed(1)}`,
+                              ann: `${(quantIntel.crossExchangeRadar.annualizedBasisPct ?? 0) >= 0 ? '+' : ''}${(quantIntel.crossExchangeRadar.annualizedBasisPct ?? 0).toFixed(1)}`,
+                            })
+                          : `${quantIntel.crossExchangeRadar.venueCount} venues · Median ${formatAssetPrice(quantIntel.crossExchangeRadar.medianPrice)}`}
+                      </p>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {quantIntel?.liquidationRadar && (
@@ -1350,6 +1444,57 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
                     />
                   </div>
                 </div>
+
+                {/* VPIN-Aware Smart Execution Router Selector */}
+                {liveRoutePlanPreview && (
+                  <div
+                    data-testid="smart-execution-router"
+                    className="mt-3 rounded-lg border border-slate-800 bg-[#070B12] p-2.5 text-xs"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-medium text-slate-300">
+                        {t('alphaV3.routeLabel')}
+                      </span>
+                      <span
+                        className={`font-mono text-[10px] font-semibold ${
+                          liveRoutePlanPreview.vpinGuardState === 'PAUSED_TOXIC'
+                            ? 'text-rose-400'
+                            : liveRoutePlanPreview.vpinGuardState === 'THROTTLED'
+                              ? 'text-amber-300'
+                              : 'text-emerald-400'
+                        }`}
+                      >
+                        {t(`alphaV3.guard.${liveRoutePlanPreview.vpinGuardState}`)}
+                      </span>
+                    </div>
+                    <div className="mt-2 grid grid-cols-2 gap-1.5">
+                      {(['SMART_SLICED', 'DIRECT'] as const).map((mode) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          onClick={() => setExecutionRoute(mode)}
+                          data-testid={`route-btn-${mode}`}
+                          className={`min-h-[32px] rounded border px-2 text-[11px] font-medium transition-colors ${
+                            executionRoute === mode
+                              ? 'border-cyan-500/50 bg-cyan-500/15 text-cyan-200'
+                              : 'border-slate-800 bg-[#0E1522] text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          {t(`alphaV3.route.${mode}`)}
+                        </button>
+                      ))}
+                    </div>
+                    <p className="mt-1.5 font-mono text-[10.5px] tabular-nums text-slate-400">
+                      {executionRoute === 'SMART_SLICED'
+                        ? t('alphaV3.sliceSummary', {
+                            slices: liveRoutePlanPreview.sliceCount,
+                            micro: formatAssetPrice(liveRoutePlanPreview.microPrice).replace('$', ''),
+                            save: liveRoutePlanPreview.estimatedSavingsBps.toFixed(1),
+                          })
+                        : `Slippage ~${liveRoutePlanPreview.expectedSlippageBps.toFixed(1)} bps · VPIN ${(liveRoutePlanPreview.vpinScore * 100).toFixed(0)}%`}
+                    </p>
+                  </div>
+                )}
 
                 {/* Live Deterministic Risk Engine Pre-Flight Check */}
                 {riskCheck ? (

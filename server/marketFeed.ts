@@ -227,6 +227,10 @@ export class MarketFeedManager {
   private lastSuccessRefreshMs = 0;
   private refreshing = false;
   private refreshInFlight: Promise<void> | null = null;
+  private lastWsEventMeta = new Map<
+    string,
+    { eventTimeMs: number; localMs: number; lastPrice: number; bidPrice: number; askPrice: number }
+  >();
 
   constructor() {
     this.initEmptyUniverse();
@@ -357,7 +361,7 @@ export class MarketFeedManager {
     return dirty;
   }
 
-  private applyLiveQuoteTick(params: {
+  public applyLiveQuoteTick(params: {
     exchangeId: UniversePairConfig['exchangeId'];
     marketType?: MarketType;
     nativeSymbol: string;
@@ -411,6 +415,36 @@ export class MarketFeedManager {
         timestampMs: now,
       });
       if (!validation.valid) continue;
+
+      const metaKey = `${cfg.exchangeId}|${cfg.marketType}|${cfg.nativeSymbol}`;
+      const prevMeta = this.lastWsEventMeta.get(metaKey);
+      if (prevMeta) {
+        if (
+          params.eventTimeMs &&
+          params.eventTimeMs > 0 &&
+          prevMeta.eventTimeMs > 0 &&
+          params.eventTimeMs + 1500 < prevMeta.eventTimeMs
+        ) {
+          // Out-of-order stale frame behind already-processed exchange clock
+          continue;
+        }
+        if (
+          now - prevMeta.localMs < 80 &&
+          prevMeta.lastPrice === derivedLast &&
+          prevMeta.bidPrice === bid &&
+          prevMeta.askPrice === ask
+        ) {
+          // Sub-80ms identical duplicate tick
+          continue;
+        }
+      }
+      this.lastWsEventMeta.set(metaKey, {
+        eventTimeMs: params.eventTimeMs && params.eventTimeMs > 0 ? params.eventTimeMs : prevMeta?.eventTimeMs ?? 0,
+        localMs: now,
+        lastPrice: derivedLast,
+        bidPrice: bid,
+        askPrice: ask,
+      });
 
       const finalBid = bid > 0 ? bid : derivedLast;
       const finalAsk = ask >= finalBid ? ask : derivedLast;
@@ -1392,6 +1426,11 @@ export class MarketFeedManager {
       const isLeveragedJunkToken = (base: string) =>
         /(UP|DOWN|BULL|BEAR)$/.test(base) && base.length > 4;
 
+      const bnSpotLatency = bnSpotRes.latencyMs;
+      const bnFapiLatency = bnFapi24Res.latencyMs;
+      const bybitLatency = bybitLinearRes.latencyMs;
+      const okxLatency = Math.round((okxSpotRes.latencyMs + okxSwapRes.latencyMs) / 2);
+
       // 1) Binance FAPI Perpetual
       for (const q of bnFapi24Map.values()) {
         const parsed = parseBinancePair(q.symbol);
@@ -1401,8 +1440,9 @@ export class MarketFeedManager {
         if (!(last > 0 && vol >= 10_000)) continue;
         const bk = bnFapiBookMap.get(q.symbol);
         const prem = bnFapiPremMap.get(q.symbol);
-        const bid = Number(bk?.bidPrice || last);
-        const ask = Number(bk?.askPrice || last);
+        const rawBid = Number(bk?.bidPrice);
+        const rawAsk = Number(bk?.askPrice);
+        const hasValidBook = Number.isFinite(rawBid) && Number.isFinite(rawAsk) && rawBid > 0 && rawAsk >= rawBid;
         const frNum = prem ? Number(prem.lastFundingRate) : NaN;
         dirEntries.push({
           symbol: `${parsed.base}/${parsed.quote}`,
@@ -1413,8 +1453,8 @@ export class MarketFeedManager {
           marketType: 'PERPETUAL',
           nativeSymbol: q.symbol,
           lastPrice: last,
-          bidPrice: bid > 0 ? bid : last,
-          askPrice: ask > 0 ? ask : last,
+          bidPrice: hasValidBook ? rawBid : last,
+          askPrice: hasValidBook ? rawAsk : last,
           change24hPct: Number(q.priceChangePercent) || 0,
           volume24hUsd: Math.round(vol),
           maxLeverage: 20,
@@ -1422,6 +1462,8 @@ export class MarketFeedManager {
           low24h: Number(q.lowPrice) || undefined,
           fundingRatePct: Number.isFinite(frNum) ? Number((frNum * 100).toFixed(4)) : null,
           openInterestUsd: null,
+          updatedAtMs: now,
+          latencyMs: bnFapiLatency,
         });
       }
 
@@ -1433,8 +1475,9 @@ export class MarketFeedManager {
         const vol = Number(q.quoteVolume);
         if (!(last > 0 && vol >= 25_000)) continue;
         const bk = bnSpotBookMap.get(q.symbol);
-        const bid = Number(bk?.bidPrice || q.bidPrice || last);
-        const ask = Number(bk?.askPrice || q.askPrice || last);
+        const rawBid = Number(bk?.bidPrice || q.bidPrice);
+        const rawAsk = Number(bk?.askPrice || q.askPrice);
+        const hasValidBook = Number.isFinite(rawBid) && Number.isFinite(rawAsk) && rawBid > 0 && rawAsk >= rawBid;
         dirEntries.push({
           symbol: `${parsed.base}/${parsed.quote}`,
           baseAsset: parsed.base,
@@ -1444,8 +1487,8 @@ export class MarketFeedManager {
           marketType: 'SPOT',
           nativeSymbol: q.symbol,
           lastPrice: last,
-          bidPrice: bid > 0 ? bid : last,
-          askPrice: ask > 0 ? ask : last,
+          bidPrice: hasValidBook ? rawBid : last,
+          askPrice: hasValidBook ? rawAsk : last,
           change24hPct: Number(q.priceChangePercent) || 0,
           volume24hUsd: Math.round(vol),
           maxLeverage: 1,
@@ -1453,6 +1496,8 @@ export class MarketFeedManager {
           low24h: Number(q.lowPrice) || undefined,
           fundingRatePct: null,
           openInterestUsd: null,
+          updatedAtMs: now,
+          latencyMs: bnSpotLatency,
         });
       }
 
@@ -1463,8 +1508,9 @@ export class MarketFeedManager {
         const last = Number(q.lastPrice);
         const vol = Number(q.turnover24h);
         if (!(last > 0 && vol >= 10_000)) continue;
-        const bid = Number(q.bid1Price || last);
-        const ask = Number(q.ask1Price || last);
+        const rawBid = Number(q.bid1Price);
+        const rawAsk = Number(q.ask1Price);
+        const hasValidBook = Number.isFinite(rawBid) && Number.isFinite(rawAsk) && rawBid > 0 && rawAsk >= rawBid;
         const frNum = Number(q.fundingRate);
         const oiNum = Number(q.openInterestValue);
         dirEntries.push({
@@ -1476,8 +1522,8 @@ export class MarketFeedManager {
           marketType: 'PERPETUAL',
           nativeSymbol: q.symbol,
           lastPrice: last,
-          bidPrice: bid > 0 ? bid : last,
-          askPrice: ask > 0 ? ask : last,
+          bidPrice: hasValidBook ? rawBid : last,
+          askPrice: hasValidBook ? rawAsk : last,
           change24hPct: Number(((Number(q.price24hPcnt) || 0) * 100).toFixed(2)),
           volume24hUsd: Math.round(vol),
           maxLeverage: 15,
@@ -1485,6 +1531,8 @@ export class MarketFeedManager {
           low24h: Number(q.lowPrice24h) || undefined,
           fundingRatePct: Number.isFinite(frNum) ? Number((frNum * 100).toFixed(4)) : null,
           openInterestUsd: Number.isFinite(oiNum) && oiNum > 0 ? Math.round(oiNum) : null,
+          updatedAtMs: now,
+          latencyMs: bybitLatency,
         });
       }
 
@@ -1500,6 +1548,9 @@ export class MarketFeedManager {
         if (!(last > 0 && usdVol >= 10_000)) continue;
         const open24 = Number(q.open24h);
         const chg = open24 > 0 ? ((last - open24) / open24) * 100 : 0;
+        const rawBid = Number(q.bidPx);
+        const rawAsk = Number(q.askPx);
+        const hasValidBook = Number.isFinite(rawBid) && Number.isFinite(rawAsk) && rawBid > 0 && rawAsk >= rawBid;
         dirEntries.push({
           symbol: `${base}/${quote}`,
           baseAsset: base,
@@ -1509,8 +1560,8 @@ export class MarketFeedManager {
           marketType: 'PERPETUAL',
           nativeSymbol: q.instId,
           lastPrice: last,
-          bidPrice: Number(q.bidPx || last),
-          askPrice: Number(q.askPx || last),
+          bidPrice: hasValidBook ? rawBid : last,
+          askPrice: hasValidBook ? rawAsk : last,
           change24hPct: Number(chg.toFixed(2)),
           volume24hUsd: Math.round(usdVol),
           maxLeverage: 15,
@@ -1518,6 +1569,8 @@ export class MarketFeedManager {
           low24h: Number(q.low24h) || undefined,
           fundingRatePct: okxFrPctMap.get(q.instId) ?? null,
           openInterestUsd: okxOiUsdMap.get(q.instId) ?? null,
+          updatedAtMs: now,
+          latencyMs: okxLatency,
         });
       }
 
@@ -1530,6 +1583,9 @@ export class MarketFeedManager {
         if (!(last > 0 && usdVol >= 25_000)) continue;
         const open24 = Number(q.open24h);
         const chg = open24 > 0 ? ((last - open24) / open24) * 100 : 0;
+        const rawBid = Number(q.bidPx);
+        const rawAsk = Number(q.askPx);
+        const hasValidBook = Number.isFinite(rawBid) && Number.isFinite(rawAsk) && rawBid > 0 && rawAsk >= rawBid;
         dirEntries.push({
           symbol: `${base}/${quote}`,
           baseAsset: base,
@@ -1539,8 +1595,8 @@ export class MarketFeedManager {
           marketType: 'SPOT',
           nativeSymbol: q.instId,
           lastPrice: last,
-          bidPrice: Number(q.bidPx || last),
-          askPrice: Number(q.askPx || last),
+          bidPrice: hasValidBook ? rawBid : last,
+          askPrice: hasValidBook ? rawAsk : last,
           change24hPct: Number(chg.toFixed(2)),
           volume24hUsd: Math.round(usdVol),
           maxLeverage: 1,
@@ -1548,6 +1604,8 @@ export class MarketFeedManager {
           low24h: Number(q.low24h) || undefined,
           fundingRatePct: null,
           openInterestUsd: null,
+          updatedAtMs: now,
+          latencyMs: okxLatency,
         });
       }
 
@@ -1574,6 +1632,10 @@ export class MarketFeedManager {
               change24hPct: Number(chg.toFixed(2)),
               volume24hUsd: Math.round(volUsd),
               maxLeverage: 1,
+              high24h: Number(q.h?.[1]) || undefined,
+              low24h: Number(q.l?.[1]) || undefined,
+              updatedAtMs: now,
+              latencyMs: krakenRes.latencyMs,
             });
           }
         } else if (cfg.exchangeId === 'coinbase') {
@@ -1599,6 +1661,10 @@ export class MarketFeedManager {
               change24hPct: Number(chg.toFixed(2)),
               volume24hUsd: Math.round(volUsd),
               maxLeverage: 1,
+              high24h: sData ? Number(sData.high) || undefined : undefined,
+              low24h: sData ? Number(sData.low) || undefined : undefined,
+              updatedAtMs: now,
+              latencyMs: cb?.ticker.latencyMs ?? 0,
             });
           }
         }
@@ -1890,17 +1956,7 @@ export class MarketFeedManager {
           }
           let rsi14: number | null = prev?.rsi14 ?? null;
           let regime: MarketRegime =
-            prev && prev.regime !== 'UNKNOWN_REGIME'
-              ? prev.regime
-              : change24hPct >= 2.5
-                ? 'STRONG_BULL'
-                : change24hPct >= 0.4
-                  ? 'BULL'
-                  : change24hPct <= -2.5
-                    ? 'STRONG_BEAR'
-                    : change24hPct <= -0.4
-                      ? 'BEAR'
-                      : 'SIDEWAYS';
+            prev && prev.regime !== 'UNKNOWN_REGIME' ? prev.regime : 'UNKNOWN_REGIME';
           if (cachedCandles && cachedCandles.candles.length >= 20) {
             const stitched = mergeLiveTickIntoCandles(cachedCandles.candles, effLastPrice, effTimestampUtc, '1h');
             const ind = computeAllIndicators(stitched);
@@ -1940,8 +1996,14 @@ export class MarketFeedManager {
           };
         }
 
-        // Endpoint unreachable: preserve last verified exchange snapshot as STALE if < 5 min old, else UNAVAILABLE
-        if (prev && prev.dataStatus !== 'UNAVAILABLE' && prev.lastPrice > 0) {
+        // Endpoint unreachable: preserve last verified exchange snapshot as STALE only if < 5 min old, else UNAVAILABLE
+        if (
+          prev &&
+          prev.dataStatus !== 'UNAVAILABLE' &&
+          prev.lastPrice > 0 &&
+          prev.timestampUtc > 0 &&
+          now - prev.timestampUtc < 300_000
+        ) {
           return {
             ...prev,
             dataStatus: 'STALE',
@@ -2120,6 +2182,7 @@ export class MarketFeedManager {
         }>(`https://www.okx.com/api/v5/market/ticker?instId=${encodeURIComponent(okxSwap)}`, 2800),
       ]);
 
+      const probeNow = Date.now();
       const probedEntries: MarketDirectoryEntry[] = [];
       if (bnFapiProbe.ok && Number(bnFapiProbe.data?.lastPrice) > 0) {
         const last = Number(bnFapiProbe.data!.lastPrice);
@@ -2137,6 +2200,8 @@ export class MarketFeedManager {
           change24hPct: Number(bnFapiProbe.data?.priceChangePercent) || 0,
           volume24hUsd: Math.round(Number(bnFapiProbe.data?.quoteVolume) || 0),
           maxLeverage: 20,
+          updatedAtMs: probeNow,
+          latencyMs: bnFapiProbe.latencyMs,
         });
       }
       if (bnSpotProbe.ok && Number(bnSpotProbe.data?.lastPrice) > 0) {
@@ -2155,6 +2220,8 @@ export class MarketFeedManager {
           change24hPct: Number(bnSpotProbe.data?.priceChangePercent) || 0,
           volume24hUsd: Math.round(Number(bnSpotProbe.data?.quoteVolume) || 0),
           maxLeverage: 1,
+          updatedAtMs: probeNow,
+          latencyMs: bnSpotProbe.latencyMs,
         });
       }
       const okxItem = okxSwapProbe.ok ? okxSwapProbe.data?.data?.[0] : undefined;
@@ -2175,6 +2242,8 @@ export class MarketFeedManager {
           change24hPct: open24 > 0 ? Number((((last - open24) / open24) * 100).toFixed(2)) : 0,
           volume24hUsd: Math.round((Number(okxItem.volCcy24h) || 0) * last),
           maxLeverage: 15,
+          updatedAtMs: probeNow,
+          latencyMs: okxSwapProbe.latencyMs,
         });
       }
 
@@ -2318,6 +2387,21 @@ export class MarketFeedManager {
               : 'OKX V5 Spot REST'
             : `${cfg.exchange} REST`;
 
+    const activatedTimestamp = dirEntry?.updatedAtMs ?? Date.now();
+    const initialHigh24 = dirEntry?.high24h && dirEntry.high24h > 0 ? dirEntry.high24h : lastPrice;
+    const initialLow24 = dirEntry?.low24h && dirEntry.low24h > 0 ? dirEntry.low24h : lastPrice;
+    const initialVol24 =
+      lastPrice > 0 && initialHigh24 > initialLow24
+        ? Number((((initialHigh24 - initialLow24) / lastPrice) * 100).toFixed(2))
+        : 0;
+    const quoteAgeMs = Math.max(0, Date.now() - activatedTimestamp);
+    const dirStatus: DataSourceStatus =
+      lastPrice <= 0
+        ? 'UNAVAILABLE'
+        : quoteAgeMs > 120_000
+          ? 'STALE'
+          : 'LIVE_EXCHANGE';
+
     const activated: MarketTicker = {
       symbol: cfg.symbol,
       baseAsset: cfg.base,
@@ -2328,20 +2412,20 @@ export class MarketFeedManager {
       bidPrice,
       askPrice,
       change24hPct: dirEntry?.change24hPct ?? 0,
-      high24h: lastPrice,
-      low24h: lastPrice,
+      high24h: initialHigh24,
+      low24h: initialLow24,
       volume24hUsd,
       openInterestUsd,
       fundingRatePct,
       spreadBps,
-      volatility24hPct: 0,
+      volatility24hPct: initialVol24,
       rsi14: null,
-      regime: 'SIDEWAYS',
+      regime: 'UNKNOWN_REGIME',
       liquidityScore: computeLiquidityScore(volume24hUsd, spreadBps),
-      dataStatus: lastPrice > 0 ? 'LIVE_EXCHANGE' : 'UNAVAILABLE',
+      dataStatus: dirStatus,
       sourceLabel,
-      timestampUtc: now,
-      latencyMs: this.exchangeTelemetry.get(cfg.exchangeId)?.apiLatencyMs ?? 120,
+      timestampUtc: activatedTimestamp,
+      latencyMs: dirEntry?.latencyMs ?? this.exchangeTelemetry.get(cfg.exchangeId)?.apiLatencyMs ?? 0,
       tickSize: normalizePricePrecision(lastPrice),
       lotSize: 0.001,
       minOrderUsd: 10,
@@ -2920,15 +3004,64 @@ export class MarketFeedManager {
       }
     }
 
-    if (rawBids.length > 0 && rawAsks.length > 0) {
+    let resolvedObExchange = ticker?.exchange ?? cfg?.exchange ?? exchange ?? 'Exchange';
+
+    // Authentic Cross-Venue L2 Fallback: if primary venue L2 is blocked/timeout, pull live L2 book
+    // from OKX V5 or Bybit V5 for the exact symbol & marketType with transparent venue label.
+    if (rawBids.length === 0 || rawAsks.length === 0) {
+      const [rawBase, rawQuote = 'USDT'] = cleanSymbol.toUpperCase().split('/');
+      const base = rawBase.trim();
+      const quote = rawQuote.trim() || 'USDT';
+
+      if (cfg?.exchangeId !== 'okx') {
+        const okxInstId =
+          marketType === 'PERPETUAL' ? `${base}-${quote}-SWAP` : `${base}-${quote}`;
+        const res = await fetchJsonWithTimeout<{
+          code: string;
+          data?: Array<{ bids: Array<[string, string]>; asks: Array<[string, string]> }>;
+        }>(
+          `https://www.okx.com/api/v5/market/books?instId=${encodeURIComponent(okxInstId)}&sz=10`,
+          2800,
+        );
+        const book = res.ok && res.data?.code === '0' ? res.data.data?.[0] : undefined;
+        if (book?.bids?.length && book?.asks?.length) {
+          for (const [p, q] of book.bids.slice(0, 10)) rawBids.push([Number(p), Number(q)]);
+          for (const [p, q] of book.asks.slice(0, 10)) rawAsks.push([Number(p), Number(q)]);
+          resolvedObExchange = `${ticker?.exchange ?? cfg?.exchange ?? 'OKX'} · OKX L2 Relay`;
+        }
+      }
+
+      if ((rawBids.length === 0 || rawAsks.length === 0) && cfg?.exchangeId !== 'bybit') {
+        const bybitCategory = marketType === 'PERPETUAL' ? 'linear' : 'spot';
+        const res = await fetchJsonWithTimeout<{
+          retCode: number;
+          result?: { b?: Array<[string, string]>; a?: Array<[string, string]> };
+        }>(
+          `https://api.bybit.com/v5/market/orderbook?category=${bybitCategory}&symbol=${encodeURIComponent(`${base}${quote}`)}&limit=10`,
+          2800,
+        );
+        if (res.ok && res.data?.retCode === 0 && res.data.result?.b?.length && res.data.result?.a?.length) {
+          rawBids.length = 0;
+          rawAsks.length = 0;
+          for (const [p, q] of res.data.result.b.slice(0, 10)) rawBids.push([Number(p), Number(q)]);
+          for (const [p, q] of res.data.result.a.slice(0, 10)) rawAsks.push([Number(p), Number(q)]);
+          resolvedObExchange = `${ticker?.exchange ?? cfg?.exchange ?? 'Bybit'} · Bybit L2 Relay`;
+        }
+      }
+    }
+
+    const validBids = rawBids.filter(([p, q]) => Number.isFinite(p) && Number.isFinite(q) && p > 0 && q > 0);
+    const validAsks = rawAsks.filter(([p, q]) => Number.isFinite(p) && Number.isFinite(q) && p > 0 && q > 0);
+
+    if (validBids.length > 0 && validAsks.length > 0 && validAsks[0][0] >= validBids[0][0]) {
       let bidVolUsd = 0;
       let askVolUsd = 0;
-      const bids: OrderBookLevel[] = rawBids.map(([price, quantity]) => {
+      const bids: OrderBookLevel[] = validBids.map(([price, quantity]) => {
         const totalUsd = Math.round(price * quantity);
         bidVolUsd += price * quantity;
         return { price, quantity, totalUsd };
       });
-      const asks: OrderBookLevel[] = rawAsks.map(([price, quantity]) => {
+      const asks: OrderBookLevel[] = validAsks.map(([price, quantity]) => {
         const totalUsd = Math.round(price * quantity);
         askVolUsd += price * quantity;
         return { price, quantity, totalUsd };
@@ -2942,8 +3075,8 @@ export class MarketFeedManager {
       const imbalanceRatio = total > 0 ? Number(((bidVolUsd - askVolUsd) / total).toFixed(3)) : 0;
 
       const snapshot: OrderBookSnapshot = {
-        symbol: ticker?.symbol ?? cfg?.symbol ?? symbol,
-        exchange: ticker?.exchange ?? cfg?.exchange ?? 'Exchange',
+        symbol: ticker?.symbol ?? cfg?.symbol ?? cleanSymbol,
+        exchange: resolvedObExchange,
         timestampUtc: Date.now(),
         bids,
         asks,
@@ -2960,17 +3093,17 @@ export class MarketFeedManager {
       return snapshot;
     }
 
-    if (cached) {
+    if (cached && Date.now() - cached.fetchedAt < 300_000) {
       return { ...cached.book, dataStatus: 'STALE' };
     }
 
     return {
-      symbol: ticker?.symbol ?? cfg?.symbol ?? symbol,
+      symbol: ticker?.symbol ?? cfg?.symbol ?? cleanSymbol,
       exchange: ticker?.exchange ?? cfg?.exchange ?? 'Exchange',
       timestampUtc: Date.now(),
       bids: [],
       asks: [],
-      spreadBps: ticker?.spreadBps ?? 0,
+      spreadBps: ticker && ticker.spreadBps > 0 ? ticker.spreadBps : 0,
       imbalanceRatio: 0,
       dataStatus: 'UNAVAILABLE',
     };

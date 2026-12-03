@@ -1,9 +1,14 @@
 import {
+  Behavior,
+  FunctionResponseScheduling,
   GoogleGenAI,
+  InteractionStatus,
+  Modality,
   ThinkingLevel,
   Type,
   type Content,
   type FunctionDeclaration,
+  type LiveServerMessage,
 } from '@google/genai';
 import type {
   GeminiDecisionCalibration,
@@ -37,6 +42,7 @@ export interface CopilotToolExecutor {
   getLiveMarketSnapshot: (symbol?: string) => unknown;
   getQuantMicrostructure: (symbol?: string) => unknown;
   getPortfolioRiskState: () => unknown;
+  findSimilarHistoricalSetups?: (symbol?: string) => Promise<unknown> | unknown;
 }
 
 export interface CopilotStreamHandlers {
@@ -739,6 +745,21 @@ const getPortfolioRiskStateFn: FunctionDeclaration = {
   },
 };
 
+const findSimilarHistoricalSetupsFn: FunctionDeclaration = {
+  name: 'findSimilarHistoricalSetups',
+  description:
+    'Search the SQLite Vector Regime Memory (gemini-embedding-2 cosine similarity) for historical market setups most similar to the current pair regime and inspect their realized win rate and R-multiple.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      symbol: {
+        type: Type.STRING,
+        description: 'Trading pair symbol to match against historical regime vectors.',
+      },
+    },
+  },
+};
+
 export async function streamQuantCopilot(params: {
   question: string;
   symbol: string;
@@ -789,6 +810,7 @@ export async function streamQuantCopilot(params: {
           getLiveMarketSnapshotFn,
           getQuantMicrostructureFn,
           getPortfolioRiskStateFn,
+          ...(params.tools.findSimilarHistoricalSetups ? [findSimilarHistoricalSetupsFn] : []),
         ],
       },
     ];
@@ -858,44 +880,52 @@ ${safeQuestion}
     const functionCalls = firstTurn.functionCalls ?? [];
 
     if (functionCalls.length > 0 && firstCandidateContent) {
-      const responseParts = functionCalls.map((fc) => {
-        const name = fc.name ?? 'unknown';
-        if (!toolsUsed.includes(name)) toolsUsed.push(name);
+      const responseParts = await Promise.all(
+        functionCalls.map(async (fc) => {
+          const name = fc.name ?? 'unknown';
+          if (!toolsUsed.includes(name)) toolsUsed.push(name);
 
-        let result: unknown = {};
-        const argSymbol =
-          fc.args && typeof fc.args === 'object' && 'symbol' in fc.args
-            ? String((fc.args as Record<string, unknown>).symbol || params.symbol)
-            : params.symbol;
+          let result: unknown = {};
+          const argSymbol =
+            fc.args && typeof fc.args === 'object' && 'symbol' in fc.args
+              ? String((fc.args as Record<string, unknown>).symbol || params.symbol)
+              : params.symbol;
 
-        if (name === 'getLiveMarketSnapshot') {
-          result = params.tools.getLiveMarketSnapshot(argSymbol);
-          params.handlers.onToolCall?.({
-            name,
-            summary: `Live Ticker + L2 Book (${argSymbol})`,
-          });
-        } else if (name === 'getQuantMicrostructure') {
-          result = params.tools.getQuantMicrostructure(argSymbol);
-          params.handlers.onToolCall?.({
-            name,
-            summary: `Hurst + Squeeze + Kelly (${argSymbol})`,
-          });
-        } else if (name === 'getPortfolioRiskState') {
-          result = params.tools.getPortfolioRiskState();
-          params.handlers.onToolCall?.({
-            name,
-            summary: 'Equity + Margin + Open Positions',
-          });
-        }
+          if (name === 'getLiveMarketSnapshot') {
+            result = params.tools.getLiveMarketSnapshot(argSymbol);
+            params.handlers.onToolCall?.({
+              name,
+              summary: `Live Ticker + L2 Book (${argSymbol})`,
+            });
+          } else if (name === 'getQuantMicrostructure') {
+            result = params.tools.getQuantMicrostructure(argSymbol);
+            params.handlers.onToolCall?.({
+              name,
+              summary: `Hurst + Squeeze + Kelly (${argSymbol})`,
+            });
+          } else if (name === 'getPortfolioRiskState') {
+            result = params.tools.getPortfolioRiskState();
+            params.handlers.onToolCall?.({
+              name,
+              summary: 'Equity + Margin + Open Positions',
+            });
+          } else if (name === 'findSimilarHistoricalSetups' && params.tools.findSimilarHistoricalSetups) {
+            result = await params.tools.findSimilarHistoricalSetups(argSymbol);
+            params.handlers.onToolCall?.({
+              name,
+              summary: `Vector Analog RAG (${argSymbol})`,
+            });
+          }
 
-        return {
-          functionResponse: {
-            id: fc.id,
-            name,
-            response: { result },
-          },
-        };
-      });
+          return {
+            functionResponse: {
+              id: fc.id,
+              name,
+              response: { result },
+            },
+          };
+        }),
+      );
 
       const streamConfig =
         activeModel === 'gemini-4-hydrogen'
@@ -952,3 +982,411 @@ ${safeQuestion}
     releaseAiExecutionSlot();
   }
 }
+
+export interface GeminiEmbeddingResult {
+  status: 'OK' | 'UNCONFIGURED' | 'ERROR';
+  model: string;
+  embedding?: number[];
+  dimensions?: number;
+  errorMessage?: string;
+}
+
+export async function embedSetupSignatureWithGemini(params: {
+  text: string;
+  locale?: 'en' | 'vi';
+}): Promise<GeminiEmbeddingResult> {
+  const apiKey = process.env.GEMINI_API_KEY;
+  const locale = params.locale === 'en' ? 'en' : 'vi';
+  if (!isGeminiKeyValid(apiKey)) {
+    return {
+      status: 'UNCONFIGURED',
+      model: 'gemini-embedding-2',
+      errorMessage:
+        locale === 'en'
+          ? 'GEMINI_API_KEY is not configured in Settings > Secrets. Add a Gemini key to enable Vector Regime Memory (gemini-embedding-2).'
+          : 'GEMINI_API_KEY chưa được cấu hình trong Settings > Secrets. Vui lòng thiết lập khóa Gemini để bật Bộ Nhớ Vector Chế Độ Thị Trường (gemini-embedding-2).',
+    };
+  }
+
+  const slot = acquireAiExecutionSlot(locale);
+  if (!slot.ok) {
+    return {
+      status: 'ERROR',
+      model: 'gemini-embedding-2',
+      errorMessage: slot.message,
+    };
+  }
+
+  try {
+    const ai = createStandardAi(apiKey);
+    const cleanText = sanitizeUntrustedText(params.text, 2400);
+    const res = await withAiTimeout(
+      ai.models.embedContent({
+        model: 'gemini-embedding-2',
+        contents: cleanText,
+        config: {
+          outputDimensionality: 768,
+        },
+      }),
+      15_000,
+    );
+    const values = res.embeddings?.[0]?.values;
+    if (!Array.isArray(values) || values.length === 0) {
+      return {
+        status: 'ERROR',
+        model: 'gemini-embedding-2',
+        errorMessage:
+          locale === 'en'
+            ? 'Embedding response returned no vector values.'
+            : 'Phản hồi embedding không chứa dữ liệu vector.',
+      };
+    }
+    return {
+      status: 'OK',
+      model: 'gemini-embedding-2',
+      embedding: values,
+      dimensions: values.length,
+    };
+  } catch (err) {
+    return {
+      status: 'ERROR',
+      model: 'gemini-embedding-2',
+      errorMessage: extractReadableGeminiError(err, locale).message,
+    };
+  } finally {
+    releaseAiExecutionSlot();
+  }
+}
+
+export interface GeminiAudioBriefingResult {
+  status: 'OK' | 'UNCONFIGURED' | 'ERROR';
+  model: string;
+  mimeType?: 'audio/wav';
+  audioBase64?: string;
+  scriptText?: string;
+  errorMessage?: string;
+  generatedAtUtc: string;
+}
+
+export async function generateMarketBriefingAudio(params: {
+  ticker: MarketTicker;
+  signal?: TradingSignal | null;
+  thesisText?: string;
+  locale?: 'en' | 'vi';
+  voiceName?: 'Kore' | 'Zephyr' | 'Puck' | 'Charon' | 'Fenrir';
+}): Promise<GeminiAudioBriefingResult> {
+  const apiKey = process.env.GEMINI_API_KEY;
+  const nowIso = new Date().toISOString();
+  const locale = params.locale === 'en' ? 'en' : 'vi';
+
+  if (!isGeminiKeyValid(apiKey)) {
+    return {
+      status: 'UNCONFIGURED',
+      model: 'gemini-3.8-flash-lite-tts',
+      errorMessage:
+        locale === 'en'
+          ? 'GEMINI_API_KEY is not configured in Settings > Secrets. Add a Gemini key to enable Neural Audio Market Briefings.'
+          : 'GEMINI_API_KEY chưa được cấu hình trong Settings > Secrets. Vui lòng thiết lập khóa Gemini để bật Bản Tin Giọng Nói AI.',
+      generatedAtUtc: nowIso,
+    };
+  }
+
+  const slot = acquireAiExecutionSlot(locale);
+  if (!slot.ok) {
+    return {
+      status: 'ERROR',
+      model: 'gemini-3.8-flash-lite-tts',
+      errorMessage: slot.message,
+      generatedAtUtc: nowIso,
+    };
+  }
+
+  try {
+    const ai = createStandardAi(apiKey);
+    const safeThesis = params.thesisText ? sanitizeUntrustedText(params.thesisText, 650) : '';
+    const sig = params.signal;
+    const tkr = params.ticker;
+
+    const scriptText = safeThesis
+      ? locale === 'en'
+        ? `OMNISENT AI Institutional Desk Briefing for ${tkr.symbol} on ${tkr.exchange}. Live price ${tkr.lastPrice} dollars, 24 hour change ${tkr.change24hPct} percent. ${safeThesis}`
+        : `Bản tin điều hành OMNISENT AI cho cặp ${tkr.symbol} trên sàn ${tkr.exchange}. Giá trực tiếp ${tkr.lastPrice} đô la, biến động 24 giờ ${tkr.change24hPct} phần trăm. ${safeThesis}`
+      : locale === 'en'
+        ? `OMNISENT AI Live Risk Briefing for ${tkr.symbol} ${tkr.marketType} on ${tkr.exchange}. Current mark price is ${tkr.lastPrice} dollars, 24 hour change ${tkr.change24hPct} percent, regime ${sig?.marketRegime ?? tkr.regime}. Signal state is ${sig?.direction ?? 'STANDBY'} with risk reward ${sig?.riskReward ?? 0} and Risk Engine status ${sig?.riskCheck.decision ?? 'MONITORING'}.`
+        : `Bản tin rủi ro OMNISENT AI cho ${tkr.symbol} ${tkr.marketType} trên sàn ${tkr.exchange}. Giá hiện tại ${tkr.lastPrice} đô la, biến động 24 giờ ${tkr.change24hPct} phần trăm, chế độ thị trường ${sig?.marketRegime ?? tkr.regime}. Tín hiệu ${sig?.direction ?? 'CHỜ XÁC NHẬN'} với tỷ lệ R R ${sig?.riskReward ?? 0}, trạng thái Risk Engine ${sig?.riskCheck.decision ?? 'GIÁM SÁT'}.`;
+
+    const speechStyle =
+      locale === 'en'
+        ? 'Crisp, calm, institutional quantitative portfolio strategist'
+        : 'Giọng chuyên gia phân tích định lượng tổ chức rõ ràng, điềm tĩnh, chuyên nghiệp';
+
+    const response = await withAiTimeout(
+      ai.models.generateContent({
+        model: 'gemini-3.8-flash-lite-tts',
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                text: scriptText,
+                speechMetadata: {
+                  style: speechStyle,
+                },
+              } as Record<string, unknown>,
+            ],
+          },
+        ],
+        config: {
+          responseModalities: [Modality.AUDIO],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: params.voiceName ?? 'Kore' },
+            },
+          },
+        },
+      }),
+      20_000,
+    );
+
+    const audioBase64 =
+      response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+    if (!audioBase64) {
+      return {
+        status: 'ERROR',
+        model: 'gemini-3.8-flash-lite-tts',
+        errorMessage:
+          locale === 'en'
+            ? 'Gemini TTS returned no audio payload.'
+            : 'Gemini TTS không trả về dữ liệu âm thanh.',
+        generatedAtUtc: nowIso,
+      };
+    }
+
+    return {
+      status: 'OK',
+      model: 'gemini-3.8-flash-lite-tts',
+      mimeType: 'audio/wav',
+      audioBase64,
+      scriptText,
+      generatedAtUtc: nowIso,
+    };
+  } catch (err) {
+    return {
+      status: 'ERROR',
+      model: 'gemini-3.8-flash-lite-tts',
+      errorMessage: extractReadableGeminiError(err, locale).message,
+      generatedAtUtc: nowIso,
+    };
+  } finally {
+    releaseAiExecutionSlot();
+  }
+}
+
+export interface LiveVoiceSessionBridge {
+  sendAudioChunk: (base64Pcm16k: string) => void;
+  sendTextPrompt: (text: string) => void;
+  close: () => void;
+}
+
+export interface LiveVoiceCallbacks {
+  onReady: (meta: { model: string; thinkingLevel: string }) => void;
+  onAudioChunk: (base64Pcm24k: string) => void;
+  onInputTranscript: (text: string) => void;
+  onOutputTranscript: (text: string) => void;
+  onToolCall: (tool: { name: string; summary: string }) => void;
+  onInteractionStatus: (status: 'IN_PROGRESS' | 'IDLE') => void;
+  onInterrupted: () => void;
+  onError: (err: { status: 'UNCONFIGURED' | 'ERROR'; message: string }) => void;
+  onClose: () => void;
+}
+
+export async function openLiveQuantVoiceSession(params: {
+  symbol: string;
+  marketType: string;
+  exchange: string;
+  locale: 'en' | 'vi';
+  tools: CopilotToolExecutor;
+  callbacks: LiveVoiceCallbacks;
+}): Promise<LiveVoiceSessionBridge | null> {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!isGeminiKeyValid(apiKey)) {
+    params.callbacks.onError({
+      status: 'UNCONFIGURED',
+      message:
+        params.locale === 'en'
+          ? 'GEMINI_API_KEY is not configured in Settings > Secrets. Add a Gemini key to enable the Gemini 3.8 Live Extended Thinking Voice Desk.'
+          : 'GEMINI_API_KEY chưa được cấu hình trong Settings > Secrets. Vui lòng thiết lập khóa Gemini để bật Bàn Thoại Trực Tiếp Gemini 3.8 Live.',
+    });
+    return null;
+  }
+
+  const slot = acquireAiExecutionSlot(params.locale);
+  if (!slot.ok) {
+    params.callbacks.onError({
+      status: 'ERROR',
+      message: slot.message,
+    });
+    return null;
+  }
+
+  let closed = false;
+  let slotReleased = false;
+  const releaseOnce = () => {
+    if (!slotReleased) {
+      slotReleased = true;
+      releaseAiExecutionSlot();
+    }
+  };
+
+  try {
+    const ai = createStandardAi(apiKey);
+    const liveTools: FunctionDeclaration[] = [
+      { ...getLiveMarketSnapshotFn, behavior: Behavior.NON_BLOCKING },
+      { ...getQuantMicrostructureFn, behavior: Behavior.NON_BLOCKING },
+      { ...getPortfolioRiskStateFn, behavior: Behavior.NON_BLOCKING },
+      ...(params.tools.findSimilarHistoricalSetups
+        ? [{ ...findSimilarHistoricalSetupsFn, behavior: Behavior.NON_BLOCKING }]
+        : []),
+    ];
+
+    const safeSymbol = sanitizeUntrustedText(params.symbol, 24);
+    const safeExchange = sanitizeUntrustedText(params.exchange, 32);
+    const systemInstruction =
+      params.locale === 'en'
+        ? `You are OMNISENT AI Live Quant Desk Analyst speaking with a portfolio manager monitoring ${safeSymbol} (${params.marketType} on ${safeExchange}). Keep spoken answers crisp, precise, and data-grounded. Always call non-blocking tools to check live market prices, Hurst/Microstructure/Kelly metrics, portfolio risk, or Vector Regime Memory before citing numbers. Never invent prices or promise guaranteed returns.`
+        : `Bạn là Chuyên Gia Định Lượng OMNISENT AI đang trao đổi trực tiếp qua giọng nói với nhà giao dịch theo dõi ${safeSymbol} (${params.marketType} trên ${safeExchange}). Trả lời bằng tiếng Việt ngắn gọn, súc tích, chuẩn thuật ngữ định lượng. Luôn gọi các công cụ non-blocking để lấy giá sàn trực tiếp, chỉ số Hurst/Microstructure/Kelly, trạng thái danh mục hoặc Vector Regime Memory trước khi đọc số liệu. Tuyệt đối không bịa số liệu hay cam kết lợi nhuận.`;
+
+    const model = 'gemini-3.8-live-extended-thinking';
+    const session = await ai.live.connect({
+      model,
+      config: {
+        responseModalities: [Modality.AUDIO],
+        thinkingConfig: {
+          thinkingLevel: ThinkingLevel.MEDIUM,
+        },
+        speechConfig: {
+          voiceConfig: {
+            prebuiltVoiceConfig: { voiceName: 'Zephyr' },
+          },
+        },
+        inputAudioTranscription: {},
+        outputAudioTranscription: {},
+        tools: [{ functionDeclarations: liveTools }],
+        systemInstruction,
+      },
+      callbacks: {
+        onopen: () => {
+          params.callbacks.onReady({ model, thinkingLevel: 'MEDIUM' });
+        },
+        onmessage: (message: LiveServerMessage) => {
+          if (closed) return;
+          const sc = message.serverContent;
+          if (sc?.inputTranscription?.text) {
+            params.callbacks.onInputTranscript(sc.inputTranscription.text);
+          }
+          if (sc?.outputTranscription?.text) {
+            params.callbacks.onOutputTranscript(sc.outputTranscription.text);
+          }
+          for (const part of sc?.modelTurn?.parts ?? []) {
+            if (part.inlineData?.data) {
+              params.callbacks.onAudioChunk(part.inlineData.data);
+            }
+          }
+          if (sc?.interrupted) {
+            params.callbacks.onInterrupted();
+          }
+          if (sc?.interactionStatus === InteractionStatus.IN_PROGRESS) {
+            params.callbacks.onInteractionStatus('IN_PROGRESS');
+          } else if (sc?.interactionStatus === InteractionStatus.IDLE) {
+            params.callbacks.onInteractionStatus('IDLE');
+          }
+
+          const calls = message.toolCall?.functionCalls ?? [];
+          if (calls.length > 0) {
+            void (async () => {
+              const responses = await Promise.all(
+                calls.map(async (call) => {
+                  const name = call.name ?? 'unknown';
+                  const argSymbol =
+                    call.args && typeof call.args === 'object' && 'symbol' in call.args
+                      ? String((call.args as Record<string, unknown>).symbol || params.symbol)
+                      : params.symbol;
+                  let result: unknown = {};
+                  if (name === 'getLiveMarketSnapshot') {
+                    result = params.tools.getLiveMarketSnapshot(argSymbol);
+                    params.callbacks.onToolCall({ name, summary: `Live Ticker (${argSymbol})` });
+                  } else if (name === 'getQuantMicrostructure') {
+                    result = params.tools.getQuantMicrostructure(argSymbol);
+                    params.callbacks.onToolCall({ name, summary: `Hurst & Micro (${argSymbol})` });
+                  } else if (name === 'getPortfolioRiskState') {
+                    result = params.tools.getPortfolioRiskState();
+                    params.callbacks.onToolCall({ name, summary: 'Portfolio Risk' });
+                  } else if (
+                    name === 'findSimilarHistoricalSetups' &&
+                    params.tools.findSimilarHistoricalSetups
+                  ) {
+                    result = await params.tools.findSimilarHistoricalSetups(argSymbol);
+                    params.callbacks.onToolCall({ name, summary: `Vector RAG (${argSymbol})` });
+                  }
+                  return {
+                    id: call.id,
+                    name,
+                    response: { result },
+                    scheduling: FunctionResponseScheduling.WHEN_IDLE,
+                  };
+                }),
+              );
+              if (!closed) {
+                session.sendToolResponse({ functionResponses: responses });
+              }
+            })();
+          }
+        },
+        onerror: (err: unknown) => {
+          params.callbacks.onError({
+            status: 'ERROR',
+            message: extractReadableGeminiError(err, params.locale).message,
+          });
+        },
+        onclose: () => {
+          closed = true;
+          releaseOnce();
+          params.callbacks.onClose();
+        },
+      },
+    });
+
+    return {
+      sendAudioChunk: (base64Pcm16k: string) => {
+        if (closed || !base64Pcm16k) return;
+        session.sendRealtimeInput({
+          audio: { data: base64Pcm16k, mimeType: 'audio/pcm;rate=16000' },
+        });
+      },
+      sendTextPrompt: (text: string) => {
+        if (closed) return;
+        const clean = sanitizeUntrustedText(text, 800);
+        if (!clean) return;
+        session.sendRealtimeInput({ text: clean });
+      },
+      close: () => {
+        if (closed) return;
+        closed = true;
+        releaseOnce();
+        try {
+          session.close();
+        } catch {
+          // ignore close errors
+        }
+      },
+    };
+  } catch (err) {
+    releaseOnce();
+    params.callbacks.onError({
+      status: 'ERROR',
+      message: extractReadableGeminiError(err, params.locale).message,
+    });
+    return null;
+  }
+}
+

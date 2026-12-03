@@ -28,6 +28,8 @@ import type {
   PnlHistoryPoint,
   PortfolioSummary,
   Position,
+  RegimeMemoryOutcomeStatus,
+  RegimeMemoryRecord,
   RiskConfig,
   TradingMode,
   TradingSignal,
@@ -470,6 +472,24 @@ export function initDatabase(): void {
     CREATE INDEX IF NOT EXISTS idx_agent_logs_agent_ts ON agent_logs (agent_id, timestamp_utc DESC);
     CREATE INDEX IF NOT EXISTS idx_audit_logs_ts ON audit_logs (timestamp_utc DESC);
     CREATE INDEX IF NOT EXISTS idx_auto_proposals_status_created ON auto_proposals (status, created_at_utc DESC);
+
+    CREATE TABLE IF NOT EXISTS regime_memories (
+      id TEXT PRIMARY KEY,
+      symbol TEXT NOT NULL,
+      exchange TEXT NOT NULL,
+      market_type TEXT NOT NULL,
+      regime TEXT NOT NULL,
+      direction TEXT NOT NULL,
+      confluence_score REAL NOT NULL,
+      outcome_status TEXT NOT NULL DEFAULT 'ANALYZED',
+      realized_net_usd REAL,
+      r_multiple REAL,
+      summary_text TEXT NOT NULL,
+      embedding_json TEXT NOT NULL,
+      created_at_utc TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_regime_memories_created ON regime_memories (created_at_utc DESC);
+    CREATE INDEX IF NOT EXISTS idx_regime_memories_pair ON regime_memories (symbol, market_type, created_at_utc DESC);
   `);
 
   try {
@@ -908,6 +928,7 @@ export function resetTradingSession(initialMode: TradingMode = 'PAPER'): void {
       DELETE FROM auto_proposals;
       DELETE FROM auto_jobs;
       DELETE FROM auto_execution_state;
+      DELETE FROM regime_memories;
     `);
     try {
       db.prepare(
@@ -1276,6 +1297,17 @@ export function closePositionAtomically(params: {
       details: `Đóng vị thế ${pos.symbol} ${pos.side} @ $${closePrice} (${params.closeReason}), PnL ròng $${realizedNetUsd.toFixed(2)} (${rMultiple >= 0 ? '+' : ''}${rMultiple}R).`,
     });
 
+    try {
+      updateLatestRegimeMemoryOutcome({
+        symbol: pos.symbol,
+        marketType: pos.marketType,
+        realizedNetUsd,
+        rMultiple,
+      });
+    } catch {
+      // Non-fatal if no prior regime memory exists for this symbol
+    }
+
     return {
       closed: true,
       position: pos,
@@ -1540,6 +1572,46 @@ export function getAuditLogs(limit = 60): AuditLogEntry[] {
     details: r.details,
     timestampUtc: r.timestamp_utc,
   }));
+}
+
+export function getClosedTradeOutcomes(limit = 60): Array<{
+  symbol: string;
+  pnlUsd: number;
+  rMultiple: number;
+  closedAtUtc: string;
+}> {
+  const rows = db
+    .prepare(
+      `SELECT details, timestamp_utc FROM audit_logs
+       WHERE category = 'ORDER' AND details LIKE '%PnL ròng $%'
+       ORDER BY timestamp_utc DESC LIMIT ?`,
+    )
+    .all(limit) as Array<{ details: string; timestamp_utc: string }>;
+
+  const outcomes: Array<{
+    symbol: string;
+    pnlUsd: number;
+    rMultiple: number;
+    closedAtUtc: string;
+  }> = [];
+
+  for (const r of rows) {
+    const m = r.details.match(
+      /Đóng vị thế\s+([A-Z0-9/_-]+)\s+\S+.*?PnL ròng \$(-?\d+(?:\.\d+)?)\s+\(([+-]?\d+(?:\.\d+)?)R\)/,
+    );
+    if (!m) continue;
+    const pnlUsd = Number(m[2]);
+    const rMultiple = Number(m[3]);
+    if (Number.isFinite(pnlUsd)) {
+      outcomes.push({
+        symbol: m[1],
+        pnlUsd,
+        rMultiple: Number.isFinite(rMultiple) ? rMultiple : 0,
+        closedAtUtc: r.timestamp_utc,
+      });
+    }
+  }
+  return outcomes;
 }
 
 export function getExchanges(): ExchangeInfo[] {
@@ -2073,10 +2145,10 @@ function runEnterpriseSqliteMigrations(nowIso: string): void {
     );
   `);
 
-  const applied = db.prepare('SELECT version FROM schema_migrations WHERE version = 1').get() as
+  const appliedV1 = db.prepare('SELECT version FROM schema_migrations WHERE version = 1').get() as
     | { version: number }
     | undefined;
-  if (!applied) {
+  if (!appliedV1) {
     createPreMigrationBackupIfNeeded(1);
     const migPath = path.resolve(process.cwd(), 'server/migrations/sqlite/001_v2_enterprise_schema.sql');
     const sql = fs.existsSync(migPath) ? fs.readFileSync(migPath, 'utf8') : SQLITE_V2_FALLBACK_SQL;
@@ -2085,6 +2157,47 @@ function runEnterpriseSqliteMigrations(nowIso: string): void {
       db.prepare('INSERT OR REPLACE INTO schema_migrations (version, name, applied_at_utc) VALUES (?, ?, ?)').run(
         1,
         '001_v2_enterprise_schema',
+        nowIso,
+      );
+    });
+  }
+
+  const appliedV2 = db.prepare('SELECT version FROM schema_migrations WHERE version = 2').get() as
+    | { version: number }
+    | undefined;
+  if (!appliedV2) {
+    runInTransaction(() => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS auth_sessions (
+          token_hash TEXT PRIMARY KEY,
+          actor TEXT NOT NULL,
+          role TEXT NOT NULL,
+          expires_at_ms INTEGER NOT NULL,
+          created_at_utc TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_auth_sessions_exp ON auth_sessions (expires_at_ms);
+
+        CREATE TRIGGER IF NOT EXISTS trg_audit_logs_immutable_update
+        BEFORE UPDATE ON audit_logs
+        BEGIN
+          SELECT RAISE(ABORT, 'audit_logs is strictly append-only (UPDATE forbidden)');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_audit_logs_immutable_delete
+        BEFORE DELETE ON audit_logs
+        BEGIN
+          SELECT RAISE(ABORT, 'audit_logs is strictly append-only (DELETE forbidden)');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_order_state_events_immutable_update
+        BEFORE UPDATE ON order_state_events
+        BEGIN
+          SELECT RAISE(ABORT, 'order_state_events is strictly append-only (UPDATE forbidden)');
+        END;
+      `);
+      db.prepare('INSERT OR REPLACE INTO schema_migrations (version, name, applied_at_utc) VALUES (?, ?, ?)').run(
+        2,
+        '002_auth_sessions_and_audit_immutability',
         nowIso,
       );
     });
@@ -2377,5 +2490,211 @@ export function listAuthCredentials(): Array<{
   }));
 }
 
+export function saveAuthSessionRecord(params: {
+  tokenHash: string;
+  actor: string;
+  role: string;
+  expiresAtMs: number;
+}): void {
+  const nowMs = Date.now();
+  db.prepare('DELETE FROM auth_sessions WHERE expires_at_ms <= ?').run(nowMs);
+  db.prepare(`
+    INSERT OR REPLACE INTO auth_sessions (token_hash, actor, role, expires_at_ms, created_at_utc)
+    VALUES (?, ?, ?, ?, ?)
+  `).run(params.tokenHash, params.actor, params.role, params.expiresAtMs, new Date(nowMs).toISOString());
+}
 
+export function getAuthSessionRecord(tokenHash: string): {
+  tokenHash: string;
+  actor: string;
+  role: string;
+  expiresAtMs: number;
+} | null {
+  try {
+    const row = db
+      .prepare('SELECT token_hash, actor, role, expires_at_ms FROM auth_sessions WHERE token_hash = ?')
+      .get(tokenHash) as
+      | { token_hash: string; actor: string; role: string; expires_at_ms: number }
+      | undefined;
+    if (!row) return null;
+    if (row.expires_at_ms <= Date.now()) {
+      db.prepare('DELETE FROM auth_sessions WHERE token_hash = ?').run(tokenHash);
+      return null;
+    }
+    return {
+      tokenHash: row.token_hash,
+      actor: row.actor,
+      role: row.role,
+      expiresAtMs: row.expires_at_ms,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function deleteAuthSessionRecord(tokenHash: string): boolean {
+  try {
+    const info = db.prepare('DELETE FROM auth_sessions WHERE token_hash = ?').run(tokenHash);
+    return Number(info.changes ?? 0) > 0;
+  } catch {
+    return false;
+  }
+}
+
+export function clearAllAuthSessionRecords(): void {
+  try {
+    db.prepare('DELETE FROM auth_sessions').run();
+  } catch {
+    // ignore before table init
+  }
+}
+
+export function upsertRegimeMemory(
+  record: RegimeMemoryRecord & { embedding: number[] },
+): void {
+  db.prepare(`
+    INSERT OR REPLACE INTO regime_memories (
+      id, symbol, exchange, market_type, regime, direction, confluence_score,
+      outcome_status, realized_net_usd, r_multiple, summary_text, embedding_json, created_at_utc
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    record.id,
+    record.symbol,
+    record.exchange,
+    record.marketType,
+    record.regime,
+    record.direction,
+    record.confluenceScore,
+    record.outcomeStatus,
+    record.realizedNetUsd,
+    record.rMultiple,
+    record.summaryText,
+    JSON.stringify(record.embedding),
+    record.createdAtUtc,
+  );
+
+  const cutoff = db
+    .prepare('SELECT id, created_at_utc FROM regime_memories ORDER BY created_at_utc DESC, id DESC LIMIT 1 OFFSET 399')
+    .get() as { id: string; created_at_utc: string } | undefined;
+  if (cutoff) {
+    db.prepare(
+      'DELETE FROM regime_memories WHERE created_at_utc < ? OR (created_at_utc = ? AND id < ?)',
+    ).run(cutoff.created_at_utc, cutoff.created_at_utc, cutoff.id);
+  }
+}
+
+export function getRegimeMemories(limit = 40): RegimeMemoryRecord[] {
+  const rows = db
+    .prepare(
+      `SELECT id, symbol, exchange, market_type, regime, direction, confluence_score,
+              outcome_status, realized_net_usd, r_multiple, summary_text, created_at_utc
+       FROM regime_memories
+       ORDER BY created_at_utc DESC
+       LIMIT ?`,
+    )
+    .all(limit) as Array<{
+    id: string;
+    symbol: string;
+    exchange: string;
+    market_type: string;
+    regime: string;
+    direction: string;
+    confluence_score: number;
+    outcome_status: string;
+    realized_net_usd: number | null;
+    r_multiple: number | null;
+    summary_text: string;
+    created_at_utc: string;
+  }>;
+
+  return rows.map((r) => ({
+    id: r.id,
+    symbol: r.symbol,
+    exchange: r.exchange,
+    marketType: r.market_type as RegimeMemoryRecord['marketType'],
+    regime: r.regime,
+    direction: r.direction as RegimeMemoryRecord['direction'],
+    confluenceScore: r.confluence_score,
+    outcomeStatus: r.outcome_status as RegimeMemoryOutcomeStatus,
+    realizedNetUsd: r.realized_net_usd,
+    rMultiple: r.r_multiple,
+    summaryText: r.summary_text,
+    createdAtUtc: r.created_at_utc,
+  }));
+}
+
+export function getRegimeMemoriesWithVectors(
+  limit = 250,
+): Array<RegimeMemoryRecord & { embedding: number[] }> {
+  const rows = db
+    .prepare('SELECT * FROM regime_memories ORDER BY created_at_utc DESC LIMIT ?')
+    .all(limit) as Array<{
+    id: string;
+    symbol: string;
+    exchange: string;
+    market_type: string;
+    regime: string;
+    direction: string;
+    confluence_score: number;
+    outcome_status: string;
+    realized_net_usd: number | null;
+    r_multiple: number | null;
+    summary_text: string;
+    embedding_json: string;
+    created_at_utc: string;
+  }>;
+
+  const out: Array<RegimeMemoryRecord & { embedding: number[] }> = [];
+  for (const r of rows) {
+    const embedding = safeJsonParse<number[]>(r.embedding_json, []);
+    if (!Array.isArray(embedding) || embedding.length === 0) continue;
+    out.push({
+      id: r.id,
+      symbol: r.symbol,
+      exchange: r.exchange,
+      marketType: r.market_type as RegimeMemoryRecord['marketType'],
+      regime: r.regime,
+      direction: r.direction as RegimeMemoryRecord['direction'],
+      confluenceScore: r.confluence_score,
+      outcomeStatus: r.outcome_status as RegimeMemoryOutcomeStatus,
+      realizedNetUsd: r.realized_net_usd,
+      rMultiple: r.r_multiple,
+      summaryText: r.summary_text,
+      embedding,
+      createdAtUtc: r.created_at_utc,
+    });
+  }
+  return out;
+}
+
+export function countRegimeMemories(): number {
+  const row = db.prepare('SELECT COUNT(*) as c FROM regime_memories').get() as { c: number };
+  return Number(row?.c ?? 0);
+}
+
+export function updateLatestRegimeMemoryOutcome(params: {
+  symbol: string;
+  marketType: string;
+  realizedNetUsd: number;
+  rMultiple: number;
+}): number {
+  const outcomeStatus: RegimeMemoryOutcomeStatus =
+    params.realizedNetUsd >= 0 ? 'WIN' : 'LOSS';
+  const latest = db
+    .prepare(
+      `SELECT id FROM regime_memories
+       WHERE UPPER(symbol) = UPPER(?) AND market_type = ? AND outcome_status IN ('OPEN', 'ANALYZED')
+       ORDER BY created_at_utc DESC
+       LIMIT 1`,
+    )
+    .get(params.symbol, params.marketType) as { id: string } | undefined;
+
+  if (!latest) return 0;
+  const info = db
+    .prepare(
+      'UPDATE regime_memories SET outcome_status = ?, realized_net_usd = ?, r_multiple = ? WHERE id = ?',
+    )
+    .run(outcomeStatus, params.realizedNetUsd, params.rMultiple, latest.id);
+  return Number(info.changes ?? 0);
+}
 

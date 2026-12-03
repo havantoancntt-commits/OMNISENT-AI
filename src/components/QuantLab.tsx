@@ -56,8 +56,8 @@ export const QuantLab: React.FC<QuantLabProps> = ({
   const [leverage, setLeverage] = useState(2);
   const [feeRateBps, setFeeRateBps] = useState(5);
   const [slippageBps, setSlippageBps] = useState(3);
-  const [stopLossAtrMult, setStopLossAtrMult] = useState(1.65);
-  const [takeProfitAtrMult, setTakeProfitAtrMult] = useState(2.75);
+  const [stopLossAtrMult, setStopLossAtrMult] = useState(1.55);
+  const [takeProfitAtrMult, setTakeProfitAtrMult] = useState(2.35);
   const [useTrailingProfitLock, setUseTrailingProfitLock] = useState(true);
   const [monteCarloRuns, setMonteCarloRuns] = useState(100);
 
@@ -318,9 +318,14 @@ export const QuantLab: React.FC<QuantLabProps> = ({
                 </option>
               ))}
             </select>
-            <p className="mt-1.5 rounded-lg border border-slate-800/80 bg-[#070B12] px-2.5 py-2 text-[11px] leading-relaxed text-slate-400">
+            <div className="mt-1.5 rounded-lg border border-slate-800/80 bg-[#070B12] px-2.5 py-2 text-[11px] leading-relaxed text-slate-400">
+              <span className="mb-0.5 block font-mono text-[10px] uppercase tracking-wider text-cyan-400">
+                {selectedStrategyMeta.tier === 'QUANT_ELITE'
+                  ? 'Quant Elite Ensemble'
+                  : 'Institutional Alpha'}
+              </span>
               {selectedStrategyMeta.description}
-            </p>
+            </div>
           </div>
 
           <div className="grid grid-cols-2 gap-3">

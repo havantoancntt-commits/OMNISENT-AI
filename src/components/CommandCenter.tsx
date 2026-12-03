@@ -113,6 +113,33 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
   const activeSignal = selectedSignal;
   const latestAnySignal = signals[0] ?? null;
   const isEmergency = tradingMode === 'EMERGENCY_STOP';
+  const [workspace3dReady, setWorkspace3dReady] = useState(false);
+
+  useEffect(() => {
+    if (workspace3dReady) return;
+    let idleId: number | null = null;
+    let timeoutId: number | null = null;
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    const triggerMount = () => {
+      setWorkspace3dReady(true);
+    };
+    if (typeof win.requestIdleCallback === 'function') {
+      timeoutId = window.setTimeout(() => {
+        idleId = win.requestIdleCallback!(triggerMount, { timeout: 900 });
+      }, 450);
+    } else {
+      timeoutId = window.setTimeout(triggerMount, 750);
+    }
+    return () => {
+      if (timeoutId !== null) window.clearTimeout(timeoutId);
+      if (idleId !== null && typeof win.cancelIdleCallback === 'function') {
+        win.cancelIdleCallback(idleId);
+      }
+    };
+  }, [workspace3dReady]);
 
   const feedHealth = useMemo(() => computeFeedHealthMetrics(tickers), [tickers]);
   const prevPricesRef = useRef<Record<string, number>>({});
@@ -269,27 +296,69 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
               </p>
             </div>
           </div>
-          <Suspense
-            fallback={
-              <div
-                aria-busy="true"
-                className="flex h-[320px] items-center justify-center rounded-xl border border-slate-800/90 bg-[#090F1A] text-xs text-slate-400 animate-pulse sm:h-[400px]"
-              >
-                {t('cmd.room3d.title')}...
+          {workspace3dReady ? (
+            <Suspense
+              fallback={
+                <div
+                  aria-busy="true"
+                  className="flex h-[320px] items-center justify-center rounded-xl border border-slate-800/90 bg-[#090F1A] text-xs text-slate-400 animate-pulse sm:h-[400px]"
+                >
+                  {t('cmd.room3d.title')}...
+                </div>
+              }
+            >
+              <Workspace3D
+                agents={agents}
+                selectedTicker={selectedTicker}
+                orderBook={orderBook}
+                portfolio={portfolio}
+                tradingMode={tradingMode}
+                latestSignal={activeSignal}
+                compact
+                onExpandFull={() => onNavigate('workspace3d')}
+              />
+            </Suspense>
+          ) : (
+            <div className="flex h-[320px] flex-col justify-between rounded-xl border border-slate-800/90 bg-gradient-to-br from-[#0B1220] via-[#090F1A] to-[#070B12] p-5 sm:h-[400px]">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="h-2 w-2 rounded-full bg-cyan-400 animate-pulse" />
+                  <span className="font-mono text-xs font-semibold text-cyan-300">
+                    {t('cmd.room3d.title')} · {onlineAgents}/{agents.length || 19} AI AGENTS READY
+                  </span>
+                </div>
+                {selectedTicker && (
+                  <span className="rounded border border-slate-700/80 bg-slate-900/80 px-2 py-0.5 font-mono text-xs text-slate-200">
+                    {selectedTicker.symbol} · {formatAssetPrice(selectedTicker.lastPrice)}
+                  </span>
+                )}
               </div>
-            }
-          >
-            <Workspace3D
-              agents={agents}
-              selectedTicker={selectedTicker}
-              orderBook={orderBook}
-              portfolio={portfolio}
-              tradingMode={tradingMode}
-              latestSignal={activeSignal}
-              compact
-              onExpandFull={() => onNavigate('workspace3d')}
-            />
-          </Suspense>
+              <div className="my-auto flex flex-col items-center text-center">
+                <Cpu className="h-8 w-8 text-cyan-400/80" />
+                <p className="mt-2 max-w-md text-xs text-slate-300">{t('cmd.room3d.desc')}</p>
+                <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setWorkspace3dReady(true)}
+                    className="min-h-[36px] rounded-lg border border-cyan-500/50 bg-cyan-500/15 px-3.5 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/25"
+                  >
+                    {t('cmd.room3d.title')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('workspace3d')}
+                    className="min-h-[36px] rounded-lg border border-slate-700 bg-slate-900/80 px-3.5 text-xs font-medium text-slate-200 hover:border-cyan-500/40"
+                  >
+                    3D Fullscreen
+                  </button>
+                </div>
+              </div>
+              <div className="flex items-center justify-between font-mono text-[11px] text-slate-500">
+                <span>FAST_BOOT_PRIORITY</span>
+                <span>{tradingMode}</span>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Right Column: Full-Market Signal Pulse & Quick Multi-Agent Signal */}
@@ -547,7 +616,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
                 </div>
                 {activeSignal.quantAlpha && (
                   <div className="rounded-lg border border-cyan-500/25 bg-cyan-500/5 px-2.5 py-1.5 font-mono text-[11px] tabular-nums text-cyan-200">
-                    Adaptive Alpha v4 · {activeSignal.quantAlpha.regimeMode} ·{' '}
+                    Adaptive Alpha v5 · {activeSignal.quantAlpha.regimeMode} ·{' '}
                     {activeSignal.quantAlpha.confluenceScore}/100 (
                     {activeSignal.quantAlpha.passedFactors}/{activeSignal.quantAlpha.totalFactors}{' '}
                     {t('cmd.ai.factorsUnit')} · {t('cmd.ai.riskLabel')}{' '}
@@ -593,6 +662,21 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
                                 activeSignal.quantIntel.liquidationRadar.nearestShortLiqPrice,
                               )
                             : '--',
+                        })}
+                      </div>
+                    )}
+                    {activeSignal.quantIntel.conformal && (
+                      <div className="border-t border-slate-800/80 pt-1 text-[10px] text-emerald-300">
+                        {t('alphaV3.cmdLine', {
+                          prob: activeSignal.quantIntel.conformal.calibratedWinProbPct.toFixed(1),
+                          lo: activeSignal.quantIntel.conformal.lowerBoundPct.toFixed(1),
+                          hi: activeSignal.quantIntel.conformal.upperBoundPct.toFixed(1),
+                          lead: activeSignal.quantIntel.crossExchangeRadar?.leadVenue ?? activeSignal.exchange,
+                          basis:
+                            activeSignal.quantIntel.crossExchangeRadar?.spotPerpBasisBps !== null &&
+                            activeSignal.quantIntel.crossExchangeRadar?.spotPerpBasisBps !== undefined
+                              ? `${activeSignal.quantIntel.crossExchangeRadar.spotPerpBasisBps >= 0 ? '+' : ''}${activeSignal.quantIntel.crossExchangeRadar.spotPerpBasisBps.toFixed(1)} bps`
+                              : 'N/A',
                         })}
                       </div>
                     )}

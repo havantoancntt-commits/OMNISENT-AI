@@ -18,6 +18,8 @@ export interface MarketDirectoryEntry {
   low24h?: number;
   fundingRatePct?: number | null;
   openInterestUsd?: number | null;
+  updatedAtMs?: number;
+  latencyMs?: number;
 }
 
 const COIN_ALIAS_MAP: Record<string, string[]> = {

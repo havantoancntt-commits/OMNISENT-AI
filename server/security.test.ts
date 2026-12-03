@@ -16,6 +16,8 @@ let marketFeedModule: typeof import('../server/marketFeed.ts');
 let httpServer: import('node:http').Server;
 let baseUrl = '';
 
+let wsHandles: ReturnType<typeof serverModule.attachWebSocketServers> | null = null;
+
 before(async () => {
   dbModule = await import('../server/db.ts');
   securityModule = await import('../server/security.ts');
@@ -26,6 +28,7 @@ before(async () => {
   await new Promise<void>((resolve) => {
     httpServer.once('listening', resolve);
   });
+  wsHandles = serverModule.attachWebSocketServers(httpServer);
   const addr = httpServer.address();
   assert.ok(addr && typeof addr === 'object');
   baseUrl = `http://127.0.0.1:${addr.port}`;
@@ -38,9 +41,17 @@ after(async () => {
   delete process.env.OMNISENT_EXCHANGE_TOKEN;
   delete process.env.VAULT_ENCRYPTION_KEY;
   delete process.env.ALLOW_UNAUTH_DEV;
+  delete process.env.CRON_SECRET;
+  delete process.env.DATABASE_URL;
   securityModule?.clearAllInMemorySessions?.();
   try {
     serverModule?.clearAutonomousReplenishmentTimer?.();
+  } catch {
+    // ignore
+  }
+  try {
+    wsHandles?.wss.close();
+    wsHandles?.liveVoiceWss.close();
   } catch {
     // ignore
   }
@@ -531,5 +542,279 @@ test('CORS allows same-origin reverse-proxy x-forwarded-host and bootstrap?full=
   assert.ok(typeof bootJson.ledgerEpoch === 'string' && bootJson.ledgerEpoch.length > 0);
   assert.ok(bootJson.portfolio && typeof bootJson.portfolio.totalEquityUsd === 'number');
   assert.ok(bootJson.riskConfig);
+});
+
+test('AI Vector Memory RAG & Neural TTS routes enforce RBAC, fail closed when unconfigured, and label closed trade outcomes', async () => {
+  const prevAdmin = process.env.OMNISENT_ADMIN_TOKEN;
+  const prevTrader = process.env.OMNISENT_TRADER_TOKEN;
+  const prevGeminiKey = process.env.GEMINI_API_KEY;
+  process.env.OMNISENT_ADMIN_TOKEN = 'admin-ai-memory-test-token';
+  process.env.OMNISENT_TRADER_TOKEN = 'trader-ai-memory-test-token';
+  delete process.env.GEMINI_API_KEY;
+
+  try {
+    // 1. Unauthenticated requests to AI memory / TTS must return 401
+    const unauthMem = await fetch(`${baseUrl}/api/ai/memory`);
+    assert.equal(unauthMem.status, 401);
+
+    const unauthTts = await fetch(`${baseUrl}/api/ai/briefing-tts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ symbol: 'BTC/USDT' }),
+    });
+    assert.equal(unauthTts.status, 401);
+
+    // 2. Trader-authenticated requests fail closed cleanly with UNCONFIGURED when no GEMINI_API_KEY is present
+    const memIdxRes = await fetch(`${baseUrl}/api/ai/memory/index`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer trader-ai-memory-test-token',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ symbol: 'BTC/USDT', marketType: 'PERPETUAL', exchange: 'Binance', locale: 'vi' }),
+    });
+    assert.equal(memIdxRes.status, 200);
+    const memIdxJson = (await memIdxRes.json()) as { status: string };
+    assert.equal(memIdxJson.status, 'UNCONFIGURED');
+
+    const ttsRes = await fetch(`${baseUrl}/api/ai/briefing-tts`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer trader-ai-memory-test-token',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ symbol: 'BTC/USDT', marketType: 'PERPETUAL', exchange: 'Binance', locale: 'en' }),
+    });
+    assert.equal(ttsRes.status, 200);
+    const ttsJson = (await ttsRes.json()) as { briefing: { status: string; audioBase64?: string } };
+    assert.equal(ttsJson.briefing.status, 'UNCONFIGURED');
+    assert.equal(ttsJson.briefing.audioBase64, undefined);
+
+    // 3. Direct DB storage + automatic WIN/LOSS outcome labeling when closing a position atomically
+    dbModule.upsertRegimeMemory({
+      id: 'MEM-SEC-TEST-1',
+      symbol: 'BTC/USDT',
+      exchange: 'Binance',
+      marketType: 'PERPETUAL',
+      regime: 'STRONG_BULL',
+      direction: 'LONG',
+      confluenceScore: 91,
+      outcomeStatus: 'OPEN',
+      realizedNetUsd: null,
+      rMultiple: null,
+      summaryText: 'BTC/USDT trend setup prior',
+      createdAtUtc: new Date().toISOString(),
+      embedding: [0.7, 0.2, 0.1],
+    });
+
+    const vectors = dbModule.getRegimeMemoriesWithVectors(20);
+    assert.ok(vectors.some((v) => v.id === 'MEM-SEC-TEST-1' && v.embedding.length === 3));
+
+    dbModule.openPositionAtomically({
+      order: {
+        id: 'ORD-MEM-1',
+        idempotencyKey: 'idem-mem-test-1',
+        symbol: 'BTC/USDT',
+        exchange: 'Binance',
+        marketType: 'PERPETUAL',
+        side: 'LONG',
+        orderType: 'MARKET',
+        quantity: 0.1,
+        price: 90_000,
+        stopLoss: 88_000,
+        takeProfit: 95_000,
+        leverage: 2,
+        feesUsd: 3.6,
+        slippageUsd: 1.5,
+        status: 'FILLED',
+        riskDecision: 'APPROVE',
+        mode: 'PAPER',
+        strategyName: 'Momentum',
+        createdAtUtc: new Date().toISOString(),
+      },
+      position: {
+        id: 'POS-MEM-1',
+        symbol: 'BTC/USDT',
+        exchange: 'Binance',
+        marketType: 'PERPETUAL',
+        side: 'LONG',
+        quantity: 0.1,
+        entryPrice: 90_000,
+        markPrice: 92_000,
+        stopLoss: 88_000,
+        takeProfit: 95_000,
+        leverage: 2,
+        marginUsd: 4_500,
+        unrealizedPnlUsd: 200,
+        unrealizedPnlPct: 4.4,
+        liquidationPrice: 46_000,
+        fundingPaidUsd: 0,
+        strategyName: 'Momentum',
+        mode: 'PAPER',
+        openedAtUtc: new Date().toISOString(),
+      },
+      feeUsd: 3.6,
+      auditActor: 'TEST_TRADER',
+      auditAction: 'MANUAL_ORDER',
+      auditDetails: 'Open position for regime memory outcome test',
+    });
+
+    const closed = dbModule.closePositionAtomically({
+      positionId: 'POS-MEM-1',
+      resolveClosePrice: () => 92_000,
+      closeReason: 'TAKE_PROFIT',
+      idempotencyPrefix: 'test-mem-close',
+      actor: 'TEST_TRADER',
+      auditAction: 'MANUAL_CLOSE',
+    });
+    assert.equal(closed.closed, true);
+
+    const updatedMem = dbModule.getRegimeMemories(20).find((m) => m.id === 'MEM-SEC-TEST-1');
+    assert.ok(updatedMem);
+    assert.equal(updatedMem.outcomeStatus, 'WIN');
+    assert.ok(typeof updatedMem.realizedNetUsd === 'number' && updatedMem.realizedNetUsd > 0);
+    assert.ok(typeof updatedMem.rMultiple === 'number' && updatedMem.rMultiple > 0);
+  } finally {
+    if (prevAdmin !== undefined) process.env.OMNISENT_ADMIN_TOKEN = prevAdmin;
+    else delete process.env.OMNISENT_ADMIN_TOKEN;
+    if (prevTrader !== undefined) process.env.OMNISENT_TRADER_TOKEN = prevTrader;
+    else delete process.env.OMNISENT_TRADER_TOKEN;
+    if (prevGeminiKey !== undefined) process.env.GEMINI_API_KEY = prevGeminiKey;
+    else delete process.env.GEMINI_API_KEY;
+  }
+});
+
+test('WebSocket rejects ?token= URL queries, masks private data until first-frame AUTH, and fails closed on /ws/live-voice', async () => {
+  const { WebSocket } = await import('ws');
+  const prevAdmin = process.env.OMNISENT_ADMIN_TOKEN;
+  const prevTrader = process.env.OMNISENT_TRADER_TOKEN;
+  process.env.OMNISENT_ADMIN_TOKEN = 'ws-admin-secret-12345';
+  process.env.OMNISENT_TRADER_TOKEN = 'ws-trader-secret-12345';
+
+  const wsBase = baseUrl.replace(/^http/, 'ws');
+  try {
+    // 1. Any ?token= query parameter in WS URL must be rejected with HTTP 401 before upgrade
+    const rejectedUrlToken = await new Promise<number>((resolve) => {
+      const sock = new WebSocket(`${wsBase}/ws?token=ws-trader-secret-12345`);
+      sock.once('unexpected-response', (_req, res) => {
+        resolve(res.statusCode ?? 0);
+      });
+      sock.once('error', () => {});
+    });
+    assert.equal(rejectedUrlToken, 401);
+
+    // 2. Clean /ws connection starts unauthenticated (redacted private fields), then upgrades via first-frame AUTH
+    const msgs: Array<Record<string, unknown>> = [];
+    await new Promise<void>((resolve, reject) => {
+      const sock = new WebSocket(`${wsBase}/ws`);
+      const timer = setTimeout(() => {
+        sock.close();
+        reject(new Error('Timeout waiting for WS AUTH upgrade telemetry'));
+      }, 3000);
+
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString()) as Record<string, unknown>;
+        msgs.push(parsed);
+        if (msgs.length === 1) {
+          assert.equal(parsed.authenticated, false);
+          assert.equal(parsed.portfolio, null);
+          assert.deepEqual(parsed.positions, []);
+          sock.send(JSON.stringify({ type: 'AUTH', token: 'ws-trader-secret-12345' }));
+        } else if (parsed.type === 'TELEMETRY_UPDATE' && parsed.authenticated === true) {
+          assert.ok(parsed.portfolio && typeof parsed.portfolio === 'object');
+          clearTimeout(timer);
+          sock.close();
+          resolve();
+        }
+      });
+      sock.once('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+    assert.ok(msgs.some((m) => m.type === 'AUTH_ACK' && m.authenticated === true));
+
+    // 3. /ws/live-voice fails closed with 1008 UNAUTHORIZED if invalid AUTH sent
+    const lvCloseCode = await new Promise<number>((resolve) => {
+      const lv = new WebSocket(`${wsBase}/ws/live-voice`);
+      lv.on('open', () => {
+        lv.send(JSON.stringify({ type: 'AUTH', token: 'wrong-token' }));
+      });
+      lv.once('close', (code) => resolve(code));
+      lv.once('error', () => {});
+    });
+    assert.equal(lvCloseCode, 1008);
+  } finally {
+    if (prevAdmin !== undefined) process.env.OMNISENT_ADMIN_TOKEN = prevAdmin;
+    else delete process.env.OMNISENT_ADMIN_TOKEN;
+    if (prevTrader !== undefined) process.env.OMNISENT_TRADER_TOKEN = prevTrader;
+    else delete process.env.OMNISENT_TRADER_TOKEN;
+  }
+});
+
+test('SQLite persistent auth_sessions, append-only audit_logs immutability triggers, CRON_SECRET guard, and PostgreSQL negative probe work accurately', async () => {
+  // 1. Session persisted in SQLite auth_sessions survives logout/revocation verification
+  const issued = securityModule.issueInMemorySessionToken('OPS_USER', 'TRADER');
+  const verifiedBefore = securityModule.verifySuppliedToken(issued.token);
+  assert.equal(verifiedBefore.authenticated, true);
+  assert.equal(verifiedBefore.role, 'TRADER');
+  assert.equal(securityModule.revokeInMemorySessionToken(issued.token), true);
+  const verifiedAfter = securityModule.verifySuppliedToken(issued.token);
+  assert.equal(verifiedAfter.authenticated, false);
+
+  // 2. Append-only immutability triggers prevent tampering with audit_logs via UPDATE or DELETE
+  dbModule.appendAuditLog({
+    category: 'SECURITY',
+    severity: 'INFO',
+    actor: 'IMMUTABILITY_TEST',
+    action: 'TEST_IMMUTABLE_ENTRY',
+    details: 'Immutable ledger record',
+  });
+  const latest = dbModule.getAuditLogs(1)[0];
+  assert.ok(latest);
+  assert.throws(() => {
+    dbModule.db.prepare('UPDATE audit_logs SET details = ? WHERE id = ?').run('tampered', latest.id);
+  }, /append-only/);
+  assert.throws(() => {
+    dbModule.db.prepare('DELETE FROM audit_logs WHERE id = ?').run(latest.id);
+  }, /append-only/);
+
+  // 3. CRON_SECRET guards POST /api/auto-trade/cron cleanly
+  process.env.CRON_SECRET = 'cron-secret-value-2026';
+  try {
+    const unauthCron = await fetch(`${baseUrl}/api/auto-trade/cron`, { method: 'POST' });
+    assert.equal(unauthCron.status, 401);
+
+    const authCron = await fetch(`${baseUrl}/api/auto-trade/cron`, {
+      method: 'POST',
+      headers: { 'X-Cron-Secret': 'cron-secret-value-2026' },
+    });
+    assert.equal(authCron.status, 200);
+    const cronBody = (await authCron.json()) as { ok: boolean; schedulerState: string };
+    assert.equal(cronBody.ok, true);
+    assert.ok(typeof cronBody.schedulerState === 'string' && cronBody.schedulerState.length > 0);
+  } finally {
+    delete process.env.CRON_SECRET;
+  }
+
+  // 4. Negative PostgreSQL probe with unreachable port reports honest fallback + error (never false connected=true)
+  const { closePostgresPool, resolveStorageBackendStatus, verifyPostgresConnection } = await import(
+    '../server/dbAdapter.ts'
+  );
+  process.env.DATABASE_URL = 'postgresql://omnisent:pw@127.0.0.1:59999/omnisent?sslmode=disable';
+  try {
+    const probe = await verifyPostgresConnection(800);
+    assert.equal(probe.configured, true);
+    assert.equal(probe.connected, false);
+    assert.ok(typeof probe.error === 'string' && probe.error.length > 0);
+    const diag = resolveStorageBackendStatus();
+    assert.equal(diag.postgresPoolReady, true);
+    assert.equal(diag.postgresConnected, false);
+    assert.equal(diag.activeDriver, 'POSTGRES_UNREACHABLE_SQLITE_FALLBACK');
+    assert.equal(diag.multiInstanceSafe, false);
+  } finally {
+    delete process.env.DATABASE_URL;
+    await closePostgresPool();
+  }
 });
 

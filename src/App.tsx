@@ -18,6 +18,7 @@ import { useI18n } from './i18n/I18nContext';
 import {
   apiFetch,
   buildAuthenticatedWsUrl,
+  buildWsAuthFrame,
   clearAuthSession,
   setAuthSession,
   subscribeAuthRequired,
@@ -275,6 +276,7 @@ export default function App() {
   );
   const [actionError, setActionError] = useState<string | null>(null);
   const wsSyncTimerRef = useRef<number | null>(null);
+  const activeWsRef = useRef<WebSocket | null>(null);
   const fullRetryTimerRef = useRef<number | null>(null);
   const fullRetryAttemptRef = useRef<number>(0);
   const fullFetchSeqRef = useRef<number>(0);
@@ -844,6 +846,18 @@ export default function App() {
     const unsubSession = subscribeAuthSession((next) => {
       setAuthSessionState(next);
       void refreshAuthStatus();
+      if (next.token) {
+        const frame = buildWsAuthFrame();
+        const sock = activeWsRef.current;
+        if (frame && sock && sock.readyState === WebSocket.OPEN) {
+          try {
+            sock.send(frame);
+          } catch {
+            // ignore
+          }
+        }
+        void fetchAllState({ forceAuthoritative: true });
+      }
     });
     const unsubRequired = subscribeAuthRequired((detail) => {
       setAuthErrorMsg(detail.message ?? null);
@@ -862,7 +876,7 @@ export default function App() {
 
   // Bootstrap initial state, WebSocket telemetry stream, serverless Direct OKX WS & PWA lifecycle resume sync
   useEffect(() => {
-    void fetchAllState();
+    void fetchFastBootstrap();
 
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${proto}//${window.location.host}/ws`;
@@ -1092,10 +1106,19 @@ export default function App() {
       }
       try {
         ws = new WebSocket(buildAuthenticatedWsUrl(wsUrl));
+        activeWsRef.current = ws;
         ws.onerror = () => {
           // handled on close
         };
         ws.onopen = () => {
+          const authFrame = buildWsAuthFrame();
+          if (authFrame && ws && ws.readyState === WebSocket.OPEN) {
+            try {
+              ws.send(authFrame);
+            } catch {
+              // ignore transient send error
+            }
+          }
           const isReconnectOrRecovery =
             everOpened ||
             syncTrackerRef.current.staleCacheRecoveryPending ||
@@ -1114,6 +1137,9 @@ export default function App() {
         ws.onmessage = (ev) => {
           try {
             const msg = JSON.parse(ev.data);
+            if (msg.type === 'AUTH_ACK') {
+              return;
+            }
             if (msg.type === 'PRICE_TICK_UPDATE') {
               const incomingRev =
                 typeof msg.stateRevision === 'number' ? msg.stateRevision : null;
@@ -1122,8 +1148,9 @@ export default function App() {
               const wasPendingRecovery = syncTrackerRef.current.staleCacheRecoveryPending;
               const reconciled = reconcileMarketPortfolioPositions({
                 incomingTickers: Array.isArray(msg.tickers) ? (msg.tickers as MarketTicker[]) : undefined,
-                incomingPortfolio: msg.portfolio as PortfolioSummary | undefined,
-                incomingPositions: Array.isArray(msg.positions) ? (msg.positions as Position[]) : undefined,
+                incomingPortfolio: msg.portfolio ? (msg.portfolio as PortfolioSummary) : undefined,
+                incomingPositions:
+                  msg.portfolio && Array.isArray(msg.positions) ? (msg.positions as Position[]) : undefined,
                 incomingRevision: incomingRev,
                 incomingEpoch,
                 incomingServerUtc: typeof msg.serverUtc === 'string' ? msg.serverUtc : null,
@@ -1202,14 +1229,18 @@ export default function App() {
               const wasPendingRecovery = syncTrackerRef.current.staleCacheRecoveryPending;
               const reconciled = reconcileMarketPortfolioPositions({
                 incomingTickers: Array.isArray(msg.tickers) ? (msg.tickers as MarketTicker[]) : undefined,
-                incomingPortfolio: msg.portfolio as PortfolioSummary | undefined,
-                incomingPositions: Array.isArray(msg.positions) ? (msg.positions as Position[]) : undefined,
+                incomingPortfolio: msg.portfolio ? (msg.portfolio as PortfolioSummary) : undefined,
+                incomingPositions:
+                  msg.portfolio && Array.isArray(msg.positions) ? (msg.positions as Position[]) : undefined,
                 incomingRevision: incomingRev,
                 incomingEpoch,
                 incomingServerUtc: typeof msg.serverUtc === 'string' ? msg.serverUtc : null,
               });
               if (msg.pnlPoint) {
                 setPnlHistory((prev) => appendPnlPoint(prev, msg.pnlPoint as PnlHistoryPoint));
+              }
+              if (msg.correlationGuard) {
+                setCorrelationGuard(msg.correlationGuard as PortfolioCorrelationGuard);
               }
               if (msg.tradingMode && reconciled.acceptedStructuralState) {
                 setTradingMode(msg.tradingMode);
@@ -2384,6 +2415,9 @@ export default function App() {
                     }
                     if (Array.isArray(orderResult.orders)) {
                       setOrders(orderResult.orders);
+                    }
+                    if (orderResult.correlationGuard) {
+                      setCorrelationGuard(orderResult.correlationGuard);
                     }
                     if (orderResult.pnlPoint) {
                       setPnlHistory((prev) => appendPnlPoint(prev, orderResult.pnlPoint!));

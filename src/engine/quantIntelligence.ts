@@ -1,4 +1,10 @@
 import { calculateATR, calculateBollingerBands, calculateSMA, calculateVWAP } from './indicators.ts';
+import {
+  computeConformalCalibration,
+  computeCrossExchangeBasisRadar,
+  computePortfolioTailRisk,
+  type ClosedTradeOutcome,
+} from './institutionalAlphaV3.ts';
 import { computeLiquidationRadar } from './liquidationRadar.ts';
 import { computeQuantAlgorithmsV2Snapshot } from './quantAlgorithms.ts';
 import type {
@@ -12,6 +18,7 @@ import type {
   OrderBookSnapshot,
   OrderFlowBias,
   PortfolioCorrelationGuard,
+  PortfolioSummary,
   Position,
   QuantIntelligenceSnapshot,
   RiskConfig,
@@ -37,7 +44,7 @@ export function computeHurstRegime(candles: Candle[]): HurstRegimeResult {
   if (sampleBars < 24) {
     return {
       hurstExponent: 0.5,
-      efficiencyRatio: 0.2,
+      efficiencyRatio: 0,
       regimeClass: 'RANDOM_WALK_NOISE',
       sampleBars,
     };
@@ -300,6 +307,8 @@ export function computeQuantIntelligenceSnapshot(params: {
   candles: Candle[];
   orderBook?: OrderBookSnapshot | null;
   ticker?: MarketTicker | null;
+  allTickers?: MarketTicker[];
+  closedOutcomes?: ClosedTradeOutcome[];
   winProbability: number;
   riskReward: number;
   riskConfig: RiskConfig;
@@ -311,13 +320,6 @@ export function computeQuantIntelligenceSnapshot(params: {
     params.orderBook,
     params.ticker,
   );
-  const kelly = computeKellyAllocation({
-    winProbability: params.winProbability,
-    riskReward: params.riskReward,
-    volatility24hPct: params.ticker?.volatility24hPct ?? 3.5,
-    riskConfig: params.riskConfig,
-    accountEquityUsd: params.accountEquityUsd,
-  });
 
   // Composite Quantitative Edge Score (0-100)
   let score = 48;
@@ -338,8 +340,6 @@ export function computeQuantIntelligenceSnapshot(params: {
   }
   if (microstructure.fvgSignal !== 'NONE') score += 5;
   if (microstructure.liquiditySweep !== 'NONE') score += 6;
-  if (kelly.positiveEdge) score += Math.min(12, Math.round(kelly.quarterKellyPct * 4));
-  else score -= 12;
 
   const liquidationRadar = computeLiquidationRadar({
     candles: params.candles,
@@ -354,7 +354,48 @@ export function computeQuantIntelligenceSnapshot(params: {
     ticker: params.ticker,
   });
 
+  const conformal = computeConformalCalibration({
+    rawWinProb: params.winProbability,
+    candles: params.candles,
+    quantV2,
+    hurst,
+    closedOutcomes: params.closedOutcomes,
+    riskConfig: params.riskConfig,
+  });
+
+  const candleSlice24 = params.candles.slice(-24);
+  const lastCandleClose = candleSlice24[candleSlice24.length - 1]?.close ?? 0;
+  const candleVol24Pct =
+    candleSlice24.length >= 2 && lastCandleClose > 0
+      ? ((Math.max(...candleSlice24.map((c) => c.high)) - Math.min(...candleSlice24.map((c) => c.low))) /
+          lastCandleClose) *
+        100
+      : 0;
+  const effectiveVol24hPct =
+    params.ticker?.volatility24hPct && params.ticker.volatility24hPct > 0
+      ? params.ticker.volatility24hPct
+      : candleVol24Pct > 0
+        ? candleVol24Pct
+        : quantV2.garmanKlass.shortVolPct * Math.sqrt(24);
+
+  const kelly = computeKellyAllocation({
+    winProbability: conformal.calibratedWinProbPct / 100,
+    riskReward: params.riskReward,
+    volatility24hPct: effectiveVol24hPct,
+    riskConfig: params.riskConfig,
+    accountEquityUsd: params.accountEquityUsd,
+  });
+
+  if (kelly.positiveEdge) score += Math.min(12, Math.round(kelly.quarterKellyPct * 4));
+  else score -= 12;
+
+  const crossExchangeRadar = computeCrossExchangeBasisRadar({
+    activeTicker: params.ticker,
+    allTickers: params.allTickers,
+  });
+
   score += quantV2.edgeDeltaScore;
+  if (crossExchangeRadar?.singleVenueOutlier) score -= 10;
 
   return {
     hurst,
@@ -362,30 +403,75 @@ export function computeQuantIntelligenceSnapshot(params: {
     kelly,
     liquidationRadar,
     quantV2,
+    conformal,
+    crossExchangeRadar,
     compositeEdgeScore: Math.round(clamp(score, 5, 98)),
     computedAtUtc: new Date().toISOString(),
   };
 }
 
+function inferMedianBarMs(candles: Candle[]): number {
+  const deltas: number[] = [];
+  for (let i = 1; i < candles.length; i++) {
+    const dt = candles[i].timestamp - candles[i - 1].timestamp;
+    if (Number.isFinite(dt) && dt >= 60_000 && dt <= 7 * 86_400_000) {
+      deltas.push(dt);
+    }
+  }
+  if (deltas.length === 0) return 3_600_000;
+  deltas.sort((a, b) => a - b);
+  return deltas[Math.floor(deltas.length / 2)];
+}
+
 /**
- * Computes Pearson return correlation between two candle return series aligned by length.
+ * Computes Pearson log-return correlation between two candle series strictly aligned by bar timestamp bucket,
+ * ensuring asynchronous gaps or mismatched windows never pair returns from different hours.
  */
 export function computePearsonReturnCorrelation(
   candlesA: Candle[],
   candlesB: Candle[],
 ): { correlation: number; overlapBars: number } {
-  const len = Math.min(candlesA.length, candlesB.length);
-  if (len < 12) return { correlation: 0, overlapBars: 0 };
+  if (candlesA.length < 12 || candlesB.length < 12) {
+    return { correlation: 0, overlapBars: 0 };
+  }
 
-  const sliceA = candlesA.slice(-len);
-  const sliceB = candlesB.slice(-len);
+  const barMs = Math.max(inferMedianBarMs(candlesA), inferMedianBarMs(candlesB));
+  const mapCloseA = new Map<number, number>();
+  for (const c of candlesA) {
+    if (Number.isFinite(c.timestamp) && Number.isFinite(c.close) && c.close > 0) {
+      const bucket = Math.round(c.timestamp / barMs) * barMs;
+      mapCloseA.set(bucket, c.close);
+    }
+  }
+  const mapCloseB = new Map<number, number>();
+  for (const c of candlesB) {
+    if (Number.isFinite(c.timestamp) && Number.isFinite(c.close) && c.close > 0) {
+      const bucket = Math.round(c.timestamp / barMs) * barMs;
+      mapCloseB.set(bucket, c.close);
+    }
+  }
+
+  const commonBuckets = Array.from(mapCloseA.keys())
+    .filter((b) => mapCloseB.has(b))
+    .sort((a, b) => a - b);
+  if (commonBuckets.length < 12) {
+    return { correlation: 0, overlapBars: 0 };
+  }
+
   const retA: number[] = [];
   const retB: number[] = [];
-
-  for (let i = 1; i < len; i++) {
-    if (sliceA[i - 1].close > 0 && sliceB[i - 1].close > 0) {
-      retA.push(Math.log(sliceA[i].close / sliceA[i - 1].close));
-      retB.push(Math.log(sliceB[i].close / sliceB[i - 1].close));
+  for (let i = 1; i < commonBuckets.length; i++) {
+    const prevTs = commonBuckets[i - 1];
+    const curTs = commonBuckets[i];
+    // Skip wide discontinuities (> 3 bars apart) so multi-day gaps don't distort single-bar return pairing
+    if (curTs - prevTs > barMs * 3.1) continue;
+    const a0 = mapCloseA.get(prevTs)!;
+    const a1 = mapCloseA.get(curTs)!;
+    const b0 = mapCloseB.get(prevTs)!;
+    const b1 = mapCloseB.get(curTs)!;
+    if (a0 > 0 && a1 > 0 && b0 > 0 && b1 > 0) {
+      retA.push(Math.log(a1 / a0));
+      retB.push(Math.log(b1 / b0));
     }
   }
   if (retA.length < 10) return { correlation: 0, overlapBars: retA.length };
@@ -418,6 +504,8 @@ export function computePortfolioCorrelationGuard(params: {
   positions: Position[];
   candlesBySymbol: Record<string, Candle[]>;
   benchmarkSymbols?: string[];
+  portfolio?: PortfolioSummary;
+  riskConfig?: RiskConfig;
 }): PortfolioCorrelationGuard {
   const { positions, candlesBySymbol, benchmarkSymbols = ['BTC/USDT', 'ETH/USDT', 'SOL/USDT'] } =
     params;
@@ -480,7 +568,9 @@ export function computePortfolioCorrelationGuard(params: {
   const diversificationScore =
     pairs.length > 0
       ? Math.round(clamp((1 - averageAbsCorrelation) * 100, 5, 98))
-      : 100;
+      : positions.length >= 2
+        ? 50
+        : 100;
 
   const concentrationWarning: PortfolioCorrelationGuard['concentrationWarning'] =
     positions.length >= 2 && averageAbsCorrelation >= 0.75
@@ -489,7 +579,7 @@ export function computePortfolioCorrelationGuard(params: {
         ? 'MODERATE'
         : 'LOW';
 
-  return {
+  const guardBase: PortfolioCorrelationGuard = {
     openPositionsCount: positions.length,
     averageAbsCorrelation,
     diversificationScore,
@@ -498,4 +588,16 @@ export function computePortfolioCorrelationGuard(params: {
     grossExposureUsd: Number(grossExposureUsd.toFixed(2)),
     pairs,
   };
+
+  if (params.portfolio && params.riskConfig) {
+    guardBase.tailRisk = computePortfolioTailRisk({
+      positions,
+      portfolio: params.portfolio,
+      candlesBySymbol,
+      riskConfig: params.riskConfig,
+      correlationGuard: guardBase,
+    });
+  }
+
+  return guardBase;
 }

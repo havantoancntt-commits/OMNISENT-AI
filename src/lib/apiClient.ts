@@ -90,10 +90,21 @@ export function subscribeAuthRequired(
 }
 
 export function buildAuthenticatedWsUrl(baseWsUrl: string): string {
+  try {
+    const parsed = new URL(baseWsUrl, typeof window !== 'undefined' ? window.location.origin : 'http://localhost');
+    parsed.searchParams.delete('token');
+    return parsed.toString();
+  } catch {
+    return baseWsUrl.replace(/([?&])token=[^&]*(&?)/gi, (_m, sep, trailing) =>
+      trailing ? sep : '',
+    );
+  }
+}
+
+export function buildWsAuthFrame(): string | null {
   const token = memorySession.token;
-  if (!token) return baseWsUrl;
-  const separator = baseWsUrl.includes('?') ? '&' : '?';
-  return `${baseWsUrl}${separator}token=${encodeURIComponent(token)}`;
+  if (!token) return null;
+  return JSON.stringify({ type: 'AUTH', token });
 }
 
 export async function apiFetch(

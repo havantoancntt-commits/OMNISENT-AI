@@ -1,20 +1,24 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { GitBranch, OctagonAlert, Save, ShieldCheck } from 'lucide-react';
 import type {
   AutoExecutionConfig,
   AutoExecutionEngineStatus,
+  Candle,
   ClosePositionResponse,
   MarketType,
   OrderRecord,
   PnlHistoryPoint,
   PortfolioCorrelationGuard,
   PortfolioSummary,
+  PortfolioTailRiskSnapshot,
   Position,
   RiskConfig,
   TradingMode,
 } from '../engine/types';
 import { formatSignedUsd } from '../engine/pnlHistory';
 import { useI18n } from '../i18n/I18nContext';
+import { apiFetch } from '../lib/apiClient';
+import { computeTailRiskInWorker } from '../lib/quantWorkerClient';
 import { ActivePositionsPanel } from './ActivePositionsPanel';
 import { AutoTradePanel } from './AutoTradePanel';
 import { PortfolioPnlD3Chart } from './PortfolioPnlD3Chart';
@@ -64,10 +68,97 @@ export const PortfolioRisk: React.FC<PortfolioRiskProps> = ({
   const [draft, setDraft] = useState<RiskConfig>(riskConfig);
   const [saving, setSaving] = useState(false);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
+  const [simPaths, setSimPaths] = useState<500 | 1500 | 3000>(500);
+  const [workerTailRisk, setWorkerTailRisk] = useState<PortfolioTailRiskSnapshot | null>(null);
+  const [workerMeta, setWorkerMeta] = useState<{ computeMs: number; executedInWorker: boolean } | null>(
+    null,
+  );
+  const [workerComputing, setWorkerComputing] = useState(false);
+  const candlesCacheRef = useRef<Record<string, Candle[]>>({});
 
   useEffect(() => {
     setDraft(riskConfig);
   }, [riskConfig]);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const runWorkerStress = async () => {
+      if (positions.length === 0) {
+        const res = await computeTailRiskInWorker({
+          positions: [],
+          portfolio,
+          candlesBySymbol: {},
+          riskConfig,
+          correlationGuard,
+          simulations: simPaths,
+        });
+        if (!cancelled) {
+          setWorkerTailRisk(res.snapshot);
+          setWorkerMeta({ computeMs: res.computeMs, executedInWorker: res.executedInWorker });
+        }
+        return;
+      }
+
+      setWorkerComputing(true);
+      const candlesBySymbol: Record<string, Candle[]> = {};
+      await Promise.all(
+        positions.map(async (pos) => {
+          const cacheKey = `${pos.exchange}:${pos.marketType}:${pos.symbol}`;
+          const cached = candlesCacheRef.current[cacheKey];
+          if (cached && cached.length >= 12) {
+            candlesBySymbol[pos.symbol] = cached;
+            return;
+          }
+          try {
+            const res = await apiFetch(
+              `/api/market/candles?symbol=${encodeURIComponent(pos.symbol)}&marketType=${encodeURIComponent(
+                pos.marketType,
+              )}&exchange=${encodeURIComponent(pos.exchange)}&timeframe=1h&limit=72`,
+            );
+            if (res.ok) {
+              const data = (await res.json()) as { candles?: Candle[] };
+              if (Array.isArray(data.candles) && data.candles.length > 0) {
+                candlesCacheRef.current[cacheKey] = data.candles;
+                candlesBySymbol[pos.symbol] = data.candles;
+              }
+            }
+          } catch {
+            // fallback gracefully to engine baseline volatility
+          }
+        }),
+      );
+
+      if (cancelled) return;
+      const out = await computeTailRiskInWorker({
+        positions,
+        portfolio,
+        candlesBySymbol,
+        riskConfig,
+        correlationGuard,
+        simulations: simPaths,
+      });
+      if (!cancelled) {
+        setWorkerTailRisk(out.snapshot);
+        setWorkerMeta({ computeMs: out.computeMs, executedInWorker: out.executedInWorker });
+        setWorkerComputing(false);
+      }
+    };
+
+    void runWorkerStress();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    positions,
+    portfolio.totalEquityUsd,
+    portfolio.currentDrawdownPct,
+    riskConfig,
+    correlationGuard?.averageAbsCorrelation,
+    simPaths,
+  ]);
+
+  const activeTailRisk = workerTailRisk ?? correlationGuard?.tailRisk ?? null;
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -248,6 +339,97 @@ export const PortfolioRisk: React.FC<PortfolioRiskProps> = ({
             </span>
           )}
         </div>
+
+        {activeTailRisk && (
+          <div
+            data-testid="monte-carlo-tail-risk"
+            className="mt-4 rounded-lg border border-slate-800 bg-[#070B12] p-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/70 pb-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-semibold text-slate-200">
+                  {t('alphaV3.tailTitle', { sims: activeTailRisk.simulations })}
+                </span>
+                {workerMeta && (
+                  <span
+                    data-testid="monte-carlo-worker-badge"
+                    className="font-mono text-[10px] tabular-nums text-cyan-300"
+                  >
+                    {workerComputing
+                      ? t('alphaV3.workerComputing')
+                      : t('alphaV3.workerOffload', { ms: workerMeta.computeMs.toFixed(1) })}
+                  </span>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex items-center gap-1 rounded border border-slate-800 bg-[#0A101B] p-0.5 font-mono text-[10px]">
+                  {([500, 1500, 3000] as const).map((depth) => (
+                    <button
+                      key={depth}
+                      type="button"
+                      data-testid={`mc-paths-${depth}`}
+                      onClick={() => setSimPaths(depth)}
+                      className={`min-h-[26px] rounded px-2 font-medium transition-colors ${
+                        simPaths === depth
+                          ? 'bg-cyan-500/20 text-cyan-300'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {t('alphaV3.pathsBtn', { count: depth })}
+                    </button>
+                  ))}
+                </div>
+                <span
+                  className={`font-mono text-[11px] font-semibold ${
+                    activeTailRisk.stressVerdict === 'TAIL_ALERT'
+                      ? 'text-rose-400'
+                      : activeTailRisk.stressVerdict === 'ELEVATED'
+                        ? 'text-amber-300'
+                        : 'text-emerald-400'
+                  }`}
+                >
+                  {t(`alphaV3.stress.${activeTailRisk.stressVerdict}`)}
+                </span>
+              </div>
+            </div>
+
+            {positions.length === 0 ? (
+              <p className="pt-2 text-xs text-slate-400">{t('alphaV3.tailEmpty')}</p>
+            ) : (
+              <div className="mt-2.5 grid grid-cols-2 gap-3 sm:grid-cols-4 font-mono tabular-nums">
+                <div>
+                  <p className="font-sans text-[11px] text-slate-400">{t('alphaV3.var95')}</p>
+                  <p className="mt-0.5 text-sm font-semibold text-slate-100">
+                    -${activeTailRisk.var95Usd.toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                  </p>
+                </div>
+                <div>
+                  <p className="font-sans text-[11px] text-slate-400">{t('alphaV3.var99')}</p>
+                  <p className="mt-0.5 text-sm font-semibold text-amber-300">
+                    -${activeTailRisk.var99Usd.toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                  </p>
+                </div>
+                <div>
+                  <p className="font-sans text-[11px] text-slate-400">{t('alphaV3.cvar99')}</p>
+                  <p className="mt-0.5 text-sm font-semibold text-rose-400">
+                    -${activeTailRisk.cvar99Usd.toLocaleString('en-US', { minimumFractionDigits: 2 })} ({activeTailRisk.cvar99PctEquity.toFixed(2)}%)
+                  </p>
+                </div>
+                <div>
+                  <p className="font-sans text-[11px] text-slate-400">{t('alphaV3.ddBreach')}</p>
+                  <p className="mt-0.5 text-sm font-semibold text-cyan-300">
+                    {activeTailRisk.drawdownBreachProbPct.toFixed(1)}%
+                  </p>
+                  {activeTailRisk.dominantRiskDriver && (
+                    <p className="mt-0.5 font-sans text-[10px] text-slate-400">
+                      {t('alphaV3.driver', { sym: activeTailRisk.dominantRiskDriver })}
+                    </p>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         {correlationGuard && correlationGuard.pairs.length > 0 ? (
           <>

@@ -15,6 +15,7 @@ import {
   checkpointDatabase,
   closePositionAtomically,
   completeAutoJob,
+  countRegimeMemories,
   deletePosition,
   disconnectExchange,
   expireStaleAutoProposals,
@@ -25,6 +26,7 @@ import {
   getAutoExecutionConfig,
   getAutoExecutionRuntimeState,
   getAutoProposals,
+  getClosedTradeOutcomes,
   getDatabaseDiagnostics,
   getEmergencyStopState,
   getExchanges,
@@ -38,6 +40,8 @@ import {
   getPnlHistory,
   getPortfolioSummary,
   getRecentIdempotencyKeys,
+  getRegimeMemories,
+  getRegimeMemoriesWithVectors,
   getRiskConfig,
   getSignals,
   getStateRevision,
@@ -63,6 +67,7 @@ import {
   updateExchangeVerificationStatus,
   upsertAutoProposal,
   upsertPosition,
+  upsertRegimeMemory,
 } from './server/db.ts';
 import {
   decryptSecretPayload,
@@ -76,7 +81,19 @@ import {
   isValidMarketInterval,
   marketFeed,
 } from './server/marketFeed.ts';
-import { streamQuantCopilot, synthesizeWithGemini } from './server/geminiService.ts';
+import {
+  embedSetupSignatureWithGemini,
+  generateMarketBriefingAudio,
+  openLiveQuantVoiceSession,
+  streamQuantCopilot,
+  synthesizeWithGemini,
+  type CopilotToolExecutor,
+} from './server/geminiService.ts';
+import {
+  buildMarketSetupSignature,
+  rankSimilarMemoryRecords,
+  summarizeAnalogEdge,
+} from './src/engine/vectorMemory.ts';
 import {
   apiCorsMiddleware,
   createRateLimiter,
@@ -86,16 +103,25 @@ import {
   hashPasswordScrypt,
   isAuthEnforced,
   issueInMemorySessionToken,
+  logStructuredEvent,
   requestContextMiddleware,
   requireRole,
   resolveAuthFromHeaders,
   resolveRateLimitStore,
   revokeInMemorySessionToken,
   securityHeadersMiddleware,
+  timingSafeTokenEqual,
   validateSecurityStartupConfig,
   verifyPasswordScrypt,
+  verifySuppliedTokenDistributed,
+  type AuthContext,
   type AuthenticatedRequest,
 } from './server/security.ts';
+import {
+  acquireDistributedLock,
+  releaseDistributedLock,
+  verifyPostgresConnection,
+} from './server/dbAdapter.ts';
 import {
   isLiveExecutionEnabled,
   PaperSimulatedExecutionAdapter,
@@ -115,6 +141,8 @@ import {
   computePortfolioCorrelationGuard,
   computeQuantIntelligenceSnapshot,
 } from './src/engine/quantIntelligence.ts';
+import { computeSmartExecutionRoutePlan } from './src/engine/institutionalAlphaV3.ts';
+import { computeQuantAlgorithmsV2Snapshot } from './src/engine/quantAlgorithms.ts';
 import { computeLiquidationRadar } from './src/engine/liquidationRadar.ts';
 import {
   classifyFeedFreshness,
@@ -132,7 +160,11 @@ import {
   optimizeStrategyWalkForward,
   runBacktest,
 } from './src/engine/backtester.ts';
-import { STRATEGY_CATALOG } from './src/engine/adaptiveConfluence.ts';
+import {
+  computeAdaptiveConfluenceLiveSnapshot,
+  STRATEGY_CATALOG,
+} from './src/engine/adaptiveConfluence.ts';
+import { inferContractFilter } from './src/engine/precision.ts';
 import {
   buildDeepVerifiedOpportunity,
   computeMarketBreadth,
@@ -238,7 +270,10 @@ app.use('/api/audit-logs', scanBacktestRateLimiter, requireTrader);
 app.use('/api/portfolio', requireTrader);
 
 let initialBenchmarkCandlesWarmed = false;
-async function ensureFreshServerFeed(options?: { allowStaleRefresh?: boolean }): Promise<void> {
+async function ensureFreshServerFeed(options?: {
+  allowStaleRefresh?: boolean;
+  maxWaitMs?: number;
+}): Promise<void> {
   if (process.env.OMNISENT_SKIP_LISTEN === '1') return;
   const isVercel = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
   const feedEmpty = !marketFeed.isLiveFeedActive();
@@ -248,17 +283,21 @@ async function ensureFreshServerFeed(options?: { allowStaleRefresh?: boolean }):
   if (!feedEmpty && !feedStaleOnServerless) return;
 
   try {
-    const budgetMs = feedEmpty ? 4800 : 3000;
-    await Promise.race([
-      marketFeed.refreshFeed({ force: feedEmpty }),
-      new Promise<void>((resolve) => setTimeout(resolve, budgetMs)),
-    ]);
+    const defaultBudgetMs = isVercel ? (feedEmpty ? 2800 : 2200) : feedEmpty ? 450 : 250;
+    const budgetMs = options?.maxWaitMs ?? defaultBudgetMs;
+    const refreshPromise = marketFeed.refreshFeed({ force: feedEmpty }).catch(() => {});
+    if (budgetMs > 0) {
+      await Promise.race([
+        refreshPromise,
+        new Promise<void>((resolve) => setTimeout(resolve, budgetMs)),
+      ]);
+    }
     if (!initialBenchmarkCandlesWarmed && marketFeed.isLiveFeedActive()) {
       initialBenchmarkCandlesWarmed = true;
       if (isVercel) {
         await Promise.race([
           marketFeed.warmBenchmarkCandles(),
-          new Promise<void>((resolve) => setTimeout(resolve, 1400)),
+          new Promise<void>((resolve) => setTimeout(resolve, 1200)),
         ]);
       } else {
         void marketFeed.warmBenchmarkCandles();
@@ -319,9 +358,17 @@ app.use('/api', async (req, res, next) => {
     }) as typeof res.json;
   }
 
-  const allowStaleRefresh =
-    req.path === '/sync/bootstrap' || req.path === '/market/tickers';
-  await ensureFreshServerFeed({ allowStaleRefresh });
+  const skipFeedWait =
+    req.path === '/health' ||
+    req.path.startsWith('/auth/') ||
+    req.path === '/audit-logs' ||
+    req.path === '/exchanges';
+  if (!skipFeedWait) {
+    const allowStaleRefresh =
+      req.path === '/sync/bootstrap' || req.path === '/market/tickers';
+    const maxWaitMs = req.path === '/sync/bootstrap' && !isVercelRuntime ? 350 : undefined;
+    await ensureFreshServerFeed({ allowStaleRefresh, maxWaitMs });
+  }
   next();
 });
 
@@ -673,10 +720,7 @@ app.post('/api/auth/login', (req, res) => {
   }
 
   for (const envEntry of getConfiguredEnvTokens()) {
-    if (
-      envEntry.token.length === secret.length &&
-      crypto.timingSafeEqual(Buffer.from(envEntry.token, 'utf8'), Buffer.from(secret, 'utf8'))
-    ) {
+    if (timingSafeTokenEqual(envEntry.token, secret)) {
       const session = issueInMemorySessionToken(envEntry.actor, envEntry.role);
       appendAuditLog({
         category: 'SECURITY',
@@ -722,11 +766,15 @@ app.post('/api/auth/logout', (req, res) => {
   res.json({ ok: true, revoked });
 });
 
-app.get('/api/health', (_req, res) => {
+app.get('/api/health', async (req, res) => {
+  if (req.query.probe === '1') {
+    await verifyPostgresConnection(2000).catch(() => null);
+  }
   const mode = getTradingMode();
   const tickers = marketFeed.getTickers();
   const integrityReports = tickers.slice(0, 6).map((t) => validateTickerIntegrity(t));
   const validCount = integrityReports.filter((r) => r.valid).length;
+  const autoStatus = buildAutoExecutionStatus();
   res.json({
     status: 'OK',
     tradingMode: mode,
@@ -746,6 +794,12 @@ app.get('/api/health', (_req, res) => {
     authEnforced: isAuthEnforced(hasClaimedAuthCredential),
     rateLimitBackend: rateLimitBackend.modeLabel,
     emergencyStop: getEmergencyStopState(),
+    scheduler: {
+      state: autoStatus.schedulerState,
+      workerHeartbeatUtc: autoStatus.workerHeartbeatUtc,
+      lastSchedulerError: autoStatus.lastSchedulerError,
+      isServerlessRuntime: autoStatus.isServerlessRuntime,
+    },
     database: getDatabaseDiagnostics(),
     timestampUtc: new Date().toISOString(),
   });
@@ -843,26 +897,21 @@ app.get('/api/sync/bootstrap', async (req, res) => {
       missingSymbols.push(sym);
     }
   }
-  if (positions.length > 0 && missingSymbols.length > 0) {
-    await Promise.race([
-      Promise.all(
-        missingSymbols.map(async (sym) => {
-          const pos = positions.find((p) => p.symbol === sym);
-          const tkr = marketFeed.getTicker(sym, pos?.marketType ?? 'PERPETUAL', pos?.exchange);
-          const resCandles = await marketFeed
-            .getCandles(sym, pos?.marketType ?? tkr?.marketType ?? 'PERPETUAL', '1h', pos?.exchange ?? tkr?.exchange)
-            .catch(() => ({ candles: [] as Candle[] }));
-          if (resCandles.candles.length > 0) {
-            candlesBySymbol[sym] = resCandles.candles;
-          }
-        }),
-      ),
-      new Promise<void>((resolve) => setTimeout(resolve, 900)),
-    ]);
+  if (missingSymbols.length > 0 && process.env.OMNISENT_SKIP_LISTEN !== '1') {
+    for (const sym of missingSymbols) {
+      const pos = positions.find((p) => p.symbol === sym);
+      const tkr = marketFeed.getTicker(sym, pos?.marketType ?? 'PERPETUAL', pos?.exchange);
+      void marketFeed
+        .getCandles(sym, pos?.marketType ?? tkr?.marketType ?? 'PERPETUAL', '1h', pos?.exchange ?? tkr?.exchange)
+        .catch(() => null);
+    }
   }
+  const riskConfigNow = getRiskConfig();
   const correlationGuard = computePortfolioCorrelationGuard({
     positions,
     candlesBySymbol,
+    portfolio,
+    riskConfig: riskConfigNow,
   });
 
   res.json({
@@ -883,7 +932,7 @@ app.get('/api/sync/bootstrap', async (req, res) => {
     positions,
     pnlHistory: getPnlHistory(360),
     orders: getOrders(50),
-    riskConfig: getRiskConfig(),
+    riskConfig: riskConfigNow,
     correlationGuard,
     agents: getAgents(),
     agentLogs: getAgentLogs(undefined, 40),
@@ -1022,12 +1071,49 @@ app.get('/api/market/candles', async (req, res) => {
   const indicators = computeAllIndicators(liveCandles);
   const riskConfig = getRiskConfig();
   const portfolio = getPortfolioSummary();
+  const matchedSignal = ticker ? findMatchingSignal(getSignals(40), ticker) : undefined;
+  const htfCandles =
+    interval === '1h'
+      ? (await marketFeed.getCandles(symbol, marketType, '4h', exchange).catch(() => ({ candles: [] }))).candles
+      : [];
+  const confluenceSnap = computeAdaptiveConfluenceLiveSnapshot({
+    candles: liveCandles,
+    htfCandles,
+    indicators,
+    regime: detectMarketRegime(indicators, ticker?.lastPrice ?? liveCandles[liveCandles.length - 1].close, ticker?.volatility24hPct ?? 0),
+    marketType,
+    orderBook: book ?? undefined,
+  });
+  const derivedRiskReward =
+    matchedSignal && matchedSignal.riskReward > 0
+      ? matchedSignal.riskReward
+      : confluenceSnap.stopAtrMult > 0
+        ? Math.max(riskConfig.minRiskReward, Number((confluenceSnap.tpAtrMult / confluenceSnap.stopAtrMult).toFixed(2)))
+        : Math.max(1.6, riskConfig.minRiskReward);
+  const derivedWinProb =
+    matchedSignal && matchedSignal.quantIntel?.conformal?.calibratedWinProbPct
+      ? Math.max(0.25, Math.min(0.75, matchedSignal.quantIntel.conformal.calibratedWinProbPct / 100))
+      : Math.max(
+          0.25,
+          Math.min(
+            0.72,
+            0.36 +
+              ((confluenceSnap.confluenceScore - 50) / 100) * 0.34 +
+              (confluenceSnap.htfAlignment === 'ALIGNED_BULL' || confluenceSnap.htfAlignment === 'ALIGNED_BEAR'
+                ? 0.04
+                : confluenceSnap.htfAlignment === 'COUNTER_TREND'
+                  ? -0.06
+                  : 0),
+          ),
+        );
   const quantIntel = computeQuantIntelligenceSnapshot({
     candles: liveCandles,
     orderBook: book,
     ticker,
-    winProbability: 0.56,
-    riskReward: Math.max(1.6, riskConfig.minRiskReward),
+    allTickers: marketFeed.getTickers(),
+    closedOutcomes: getClosedTradeOutcomes(60),
+    winProbability: derivedWinProb,
+    riskReward: derivedRiskReward,
     riskConfig,
     accountEquityUsd: portfolio.totalEquityUsd,
   });
@@ -1097,7 +1183,21 @@ app.get('/api/market/liquidation-radar', async (req, res) => {
   });
 });
 
-function directoryEntryToSyntheticTicker(entry: MarketDirectoryEntry, spreadBps: number, volatilityPct: number, liquidityScore: number): MarketTicker {
+function directoryEntryToMarketTicker(
+  entry: MarketDirectoryEntry,
+  spreadBps: number,
+  volatilityPct: number,
+  liquidityScore: number,
+): MarketTicker {
+  const quoteTs = entry.updatedAtMs ?? 0;
+  const ageMs = quoteTs > 0 ? Math.max(0, Date.now() - quoteTs) : Number.POSITIVE_INFINITY;
+  const hasPrice = Number.isFinite(entry.lastPrice) && entry.lastPrice > 0;
+  const status = !hasPrice
+    ? 'UNAVAILABLE'
+    : ageMs <= 120_000
+      ? 'LIVE_EXCHANGE'
+      : 'STALE';
+  const contract = inferContractFilter(entry.lastPrice, entry.marketType);
   return {
     symbol: entry.symbol,
     baseAsset: entry.baseAsset,
@@ -1116,15 +1216,15 @@ function directoryEntryToSyntheticTicker(entry: MarketDirectoryEntry, spreadBps:
     spreadBps,
     volatility24hPct: volatilityPct,
     rsi14: null,
-    regime: 'SIDEWAYS',
+    regime: 'UNKNOWN_REGIME',
     liquidityScore,
-    dataStatus: 'LIVE_EXCHANGE',
+    dataStatus: status,
     sourceLabel: `${entry.exchange} Full-Market Scanner`,
-    timestampUtc: Date.now(),
-    latencyMs: 90,
-    tickSize: entry.lastPrice < 0.0001 ? 0.00000001 : entry.lastPrice < 0.01 ? 0.000001 : 0.001,
-    lotSize: 0.001,
-    minOrderUsd: 10,
+    timestampUtc: quoteTs > 0 ? quoteTs : Date.now(),
+    latencyMs: entry.latencyMs ?? 0,
+    tickSize: contract.tickSize,
+    lotSize: contract.stepSize,
+    minOrderUsd: contract.minNotionalUsd,
     maxLeverage: entry.maxLeverage,
     tradingStatus: 'TRADING',
   };
@@ -1261,6 +1361,8 @@ async function runFullMarketAlphaScanUncached(params: {
         low24h: t.low24h,
         fundingRatePct: t.fundingRatePct,
         openInterestUsd: t.openInterestUsd,
+        updatedAtMs: t.timestampUtc,
+        latencyMs: t.latencyMs,
       }));
   }
 
@@ -1356,7 +1458,7 @@ async function runFullMarketAlphaScanUncached(params: {
           const existingLiveTicker = marketFeed.getTicker(cand.symbol, cand.marketType, cand.exchange);
           const baseTicker =
             existingLiveTicker ??
-            directoryEntryToSyntheticTicker(
+            directoryEntryToMarketTicker(
               dirMatch ?? {
                 symbol: cand.symbol,
                 baseAsset: cand.baseAsset,
@@ -1375,6 +1477,8 @@ async function runFullMarketAlphaScanUncached(params: {
                 low24h: cand.lastPrice,
                 fundingRatePct: cand.fundingRatePct,
                 openInterestUsd: cand.openInterestUsd,
+                updatedAtMs: Date.now(),
+                latencyMs: 0,
               },
               cand.spreadBps,
               cand.volatility24hPct,
@@ -1423,10 +1527,21 @@ async function runFullMarketAlphaScanUncached(params: {
 
           const liveCandles = getLiveStitchedCandles(candles, syncedBaseTicker, '1h');
           const ind = computeAllIndicators(liveCandles);
+          const candleSlice24 = liveCandles.slice(-24);
+          const candleHigh24 = candleSlice24.length > 0 ? Math.max(...candleSlice24.map((c) => c.high)) : syncedBaseTicker.high24h;
+          const candleLow24 = candleSlice24.length > 0 ? Math.min(...candleSlice24.map((c) => c.low)) : syncedBaseTicker.low24h;
+          const derivedVolPct =
+            syncedBaseTicker.lastPrice > 0 && candleHigh24 >= candleLow24
+              ? Number((((candleHigh24 - candleLow24) / syncedBaseTicker.lastPrice) * 100).toFixed(2))
+              : cand.volatility24hPct;
           const liveTicker: MarketTicker = {
             ...syncedBaseTicker,
+            high24h: Math.max(syncedBaseTicker.high24h, candleHigh24),
+            low24h: syncedBaseTicker.low24h > 0 ? Math.min(syncedBaseTicker.low24h, candleLow24) : candleLow24,
+            volatility24hPct: derivedVolPct > 0 ? derivedVolPct : cand.volatility24hPct,
             rsi14: Number(ind.rsi14.toFixed(1)),
-            regime: detectMarketRegime(ind, syncedBaseTicker.lastPrice, cand.volatility24hPct),
+            regime: detectMarketRegime(ind, syncedBaseTicker.lastPrice, derivedVolPct > 0 ? derivedVolPct : cand.volatility24hPct),
+            timestampUtc: validL2Book ? Math.max(syncedBaseTicker.timestampUtc, orderBook.timestampUtc) : syncedBaseTicker.timestampUtc,
           };
 
           const signal = runMultiAgentDecisionPipeline({
@@ -1446,6 +1561,8 @@ async function runFullMarketAlphaScanUncached(params: {
               recentIdempotencyKeys: recentIdempKeys,
             },
             agents,
+            allTickers: marketFeed.getTickers(),
+            closedOutcomes: getClosedTradeOutcomes(60),
           });
 
           let backtestRes = null;
@@ -1532,6 +1649,8 @@ async function runFullMarketAlphaScanUncached(params: {
               recentIdempotencyKeys: recentIdempKeys,
             },
             agents,
+            allTickers: marketFeed.getTickers(),
+            closedOutcomes: getClosedTradeOutcomes(60),
           });
 
           if (sig15m.state === 'APPROVED' && sig15m.direction !== 'NO_TRADE') {
@@ -1821,6 +1940,8 @@ app.post('/api/pipeline/run', async (req, res) => {
       recentIdempotencyKeys: getRecentIdempotencyKeys(),
     },
     agents,
+    allTickers: marketFeed.getTickers(),
+    closedOutcomes: getClosedTradeOutcomes(60),
   });
 
   const elapsedMs = Math.max(1, Date.now() - t0);
@@ -1900,6 +2021,8 @@ app.post('/api/ai/synthesize', async (req, res) => {
       recentIdempotencyKeys: getRecentIdempotencyKeys(),
     },
     agents: getAgents(),
+    allTickers: marketFeed.getTickers(),
+    closedOutcomes: getClosedTradeOutcomes(60),
   });
 
   const synthesis = await synthesizeWithGemini({
@@ -1915,8 +2038,368 @@ app.post('/api/ai/synthesize', async (req, res) => {
       level: 'INFO',
       message: `Gemini 4 Hydrogen (${synthesis.thinkingLevel ?? 'XHIGH'}) + Decisions API ${symbol}: ${synthesis.recommendedAction}`,
     });
+    // Best-effort semantic memory capture via gemini-embedding-2
+    void (async () => {
+      try {
+        const signature = buildMarketSetupSignature({
+          ticker,
+          indicators,
+          signal,
+          quantIntel: signal.quantIntel,
+        });
+        const emb = await embedSetupSignatureWithGemini({ text: signature, locale });
+        if (emb.status === 'OK' && emb.embedding) {
+          upsertRegimeMemory({
+            id: `MEM-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
+            symbol: ticker.symbol,
+            exchange: ticker.exchange,
+            marketType: ticker.marketType,
+            regime: signal.marketRegime,
+            direction: signal.direction,
+            confluenceScore: signal.quantAlpha?.confluenceScore ?? signal.quantScore,
+            outcomeStatus: positions.some((p) => p.symbol === ticker.symbol) ? 'OPEN' : 'ANALYZED',
+            realizedNetUsd: null,
+            rMultiple: null,
+            summaryText: synthesis.executiveThesis
+              ? `${signature} || THESIS=${synthesis.executiveThesis.slice(0, 220)}`
+              : signature,
+            embedding: emb.embedding,
+            createdAtUtc: new Date().toISOString(),
+          });
+        }
+      } catch {
+        // non-blocking memory indexing
+      }
+    })();
   }
   res.json({ synthesis, signal });
+});
+
+async function buildAiLiveTools(params: {
+  ticker: MarketTicker;
+  locale: 'en' | 'vi';
+}): Promise<{
+  tools: CopilotToolExecutor;
+  portfolio: ReturnType<typeof getPortfolioSummary>;
+  positions: Position[];
+  signal: TradingSignal | undefined;
+  quantIntel: ReturnType<typeof computeQuantIntelligenceSnapshot> | null;
+  indicators: ReturnType<typeof computeAllIndicators> | null;
+}> {
+  const { ticker, locale } = params;
+  const [{ candles }, orderBook] = await Promise.all([
+    marketFeed.getCandles(ticker.symbol, ticker.marketType, '1h', ticker.exchange).catch(() => ({ candles: [] as Candle[] })),
+    marketFeed.getOrderBook(ticker.symbol, ticker.marketType, ticker.exchange).catch(() => ({
+      symbol: ticker.symbol,
+      exchange: ticker.exchange,
+      timestampUtc: Date.now(),
+      bids: [],
+      asks: [],
+      spreadBps: ticker.spreadBps,
+      imbalanceRatio: 0,
+      dataStatus: ticker.dataStatus,
+    })),
+  ]);
+  const liveCandles = getLiveStitchedCandles(candles, ticker, '1h');
+  const { portfolio, positions } = syncPortfolioAndPositions();
+  const riskConfig = getRiskConfig();
+  const signal = findMatchingSignal(getSignals(40), ticker) ?? undefined;
+  const indicators = liveCandles.length >= 15 ? computeAllIndicators(liveCandles) : null;
+  const aiConfluence = indicators
+    ? computeAdaptiveConfluenceLiveSnapshot({
+        candles: liveCandles,
+        indicators,
+        regime: detectMarketRegime(indicators, ticker.lastPrice, ticker.volatility24hPct),
+        marketType: ticker.marketType,
+        orderBook,
+      })
+    : null;
+  const aiDerivedRr =
+    signal && signal.riskReward > 0
+      ? signal.riskReward
+      : aiConfluence && aiConfluence.stopAtrMult > 0
+        ? Math.max(riskConfig.minRiskReward, Number((aiConfluence.tpAtrMult / aiConfluence.stopAtrMult).toFixed(2)))
+        : Math.max(1.6, riskConfig.minRiskReward);
+  const aiDerivedWinProb =
+    signal?.quantIntel?.conformal?.calibratedWinProbPct
+      ? Math.max(0.25, Math.min(0.75, signal.quantIntel.conformal.calibratedWinProbPct / 100))
+      : aiConfluence
+        ? Math.max(0.25, Math.min(0.72, 0.36 + ((aiConfluence.confluenceScore - 50) / 100) * 0.34))
+        : 0.45;
+  const quantIntel =
+    liveCandles.length >= 15
+      ? computeQuantIntelligenceSnapshot({
+          candles: liveCandles,
+          orderBook,
+          ticker,
+          allTickers: marketFeed.getTickers(),
+          closedOutcomes: getClosedTradeOutcomes(60),
+          winProbability: aiDerivedWinProb,
+          riskReward: aiDerivedRr,
+          riskConfig,
+          accountEquityUsd: portfolio.totalEquityUsd,
+        })
+      : null;
+
+  const tools: CopilotToolExecutor = {
+    getLiveMarketSnapshot: (reqSym) => {
+      const target =
+        (reqSym ? marketFeed.getTicker(reqSym, ticker.marketType) : null) ??
+        (reqSym ? marketFeed.getTicker(reqSym) : null) ??
+        ticker;
+      return {
+        symbol: target.symbol,
+        exchange: target.exchange,
+        marketType: target.marketType,
+        lastPrice: target.lastPrice,
+        change24hPct: target.change24hPct,
+        volume24hUsd: target.volume24hUsd,
+        spreadBps: target.spreadBps,
+        fundingRatePct: target.fundingRatePct,
+        liquidityScore: target.liquidityScore,
+        regime: target.regime,
+        rsi14: target.rsi14,
+        orderBookImbalancePct: Number((orderBook.imbalanceRatio * 100).toFixed(2)),
+        dataStatus: target.dataStatus,
+      };
+    },
+    getQuantMicrostructure: () => ({
+      symbol: ticker.symbol,
+      quantIntel,
+      signalSummary: signal
+        ? {
+            direction: signal.direction,
+            state: signal.state,
+            confidenceScore: signal.confidenceScore,
+            expectedValueR: signal.expectedValueR,
+            riskReward: signal.riskReward,
+            htfAlignment: signal.htfAlignment,
+          }
+        : null,
+    }),
+    getPortfolioRiskState: () => ({
+      tradingMode: getTradingMode(),
+      portfolio,
+      openPositionsCount: positions.length,
+      openPositions: positions.map((p) => ({
+        symbol: p.symbol,
+        side: p.side,
+        leverage: p.leverage,
+        unrealizedPnlUsd: p.unrealizedPnlUsd,
+        stopLoss: p.stopLoss,
+        takeProfit: p.takeProfit,
+      })),
+      riskLimits: {
+        maxRiskPerTradePct: riskConfig.maxRiskPerTradePct,
+        maxLeverage: riskConfig.maxLeverage,
+        maxDrawdownPct: riskConfig.maxDrawdownPct,
+        allowMartingale: riskConfig.allowMartingale,
+      },
+    }),
+    findSimilarHistoricalSetups: async (reqSym) => {
+      const stored = getRegimeMemoriesWithVectors(200);
+      if (stored.length === 0) {
+        return { status: 'EMPTY', totalIndexed: 0, matches: [] };
+      }
+      const target =
+        (reqSym ? marketFeed.getTicker(reqSym, ticker.marketType) : null) ??
+        (reqSym ? marketFeed.getTicker(reqSym) : null) ??
+        ticker;
+      const sigText = buildMarketSetupSignature({
+        ticker: target,
+        indicators: target.symbol === ticker.symbol ? indicators : null,
+        signal: target.symbol === ticker.symbol ? signal : null,
+        quantIntel: target.symbol === ticker.symbol ? quantIntel : null,
+      });
+      const emb = await embedSetupSignatureWithGemini({ text: sigText, locale });
+      if (emb.status !== 'OK' || !emb.embedding) {
+        return {
+          status: emb.status,
+          errorMessage: emb.errorMessage,
+          totalIndexed: stored.length,
+          matches: [],
+        };
+      }
+      const matches = rankSimilarMemoryRecords(emb.embedding, stored, {
+        topK: 4,
+        minSimilarity: 0.45,
+      });
+      return {
+        status: 'OK',
+        totalIndexed: stored.length,
+        summary: summarizeAnalogEdge(matches),
+        matches: matches.map((m) => ({
+          symbol: m.symbol,
+          regime: m.regime,
+          direction: m.direction,
+          similarityPct: m.similarityPct,
+          outcomeStatus: m.outcomeStatus,
+          rMultiple: m.rMultiple,
+          createdAtUtc: m.createdAtUtc,
+        })),
+      };
+    },
+  };
+
+  return { tools, portfolio, positions, signal, quantIntel, indicators };
+}
+
+app.get('/api/ai/memory', (_req, res) => {
+  res.json({
+    totalCount: countRegimeMemories(),
+    memories: getRegimeMemories(24),
+  });
+});
+
+app.post('/api/ai/memory/index', async (req, res) => {
+  const symbol = String(req.body?.symbol || 'BTC/USDT');
+  const marketType = (String(req.body?.marketType || 'PERPETUAL') as MarketType);
+  const exchange = req.body?.exchange ? String(req.body.exchange) : undefined;
+  const locale = req.body?.locale === 'en' ? 'en' : 'vi';
+
+  const ticker =
+    marketFeed.getTicker(symbol, marketType, exchange) ??
+    (await marketFeed.activatePair(symbol, marketType, exchange));
+  if (!ticker) {
+    res.status(404).json({ error: `Không tìm thấy ${symbol}.` });
+    return;
+  }
+
+  const ctx = await buildAiLiveTools({ ticker, locale });
+  const signature = buildMarketSetupSignature({
+    ticker,
+    indicators: ctx.indicators,
+    signal: ctx.signal,
+    quantIntel: ctx.quantIntel,
+  });
+
+  const emb = await embedSetupSignatureWithGemini({ text: signature, locale });
+  if (emb.status !== 'OK' || !emb.embedding) {
+    res.json({
+      status: emb.status,
+      model: emb.model,
+      errorMessage: emb.errorMessage,
+      totalCount: countRegimeMemories(),
+    });
+    return;
+  }
+
+  const record = {
+    id: `MEM-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
+    symbol: ticker.symbol,
+    exchange: ticker.exchange,
+    marketType: ticker.marketType,
+    regime: ctx.signal?.marketRegime ?? ticker.regime,
+    direction: ctx.signal?.direction ?? ('NO_TRADE' as const),
+    confluenceScore: ctx.signal?.quantAlpha?.confluenceScore ?? ctx.signal?.quantScore ?? 0,
+    outcomeStatus: ctx.positions.some((p) => p.symbol === ticker.symbol)
+      ? ('OPEN' as const)
+      : ('ANALYZED' as const),
+    realizedNetUsd: null,
+    rMultiple: null,
+    summaryText: signature,
+    createdAtUtc: new Date().toISOString(),
+  };
+
+  upsertRegimeMemory({ ...record, embedding: emb.embedding });
+  res.json({
+    status: 'OK',
+    model: emb.model,
+    dimensions: emb.dimensions,
+    record,
+    totalCount: countRegimeMemories(),
+  });
+});
+
+app.post('/api/ai/memory/search', async (req, res) => {
+  const symbol = String(req.body?.symbol || 'BTC/USDT');
+  const marketType = (String(req.body?.marketType || 'PERPETUAL') as MarketType);
+  const exchange = req.body?.exchange ? String(req.body.exchange) : undefined;
+  const locale = req.body?.locale === 'en' ? 'en' : 'vi';
+
+  const ticker =
+    marketFeed.getTicker(symbol, marketType, exchange) ??
+    (await marketFeed.activatePair(symbol, marketType, exchange));
+  if (!ticker) {
+    res.status(404).json({ error: `Không tìm thấy ${symbol}.` });
+    return;
+  }
+
+  const stored = getRegimeMemoriesWithVectors(250);
+  if (stored.length === 0) {
+    res.json({
+      status: 'OK',
+      model: 'gemini-embedding-2',
+      totalIndexed: 0,
+      matches: [],
+      summary: summarizeAnalogEdge([]),
+    });
+    return;
+  }
+
+  const ctx = await buildAiLiveTools({ ticker, locale });
+  const signature = buildMarketSetupSignature({
+    ticker,
+    indicators: ctx.indicators,
+    signal: ctx.signal,
+    quantIntel: ctx.quantIntel,
+  });
+
+  const emb = await embedSetupSignatureWithGemini({ text: signature, locale });
+  if (emb.status !== 'OK' || !emb.embedding) {
+    res.json({
+      status: emb.status,
+      model: emb.model,
+      errorMessage: emb.errorMessage,
+      totalIndexed: stored.length,
+      matches: [],
+      summary: summarizeAnalogEdge([]),
+    });
+    return;
+  }
+
+  const matches = rankSimilarMemoryRecords(emb.embedding, stored, {
+    topK: 6,
+    minSimilarity: 0.4,
+  });
+  res.json({
+    status: 'OK',
+    model: emb.model,
+    totalIndexed: stored.length,
+    querySignature: signature,
+    matches,
+    summary: summarizeAnalogEdge(matches),
+  });
+});
+
+app.post('/api/ai/briefing-tts', async (req, res) => {
+  const symbol = String(req.body?.symbol || 'BTC/USDT');
+  const marketType = (String(req.body?.marketType || 'PERPETUAL') as MarketType);
+  const exchange = req.body?.exchange ? String(req.body.exchange) : undefined;
+  const locale = req.body?.locale === 'en' ? 'en' : 'vi';
+  const thesisText = req.body?.thesisText ? String(req.body.thesisText) : undefined;
+  const rawVoice = String(req.body?.voiceName || 'Kore');
+  const voiceName = (['Kore', 'Zephyr', 'Puck', 'Charon', 'Fenrir'].includes(rawVoice)
+    ? rawVoice
+    : 'Kore') as 'Kore' | 'Zephyr' | 'Puck' | 'Charon' | 'Fenrir';
+
+  const ticker =
+    marketFeed.getTicker(symbol, marketType, exchange) ??
+    (await marketFeed.activatePair(symbol, marketType, exchange));
+  if (!ticker) {
+    res.status(404).json({ error: `Không tìm thấy ${symbol}.` });
+    return;
+  }
+
+  const signal = findMatchingSignal(getSignals(40), ticker) ?? null;
+  const briefing = await generateMarketBriefingAudio({
+    ticker,
+    signal,
+    thesisText,
+    locale,
+    voiceName,
+  });
+  res.json({ briefing });
 });
 
 app.post('/api/ai/copilot/stream', async (req, res) => {
@@ -1942,25 +2425,7 @@ app.post('/api/ai/copilot/stream', async (req, res) => {
     return;
   }
 
-  const [{ candles }, orderBook] = await Promise.all([
-    marketFeed.getCandles(ticker.symbol, ticker.marketType, '1h', ticker.exchange),
-    marketFeed.getOrderBook(ticker.symbol, ticker.marketType, ticker.exchange),
-  ]);
-  const { portfolio, positions } = syncPortfolioAndPositions();
-  const riskConfig = getRiskConfig();
-  const signal = findMatchingSignal(getSignals(40), ticker) ?? undefined;
-  const quantIntel =
-    candles.length >= 15
-      ? computeQuantIntelligenceSnapshot({
-          candles,
-          orderBook,
-          ticker,
-          winProbability: 0.56,
-          riskReward: Math.max(1.6, riskConfig.minRiskReward),
-          riskConfig,
-          accountEquityUsd: portfolio.totalEquityUsd,
-        })
-      : null;
+  const ctx = await buildAiLiveTools({ ticker, locale });
 
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -1980,67 +2445,12 @@ app.post('/api/ai/copilot/stream', async (req, res) => {
     history,
     contextSnapshot: {
       ticker,
-      portfolio,
-      positions,
-      signal,
-      quantIntel,
+      portfolio: ctx.portfolio,
+      positions: ctx.positions,
+      signal: ctx.signal,
+      quantIntel: ctx.quantIntel,
     },
-    tools: {
-      getLiveMarketSnapshot: (reqSym) => {
-        const target =
-          (reqSym ? marketFeed.getTicker(reqSym, ticker.marketType) : null) ??
-          (reqSym ? marketFeed.getTicker(reqSym) : null) ??
-          ticker;
-        return {
-          symbol: target.symbol,
-          exchange: target.exchange,
-          marketType: target.marketType,
-          lastPrice: target.lastPrice,
-          change24hPct: target.change24hPct,
-          volume24hUsd: target.volume24hUsd,
-          spreadBps: target.spreadBps,
-          fundingRatePct: target.fundingRatePct,
-          liquidityScore: target.liquidityScore,
-          regime: target.regime,
-          rsi14: target.rsi14,
-          orderBookImbalancePct: Number((orderBook.imbalanceRatio * 100).toFixed(2)),
-          dataStatus: target.dataStatus,
-        };
-      },
-      getQuantMicrostructure: () => ({
-        symbol: ticker.symbol,
-        quantIntel,
-        signalSummary: signal
-          ? {
-              direction: signal.direction,
-              state: signal.state,
-              confidenceScore: signal.confidenceScore,
-              expectedValueR: signal.expectedValueR,
-              riskReward: signal.riskReward,
-              htfAlignment: signal.htfAlignment,
-            }
-          : null,
-      }),
-      getPortfolioRiskState: () => ({
-        tradingMode: getTradingMode(),
-        portfolio,
-        openPositionsCount: positions.length,
-        openPositions: positions.map((p) => ({
-          symbol: p.symbol,
-          side: p.side,
-          leverage: p.leverage,
-          unrealizedPnlUsd: p.unrealizedPnlUsd,
-          stopLoss: p.stopLoss,
-          takeProfit: p.takeProfit,
-        })),
-        riskLimits: {
-          maxRiskPerTradePct: riskConfig.maxRiskPerTradePct,
-          maxLeverage: riskConfig.maxLeverage,
-          maxDrawdownPct: riskConfig.maxDrawdownPct,
-          allowMartingale: riskConfig.allowMartingale,
-        },
-      }),
-    },
+    tools: ctx.tools,
     handlers: {
       onMeta: (meta) => sendEvent({ type: 'meta', ...meta }),
       onToolCall: (tool) => sendEvent({ type: 'tool', ...tool }),
@@ -2072,6 +2482,8 @@ const autoExecRuntime: {
   autoTradesTotalCount: number;
   broadcastAutoStatus: (() => void) | null;
   replenishTimer: ReturnType<typeof setTimeout> | null;
+  workerHeartbeatMs: number | null;
+  lastSchedulerError: string | null;
 } = {
   cycleInProgress: false,
   lastCycleAtMs: persistedAutoState.lastCycleAtUtc
@@ -2085,6 +2497,8 @@ const autoExecRuntime: {
   autoTradesTotalCount: persistedAutoState.autoTradesTotalCount,
   broadcastAutoStatus: null,
   replenishTimer: null,
+  workerHeartbeatMs: null,
+  lastSchedulerError: null,
 };
 
 function persistAutoRuntimeState(): void {
@@ -2139,6 +2553,25 @@ function recordAutoActivity(entry: Omit<AutoExecutionActivityEntry, 'id' | 'time
   autoExecRuntime.recentActivity = [item, ...autoExecRuntime.recentActivity].slice(0, 25);
 }
 
+function buildCachedCandlesBySymbol(positions: Position[]): Record<string, Candle[]> {
+  const syms = Array.from(
+    new Set([...positions.map((p) => p.symbol), 'BTC/USDT', 'ETH/USDT', 'SOL/USDT']),
+  ).slice(0, 5);
+  const out: Record<string, Candle[]> = {};
+  for (const sym of syms) {
+    const pos = positions.find((p) => p.symbol === sym);
+    const tkr = marketFeed.getTicker(sym, pos?.marketType ?? 'PERPETUAL', pos?.exchange);
+    const cached = marketFeed.peekCachedCandles(
+      sym,
+      pos?.marketType ?? tkr?.marketType ?? 'PERPETUAL',
+      '1h',
+      pos?.exchange ?? tkr?.exchange,
+    );
+    if (cached.length > 0) out[sym] = cached;
+  }
+  return out;
+}
+
 function executeRiskVerifiedPaperOrder(params: {
   orderReq: OrderRequest;
   riskConfig?: RiskConfig;
@@ -2147,14 +2580,16 @@ function executeRiskVerifiedPaperOrder(params: {
   markPrice: number;
   actor: string;
   auditAction: string;
+  smartPlan?: import('./src/engine/types.ts').SmartExecutionRoutePlan;
 }): {
   orderId: string;
   position: Position;
   execPrice: number;
   feeUsd: number;
   lifecycleState: string;
+  smartPlan?: import('./src/engine/types.ts').SmartExecutionRoutePlan;
 } {
-  const { orderReq, markPrice, actor, auditAction } = params;
+  const { orderReq, markPrice, actor, auditAction, smartPlan } = params;
   const portfolioState = getPortfolioSummary();
   const riskConfig = params.riskConfig ?? getRiskConfig();
   const riskContext = params.riskContext ?? {
@@ -2176,6 +2611,7 @@ function executeRiskVerifiedPaperOrder(params: {
     riskConfig,
     riskContext,
     actor,
+    smartPlan,
   });
 
   if (!fill.ok || !fill.position) {
@@ -2198,7 +2634,7 @@ function executeRiskVerifiedPaperOrder(params: {
     feeUsd: fill.feeUsd,
     auditActor: actor,
     auditAction,
-    auditDetails: `Khớp lệnh PAPER_SIMULATOR ${orderReq.side} ${fill.executedQty} ${orderReq.symbol} @ $${fill.executedPrice} (R:R ${fill.riskCheck.riskRewardRatio}, Fee $${fill.feeUsd}).`,
+    auditDetails: `Khớp lệnh PAPER_SIMULATOR ${orderReq.side} ${fill.executedQty} ${orderReq.symbol} @ $${fill.executedPrice} (R:R ${fill.riskCheck.riskRewardRatio}, Fee $${fill.feeUsd}${fill.smartPlan?.routeMode === 'SMART_SLICED' ? `, SmartSliced ${fill.smartPlan.sliceCount}x` : ''}).`,
   });
   for (const evt of fill.events) {
     appendOrderStateEvent(evt);
@@ -2211,6 +2647,7 @@ function executeRiskVerifiedPaperOrder(params: {
     execPrice: fill.executedPrice,
     feeUsd: fill.feeUsd,
     lifecycleState: fill.lifecycleState,
+    smartPlan: fill.smartPlan,
   };
 }
 
@@ -2240,11 +2677,42 @@ function buildAutoExecutionStatus(): AutoExecutionEngineStatus {
         ? nowMs + config.scanIntervalSeconds * 1000
         : null;
 
+  let schedulerState: AutoExecutionEngineStatus['schedulerState'] = 'WORKER_OFFLINE';
+  if (autoExecRuntime.lastSchedulerError) {
+    schedulerState = 'SCHEDULER_FAILED';
+  } else if (isVercelRuntime) {
+    const recentlyCycled =
+      autoExecRuntime.lastCycleAtMs !== null &&
+      nowMs - autoExecRuntime.lastCycleAtMs <= config.scanIntervalSeconds * 2 * 1000;
+    schedulerState = !engineRunning
+      ? 'SCHEDULER_PAUSED'
+      : recentlyCycled
+        ? 'SCHEDULER_ACTIVE'
+        : 'WORKER_OFFLINE';
+  } else if (!engineRunning) {
+    schedulerState = 'SCHEDULER_PAUSED';
+  } else if (autoExecRuntime.cycleInProgress) {
+    schedulerState = 'SCHEDULER_ACTIVE';
+  } else if (
+    autoExecRuntime.workerHeartbeatMs !== null &&
+    nowMs - autoExecRuntime.workerHeartbeatMs <= 35_000
+  ) {
+    schedulerState = 'WORKER_HEALTHY';
+  } else {
+    schedulerState = 'WORKER_OFFLINE';
+  }
+
   return {
     config,
     tradingMode,
     engineRunning,
     cycleInProgress: autoExecRuntime.cycleInProgress,
+    schedulerState,
+    workerHeartbeatUtc: autoExecRuntime.workerHeartbeatMs
+      ? new Date(autoExecRuntime.workerHeartbeatMs).toISOString()
+      : null,
+    lastSchedulerError: autoExecRuntime.lastSchedulerError,
+    isServerlessRuntime: isVercelRuntime,
     lastCycleAtUtc: autoExecRuntime.lastCycleAtMs
       ? new Date(autoExecRuntime.lastCycleAtMs).toISOString()
       : null,
@@ -2260,7 +2728,7 @@ function buildAutoExecutionStatus(): AutoExecutionEngineStatus {
 }
 
 async function runAutonomousExecutionCycle(
-  trigger: 'SCHEDULER' | 'MANUAL_TRIGGER',
+  trigger: 'SCHEDULER' | 'MANUAL_TRIGGER' | 'CRON_TRIGGER',
 ): Promise<AutoExecutionEngineStatus> {
   if (autoExecRuntime.cycleInProgress) {
     return buildAutoExecutionStatus();
@@ -2288,11 +2756,23 @@ async function runAutonomousExecutionCycle(
     return buildAutoExecutionStatus();
   }
 
-  if (trigger === 'SCHEDULER' && (!config.enabled || (tradingMode !== 'FULL_AUTO' && tradingMode !== 'SEMI_AUTO'))) {
+  if (
+    (trigger === 'SCHEDULER' || trigger === 'CRON_TRIGGER') &&
+    (!config.enabled || (tradingMode !== 'FULL_AUTO' && tradingMode !== 'SEMI_AUTO'))
+  ) {
+    return buildAutoExecutionStatus();
+  }
+
+  const lockOwner = `cycle_${crypto.randomUUID()}`;
+  const distLock = await acquireDistributedLock('auto-exec-cycle', lockOwner, 30_000);
+  if (!distLock.acquired) {
+    autoExecRuntime.lastSummary = 'Chu kỳ Auto-Execution đang được instance khác thực thi (distributed lock active).';
     return buildAutoExecutionStatus();
   }
 
   autoExecRuntime.cycleInProgress = true;
+  autoExecRuntime.workerHeartbeatMs = Date.now();
+  autoExecRuntime.lastSchedulerError = null;
   const t0 = Date.now();
   const cycleEpoch = getLedgerEpoch();
   const isCycleCancelled = (): boolean => {
@@ -2376,6 +2856,8 @@ async function runAutonomousExecutionCycle(
                 recentIdempotencyKeys: recentIdempKeys,
               },
               agents,
+              allTickers: marketFeed.getTickers(),
+              closedOutcomes: getClosedTradeOutcomes(60),
             });
             if (sig15m.direction === 'NO_TRADE' || sig15m.state !== 'APPROVED') return null;
             const tacticalSignal: TradingSignal = {
@@ -2557,7 +3039,7 @@ async function runAutonomousExecutionCycle(
             auditAction:
               evalResult.executionTier === 'CORE_9_GATE'
                 ? 'AUTO_EXEC_ORDER_FILLED'
-                : 'AUTO_TACTICAL_ORDER_FILLED',
+                : 'AUTO_PRECISION_ORDER_FILLED',
           });
           completeAutoJob(jobLock.jobId);
         } catch (execErr) {
@@ -2583,7 +3065,7 @@ async function runAutonomousExecutionCycle(
           execNowMs + config.cooldownMinutesPerSymbol * 60_000;
         executedCount += 1;
 
-        const tierLabel = evalResult.executionTier === 'CORE_9_GATE' ? '9-Gate Core' : 'Tactical Continuity';
+        const tierLabel = evalResult.executionTier === 'CORE_9_GATE' ? '9-Gate Core' : 'Precision Continuity';
         const msg = `Auto FULL_AUTO [${tierLabel}] khớp ${requote.updatedOrderRequest.side} ${filled.position.quantity} ${item.ticker.symbol} @ $${filled.execPrice} (Alpha ${item.opp.compositeAlphaScore.toFixed(1)}, EV +${item.opp.expectedValueR.toFixed(2)}R, Risk ${evalResult.effectiveRiskPct}%).`;
         autoExecRuntime.lastSummary = msg;
         persistAutoRuntimeState();
@@ -2695,7 +3177,7 @@ async function runAutonomousExecutionCycle(
         if (outcome === 'EXECUTED') executedPairKeys.add(pairKey);
       }
 
-      // Pass 2: Tactical Continuity Tier (only if maintainActivePositions is enabled & slots still below target)
+      // Pass 2: Precision Continuity Tier (only if maintainActivePositions is enabled & slots still below target)
       if (
         config.maintainActivePositions &&
         config.executionMode === 'FULL_AUTO' &&
@@ -2723,9 +3205,14 @@ async function runAutonomousExecutionCycle(
       }
     }
   } catch (err) {
-    autoExecRuntime.lastSummary = `Chu kỳ Auto-Execution tạm hoãn: ${err instanceof Error ? err.message : 'Lỗi kết nối sàn'}`;
+    const errMsg = err instanceof Error ? err.message : 'Lỗi kết nối sàn';
+    autoExecRuntime.lastSchedulerError = errMsg;
+    autoExecRuntime.lastSummary = `Chu kỳ Auto-Execution tạm hoãn: ${errMsg}`;
+    logStructuredEvent('WARN', 'AUTO_EXEC_CYCLE_ERROR', { trigger, message: errMsg });
   } finally {
     autoExecRuntime.cycleInProgress = false;
+    autoExecRuntime.workerHeartbeatMs = Date.now();
+    await releaseDistributedLock('auto-exec-cycle', lockOwner).catch(() => {});
     if (getLedgerEpoch() === cycleEpoch) {
       autoExecRuntime.lastCycleAtMs = Date.now();
       autoExecRuntime.lastScanDurationMs = Math.max(1, Date.now() - t0);
@@ -2808,6 +3295,37 @@ app.post('/api/auto-trade/cycle', async (_req, res) => {
     positions,
     signals: getSignals(20),
     orders: getOrders(50),
+    stateRevision: getStateRevision(),
+    ledgerEpoch: getLedgerEpoch(),
+  });
+});
+
+app.post('/api/auto-trade/cron', async (req, res) => {
+  const configuredCronSecret = process.env.CRON_SECRET?.trim() ?? '';
+  const bearer = extractBearerOrAdminToken(req.headers);
+  const cronHeader =
+    typeof req.headers['x-cron-secret'] === 'string' ? req.headers['x-cron-secret'].trim() : '';
+  const suppliedCron = cronHeader || bearer;
+
+  if (configuredCronSecret) {
+    if (!timingSafeTokenEqual(configuredCronSecret, suppliedCron)) {
+      res.status(401).json({ error: 'CRON_SECRET không hợp lệ hoặc bị thiếu.', code: 'CRON_AUTH_REQUIRED' });
+      return;
+    }
+  } else {
+    const auth = await verifySuppliedTokenDistributed(suppliedCron);
+    const enforced = isAuthEnforced(hasClaimedAuthCredential);
+    if (enforced && (!auth.authenticated || (auth.role !== 'TRADER' && auth.role !== 'SYSTEM_ADMIN'))) {
+      res.status(401).json({ error: 'Yêu cầu xác thực để kích hoạt cron chu kỳ Auto-Execution.', code: 'AUTH_REQUIRED' });
+      return;
+    }
+  }
+
+  const status = await runAutonomousExecutionCycle('CRON_TRIGGER');
+  res.json({
+    ok: true,
+    schedulerState: status.schedulerState,
+    status,
     stateRevision: getStateRevision(),
     ledgerEpoch: getLedgerEpoch(),
   });
@@ -3206,6 +3724,8 @@ app.post('/api/run/smart', async (req, res) => {
           recentIdempotencyKeys: recentIdempKeys,
         },
         agents,
+        allTickers: marketFeed.getTickers(),
+        closedOutcomes: getClosedTradeOutcomes(60),
       });
       const score = Number((sig.confidenceScore * 2 + (sig.expectedValueR ?? 0) * 40).toFixed(1));
       evaluated = [
@@ -3446,9 +3966,12 @@ app.get('/api/portfolio', async (_req, res) => {
       }
     }),
   );
+  const riskConfigNow = getRiskConfig();
   const correlationGuard = computePortfolioCorrelationGuard({
     positions,
     candlesBySymbol,
+    portfolio,
+    riskConfig: riskConfigNow,
   });
 
   res.json({
@@ -3458,7 +3981,7 @@ app.get('/api/portfolio', async (_req, res) => {
     positions,
     pnlHistory: getPnlHistory(360),
     orders: getOrders(50),
-    riskConfig: getRiskConfig(),
+    riskConfig: riskConfigNow,
     correlationGuard,
   });
 });
@@ -3486,6 +4009,7 @@ app.post('/api/orders/preview', async (req, res) => {
   const rawTp = Number(body.takeProfit);
   const rawLev = Number(body.leverage);
   const rawQty = Number(body.quantity);
+  const executionRoute = body.executionRoute === 'SMART_SLICED' ? 'SMART_SLICED' : 'DIRECT';
   const orderReq: OrderRequest = {
     symbol: ticker.symbol,
     exchange: ticker.exchange,
@@ -3504,6 +4028,7 @@ app.post('/api/orders/preview', async (req, res) => {
     tickerTimestampUtc: ticker.timestampUtc,
     requireFreshTimestamp: true,
     nowMs: Date.now(),
+    executionRoute,
   };
 
   const check = evaluateOrderRisk(orderReq, riskConfig, {
@@ -3517,7 +4042,26 @@ app.post('/api/orders/preview', async (req, res) => {
     recentIdempotencyKeys: [], // preview ignores idempotency uniqueness
   });
 
-  res.json({ riskCheck: check, order: orderReq });
+  const book = await marketFeed.getOrderBook(ticker.symbol, ticker.marketType, ticker.exchange).catch(() => null);
+  const cachedCandles = marketFeed.peekCachedCandles(ticker.symbol, ticker.marketType, '1h', ticker.exchange);
+  const quantV2 = cachedCandles.length >= 16
+    ? computeQuantAlgorithmsV2Snapshot({ candles: cachedCandles, orderBook: book, ticker })
+    : null;
+  const smartExecutionPlan = computeSmartExecutionRoutePlan({
+    orderRequest: {
+      symbol: orderReq.symbol,
+      marketType: orderReq.marketType,
+      side: orderReq.side,
+      orderType: orderReq.orderType,
+      entryPrice: orderReq.entryPrice,
+      quantity: check.recommendedQuantity,
+    },
+    orderBook: book,
+    quantV2,
+    requestedRoute: executionRoute,
+  });
+
+  res.json({ riskCheck: check, order: orderReq, smartExecutionPlan });
 });
 
 app.get('/api/orders/:id/events', (req, res) => {
@@ -3622,6 +4166,7 @@ app.post('/api/orders', async (req, res) => {
   const rawLev = Number(body.leverage);
   const rawQty = Number(body.quantity);
 
+  const executionRoute = body.executionRoute === 'SMART_SLICED' ? 'SMART_SLICED' : 'DIRECT';
   const orderReq: OrderRequest = {
     symbol: ticker.symbol,
     exchange: ticker.exchange,
@@ -3640,6 +4185,7 @@ app.post('/api/orders', async (req, res) => {
     tickerTimestampUtc: ticker.timestampUtc,
     requireFreshTimestamp: true,
     nowMs: Date.now(),
+    executionRoute,
   };
 
   const riskContext = {
@@ -3721,6 +4267,28 @@ app.post('/api/orders', async (req, res) => {
     return;
   }
 
+  let smartPlan;
+  if (executionRoute === 'SMART_SLICED') {
+    const book = await marketFeed.getOrderBook(ticker.symbol, ticker.marketType, ticker.exchange).catch(() => null);
+    const cachedCandles = marketFeed.peekCachedCandles(ticker.symbol, ticker.marketType, '1h', ticker.exchange);
+    const quantV2 = cachedCandles.length >= 16
+      ? computeQuantAlgorithmsV2Snapshot({ candles: cachedCandles, orderBook: book, ticker })
+      : null;
+    smartPlan = computeSmartExecutionRoutePlan({
+      orderRequest: {
+        symbol: orderReq.symbol,
+        marketType: orderReq.marketType,
+        side: orderReq.side,
+        orderType: orderReq.orderType,
+        entryPrice: orderReq.entryPrice,
+        quantity: riskCheck.recommendedQuantity,
+      },
+      orderBook: book,
+      quantV2,
+      requestedRoute: executionRoute,
+    });
+  }
+
   let filled;
   try {
     // Execute in Paper Ledger via unified risk-verified executor
@@ -3732,6 +4300,7 @@ app.post('/api/orders', async (req, res) => {
       markPrice: ticker.lastPrice,
       actor,
       auditAction: 'PAPER_ORDER_FILLED',
+      smartPlan,
     });
   } catch (err) {
     const latest = syncPortfolioAndPositions();
@@ -3746,6 +4315,12 @@ app.post('/api/orders', async (req, res) => {
   }
 
   const synced = syncPortfolioAndPositions({ eventTag: 'ORDER_FILLED', forceRecord: true });
+  const updatedCorrelationGuard = computePortfolioCorrelationGuard({
+    positions: synced.positions,
+    candlesBySymbol: buildCachedCandlesBySymbol(synced.positions),
+    portfolio: synced.portfolio,
+    riskConfig,
+  });
   autoExecRuntime.broadcastAutoStatus?.();
   res.json({
     orderId: filled.orderId,
@@ -3755,8 +4330,10 @@ app.post('/api/orders', async (req, res) => {
     position: filled.position,
     ticker,
     riskCheck,
+    smartExecutionPlan: filled.smartPlan ?? null,
     portfolio: synced.portfolio,
     positions: synced.positions,
+    correlationGuard: updatedCorrelationGuard,
     orders: getOrders(50),
     pnlPoint: synced.latestPnlPoint,
     stateRevision: getStateRevision(),
@@ -4207,7 +4784,7 @@ app.post('/api/backtest/benchmark', async (req, res) => {
       severity: 'INFO',
       actor: 'STRATEGY_VALIDATION',
       action: 'BENCHMARK_ALL_STRATEGIES',
-      details: `Benchmark 5 chiến lược trên ${symbol} (${timeframe}): Top WinRate=${benchmark.bestWinRateStrategyId}, Top Composite=${benchmark.bestCompositeStrategyId}.`,
+      details: `Benchmark ${benchmark.entries.length} chiến lược Alpha trên ${symbol} (${timeframe}): Top WinRate=${benchmark.bestWinRateStrategyId}, Top Composite=${benchmark.bestCompositeStrategyId}.`,
     });
     res.json({ benchmark });
   } catch (err) {
@@ -4694,12 +5271,217 @@ app.use(globalErrorMiddleware());
 
 // --- Server & Vite Middleware Setup ---
 
-async function startServer() {
-  const server = http.createServer(app);
+export function attachWebSocketServers(server: http.Server): {
+  wss: WebSocketServer;
+  liveVoiceWss: WebSocketServer;
+  broadcastTick: () => void;
+  broadcastFastPriceTick: () => void;
+} {
   const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 });
+  const liveVoiceWss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 });
 
   wss.on('error', () => {
     // non-fatal WebSocketServer error
+  });
+  liveVoiceWss.on('error', () => {
+    // non-fatal Live Voice WebSocketServer error
+  });
+
+  const wsAuthMap = new WeakMap<WebSocket, AuthContext>();
+
+  const buildScopedTelemetryPayload = (
+    type: 'TELEMETRY_UPDATE' | 'PRICE_TICK_UPDATE',
+    authenticated: boolean,
+    snapshot: ReturnType<typeof syncPortfolioAndPositions>,
+    correlationGuard?: ReturnType<typeof computePortfolioCorrelationGuard>,
+  ): string => {
+    const base = {
+      type,
+      tickers: marketFeed.getTickers(),
+      liveFeedActive: marketFeed.isLiveFeedActive(),
+      stateRevision: getStateRevision(),
+      ledgerEpoch: getLedgerEpoch(),
+      serverUtc: new Date().toISOString(),
+    };
+    if (!authenticated) {
+      return JSON.stringify({
+        ...base,
+        authenticated: false,
+        tradingMode: null,
+        portfolio: null,
+        positions: [],
+        pnlPoint: null,
+        ...(type === 'TELEMETRY_UPDATE'
+          ? { correlationGuard: null, autoExecutionStatus: null }
+          : {}),
+      });
+    }
+    return JSON.stringify({
+      ...base,
+      authenticated: true,
+      tradingMode: getTradingMode(),
+      portfolio: snapshot.portfolio,
+      positions: snapshot.positions,
+      pnlPoint: snapshot.latestPnlPoint,
+      ...(type === 'TELEMETRY_UPDATE'
+        ? {
+            correlationGuard: correlationGuard ?? null,
+            autoExecutionStatus: buildAutoExecutionStatus(),
+          }
+        : {}),
+    });
+  };
+
+  liveVoiceWss.on('connection', async (clientWs, req) => {
+    let activeBridge: Awaited<ReturnType<typeof openLiveQuantVoiceSession>> = null;
+    clientWs.on('error', () => {
+      activeBridge?.close();
+    });
+
+    const reqUrl = new URL(req.url || '/ws/live-voice', 'http://localhost');
+    const symbol = reqUrl.searchParams.get('symbol') || 'BTC/USDT';
+    const marketType = (reqUrl.searchParams.get('marketType') || 'PERPETUAL') as MarketType;
+    const exchange = reqUrl.searchParams.get('exchange') || undefined;
+    const locale = reqUrl.searchParams.get('locale') === 'en' ? 'en' : 'vi';
+
+    const sendWsJson = (payload: Record<string, unknown>) => {
+      if (clientWs.readyState === WebSocket.OPEN) {
+        try {
+          clientWs.send(JSON.stringify(payload));
+        } catch {
+          // ignore closed client socket
+        }
+      }
+    };
+
+    let authCtx = resolveAuthFromHeaders(req.headers, hasClaimedAuthCredential);
+    const enforced = isAuthEnforced(hasClaimedAuthCredential);
+    if (!authCtx.authenticated) {
+      const headerToken = extractBearerOrAdminToken(req.headers);
+      if (headerToken) {
+        authCtx = await verifySuppliedTokenDistributed(headerToken);
+      }
+    }
+
+    if (enforced && !authCtx.authenticated) {
+      const authenticatedViaFrame = await new Promise<boolean>((resolve) => {
+        const timer = setTimeout(() => {
+          cleanup();
+          resolve(false);
+        }, 3000);
+
+        const onEarlyClose = () => {
+          cleanup();
+          resolve(false);
+        };
+
+        const onAuthMessage = (raw: unknown) => {
+          void (async () => {
+            try {
+              const parsed = JSON.parse(String(raw)) as { type?: string; token?: string };
+              if (parsed.type === 'AUTH' && typeof parsed.token === 'string') {
+                const verified = await verifySuppliedTokenDistributed(parsed.token);
+                if (verified.authenticated) {
+                  authCtx = verified;
+                  cleanup();
+                  resolve(true);
+                  return;
+                }
+              }
+            } catch {
+              // ignore non-auth / malformed frame before auth
+            }
+          })();
+        };
+
+        const cleanup = () => {
+          clearTimeout(timer);
+          clientWs.off('message', onAuthMessage);
+          clientWs.off('close', onEarlyClose);
+        };
+
+        clientWs.on('message', onAuthMessage);
+        clientWs.on('close', onEarlyClose);
+      });
+
+      if (!authenticatedViaFrame || !authCtx.authenticated) {
+        sendWsJson({
+          type: 'error',
+          status: 'UNAUTHORIZED',
+          message: locale === 'en' ? 'WebSocket authentication required.' : 'Yêu cầu xác thực WebSocket Live Voice.',
+        });
+        clientWs.close(1008, 'UNAUTHORIZED');
+        return;
+      }
+    }
+
+    sendWsJson({ type: 'AUTH_ACK', authenticated: authCtx.authenticated, role: authCtx.role });
+
+    try {
+      const ticker =
+        marketFeed.getTicker(symbol, marketType, exchange) ??
+        (await marketFeed.activatePair(symbol, marketType, exchange)) ??
+        marketFeed.getTickers()[0];
+      if (!ticker) {
+        sendWsJson({
+          type: 'error',
+          status: 'ERROR',
+          message: locale === 'en' ? 'No active ticker available.' : 'Chưa có dữ liệu cặp giao dịch.',
+        });
+        clientWs.close();
+        return;
+      }
+
+      const ctx = await buildAiLiveTools({ ticker, locale });
+      activeBridge = await openLiveQuantVoiceSession({
+        symbol: ticker.symbol,
+        marketType: ticker.marketType,
+        exchange: ticker.exchange,
+        locale,
+        tools: ctx.tools,
+        callbacks: {
+          onReady: (meta) => sendWsJson({ type: 'ready', ...meta }),
+          onAudioChunk: (audio) => sendWsJson({ type: 'audio', audio }),
+          onInputTranscript: (text) => sendWsJson({ type: 'inputTranscript', text }),
+          onOutputTranscript: (text) => sendWsJson({ type: 'outputTranscript', text }),
+          onToolCall: (tool) => sendWsJson({ type: 'tool', ...tool }),
+          onInteractionStatus: (status) => sendWsJson({ type: 'interactionStatus', status }),
+          onInterrupted: () => sendWsJson({ type: 'interrupted' }),
+          onError: (err) => sendWsJson({ type: 'error', ...err }),
+          onClose: () => {
+            if (clientWs.readyState === WebSocket.OPEN) {
+              clientWs.close();
+            }
+          },
+        },
+      });
+
+      clientWs.on('message', (raw) => {
+        if (!activeBridge) return;
+        try {
+          const msg = JSON.parse(raw.toString()) as {
+            type?: string;
+            data?: string;
+            text?: string;
+          };
+          if (msg.type === 'audio' && typeof msg.data === 'string') {
+            activeBridge.sendAudioChunk(msg.data);
+          } else if (msg.type === 'text' && typeof msg.text === 'string') {
+            activeBridge.sendTextPrompt(msg.text);
+          }
+        } catch {
+          // ignore malformed audio/text frame
+        }
+      });
+
+      clientWs.on('close', () => {
+        activeBridge?.close();
+        activeBridge = null;
+      });
+    } catch {
+      activeBridge?.close();
+      clientWs.close();
+    }
   });
 
   server.on('upgrade', (req, socket, head) => {
@@ -4708,22 +5490,24 @@ async function startServer() {
     });
     try {
       const reqUrl = new URL(req.url || '/', 'http://localhost');
-      if (reqUrl.pathname === '/ws') {
-        if (isAuthEnforced(hasClaimedAuthCredential)) {
-          const queryToken = reqUrl.searchParams.get('token')?.trim();
-          const headersWithToken = queryToken
-            ? { ...req.headers, authorization: `Bearer ${queryToken}` }
-            : req.headers;
-          const auth = resolveAuthFromHeaders(headersWithToken, hasClaimedAuthCredential);
-          if (!auth.authenticated) {
-            socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
-            socket.destroy();
-            return;
-          }
+      if (reqUrl.pathname === '/ws' || reqUrl.pathname === '/ws/live-voice') {
+        // Strict security guardrail: NEVER allow ?token= query parameters on WebSocket URLs
+        if (reqUrl.searchParams.has('token')) {
+          socket.write('HTTP/1.1 401 Unauthorized\r\nX-Auth-Error: URL_TOKEN_FORBIDDEN\r\nConnection: close\r\n\r\n');
+          socket.destroy();
+          return;
         }
-        wss.handleUpgrade(req, socket, head, (ws) => {
-          wss.emit('connection', ws, req);
-        });
+        if (reqUrl.pathname === '/ws/live-voice') {
+          liveVoiceWss.handleUpgrade(req, socket, head, (ws) => {
+            liveVoiceWss.emit('connection', ws, req);
+          });
+        } else {
+          const initialAuth = resolveAuthFromHeaders(req.headers, hasClaimedAuthCredential);
+          wss.handleUpgrade(req, socket, head, (ws) => {
+            wsAuthMap.set(ws, initialAuth);
+            wss.emit('connection', ws, req);
+          });
+        }
       } else if (req.headers['sec-websocket-protocol'] !== 'vite-hmr') {
         socket.destroy();
       }
@@ -4736,23 +5520,31 @@ async function startServer() {
     if (wss.clients.size === 0 || isBroadcastingTick) return;
     isBroadcastingTick = true;
     try {
-      const { portfolio, positions, latestPnlPoint } = syncPortfolioAndPositions();
-      const payload = JSON.stringify({
-        type: 'TELEMETRY_UPDATE',
-        tickers: marketFeed.getTickers(),
-        portfolio,
-        positions,
-        pnlPoint: latestPnlPoint,
-        tradingMode: getTradingMode(),
-        liveFeedActive: marketFeed.isLiveFeedActive(),
-        autoExecutionStatus: buildAutoExecutionStatus(),
-        stateRevision: getStateRevision(),
-        ledgerEpoch: getLedgerEpoch(),
-        serverUtc: new Date().toISOString(),
+      const snapshot = syncPortfolioAndPositions();
+      const correlationGuard = computePortfolioCorrelationGuard({
+        positions: snapshot.positions,
+        candlesBySymbol: buildCachedCandlesBySymbol(snapshot.positions),
+        portfolio: snapshot.portfolio,
+        riskConfig: getRiskConfig(),
       });
+      const enforced = isAuthEnforced(hasClaimedAuthCredential);
+      let publicPayload: string | null = null;
+      let privatePayload: string | null = null;
+
       for (const client of wss.clients) {
-        if (client.readyState === WebSocket.OPEN) {
-          client.send(payload);
+        if (client.readyState !== WebSocket.OPEN) continue;
+        const auth = wsAuthMap.get(client);
+        const allowPrivate = !enforced || Boolean(auth?.authenticated);
+        if (allowPrivate) {
+          if (!privatePayload) {
+            privatePayload = buildScopedTelemetryPayload('TELEMETRY_UPDATE', true, snapshot, correlationGuard);
+          }
+          client.send(privatePayload);
+        } else {
+          if (!publicPayload) {
+            publicPayload = buildScopedTelemetryPayload('TELEMETRY_UPDATE', false, snapshot);
+          }
+          client.send(publicPayload);
         }
       }
     } finally {
@@ -4766,28 +5558,51 @@ async function startServer() {
     ws.on('error', () => {
       // ignore abrupt client socket disconnect errors
     });
-    const { portfolio, positions, latestPnlPoint } = syncPortfolioAndPositions();
-    if (ws.readyState === WebSocket.OPEN) {
+
+    const sendCurrentTelemetry = () => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      const enforced = isAuthEnforced(hasClaimedAuthCredential);
+      const auth = wsAuthMap.get(ws);
+      const allowPrivate = !enforced || Boolean(auth?.authenticated);
+      const snapshot = syncPortfolioAndPositions();
+      const correlationGuard = allowPrivate
+        ? computePortfolioCorrelationGuard({
+            positions: snapshot.positions,
+            candlesBySymbol: buildCachedCandlesBySymbol(snapshot.positions),
+            portfolio: snapshot.portfolio,
+            riskConfig: getRiskConfig(),
+          })
+        : undefined;
       try {
-        ws.send(
-          JSON.stringify({
-            type: 'TELEMETRY_UPDATE',
-            tickers: marketFeed.getTickers(),
-            portfolio,
-            positions,
-            pnlPoint: latestPnlPoint,
-            tradingMode: getTradingMode(),
-            liveFeedActive: marketFeed.isLiveFeedActive(),
-            autoExecutionStatus: buildAutoExecutionStatus(),
-            stateRevision: getStateRevision(),
-            ledgerEpoch: getLedgerEpoch(),
-            serverUtc: new Date().toISOString(),
-          }),
-        );
+        ws.send(buildScopedTelemetryPayload('TELEMETRY_UPDATE', allowPrivate, snapshot, correlationGuard));
       } catch {
         // ignore closed client socket
       }
-    }
+    };
+
+    ws.on('message', (raw) => {
+      void (async () => {
+        try {
+          const msg = JSON.parse(raw.toString()) as { type?: string; token?: string };
+          if (msg.type === 'AUTH' && typeof msg.token === 'string') {
+            const auth = await verifySuppliedTokenDistributed(msg.token);
+            if (auth.authenticated) {
+              wsAuthMap.set(ws, auth);
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'AUTH_ACK', authenticated: true, role: auth.role }));
+              }
+              sendCurrentTelemetry();
+            } else if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: 'AUTH_ACK', authenticated: false }));
+            }
+          }
+        } catch {
+          // ignore non-JSON frames
+        }
+      })();
+    });
+
+    sendCurrentTelemetry();
   });
 
   // Fast 1s sub-second WebSocket price & SL/TP lifecycle tick fanout when real-time exchange frames arrive
@@ -4799,29 +5614,40 @@ async function startServer() {
 
     isBroadcastingTick = true;
     try {
-      const { portfolio, positions, latestPnlPoint } = syncPortfolioAndPositions({
+      const snapshot = syncPortfolioAndPositions({
         skipSnapshotWriteIfUnchanged: true,
       });
-      const payload = JSON.stringify({
-        type: 'PRICE_TICK_UPDATE',
-        tickers: marketFeed.getTickers(),
-        portfolio,
-        positions,
-        pnlPoint: latestPnlPoint,
-        liveFeedActive: marketFeed.isLiveFeedActive(),
-        stateRevision: getStateRevision(),
-        ledgerEpoch: getLedgerEpoch(),
-        serverUtc: new Date().toISOString(),
-      });
+      const enforced = isAuthEnforced(hasClaimedAuthCredential);
+      let publicPayload: string | null = null;
+      let privatePayload: string | null = null;
+
       for (const client of wss.clients) {
-        if (client.readyState === WebSocket.OPEN) {
-          client.send(payload);
+        if (client.readyState !== WebSocket.OPEN) continue;
+        const auth = wsAuthMap.get(client);
+        const allowPrivate = !enforced || Boolean(auth?.authenticated);
+        if (allowPrivate) {
+          if (!privatePayload) {
+            privatePayload = buildScopedTelemetryPayload('PRICE_TICK_UPDATE', true, snapshot);
+          }
+          client.send(privatePayload);
+        } else {
+          if (!publicPayload) {
+            publicPayload = buildScopedTelemetryPayload('PRICE_TICK_UPDATE', false, snapshot);
+          }
+          client.send(publicPayload);
         }
       }
     } finally {
       isBroadcastingTick = false;
     }
   };
+
+  return { wss, liveVoiceWss, broadcastTick, broadcastFastPriceTick };
+}
+
+async function startServer() {
+  const server = http.createServer(app);
+  const { broadcastTick, broadcastFastPriceTick } = attachWebSocketServers(server);
 
   setInterval(broadcastFastPriceTick, 1000);
 
@@ -4832,7 +5658,9 @@ async function startServer() {
   }, 8000);
 
   // Autonomous 9-Gate Auto-Execution Scheduler (evaluates when FULL_AUTO / SEMI_AUTO is armed)
+  autoExecRuntime.workerHeartbeatMs = Date.now();
   setInterval(async () => {
+    autoExecRuntime.workerHeartbeatMs = Date.now();
     const cfg = getAutoExecutionConfig();
     const mode = getTradingMode();
     if (!cfg.enabled || (mode !== 'FULL_AUTO' && mode !== 'SEMI_AUTO')) return;
@@ -4913,10 +5741,11 @@ async function startServer() {
   process.once('SIGTERM', gracefulShutdown);
   process.once('SIGINT', gracefulShutdown);
 
-  // Run initial exchange feed probe, real-time Exchange WS streams, and 1h OHLCV warmup immediately
+  // Run initial PostgreSQL probe, exchange feed probe, real-time Exchange WS streams, and 1h OHLCV warmup immediately
   // without blocking HTTP port binding so preview & health checks never stall during cold start.
   void (async () => {
     try {
+      await verifyPostgresConnection(2500).catch(() => null);
       await marketFeed.refreshFeed();
       await marketFeed.ensurePinnedPairsActivated(getOpenPositions());
       marketFeed.startRealtimeStreams();

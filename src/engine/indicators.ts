@@ -1,13 +1,30 @@
 import type { Candle, MarketRegime, TechnicalIndicators } from './types.ts';
 
-export function calculateSMA(values: number[], period: number): number[] {
-  if (period <= 0 || values.length === 0) return [];
-  const result: number[] = new Array(values.length).fill(NaN);
-  let sum = 0;
+function cleanFiniteSeries(values: number[]): number[] {
+  if (values.length === 0) return [];
+  const out: number[] = new Array(values.length);
+  let lastValid = values.find((v) => Number.isFinite(v)) ?? 0;
   for (let i = 0; i < values.length; i++) {
-    sum += values[i];
+    const v = values[i];
+    if (Number.isFinite(v)) {
+      lastValid = v;
+      out[i] = v;
+    } else {
+      out[i] = lastValid;
+    }
+  }
+  return out;
+}
+
+export function calculateSMA(values: number[], period: number): number[] {
+  const safe = cleanFiniteSeries(values);
+  if (period <= 0 || safe.length === 0) return [];
+  const result: number[] = new Array(safe.length).fill(NaN);
+  let sum = 0;
+  for (let i = 0; i < safe.length; i++) {
+    sum += safe[i];
     if (i >= period) {
-      sum -= values[i - period];
+      sum -= safe[i - period];
     }
     if (i >= period - 1) {
       result[i] = sum / period;
@@ -17,16 +34,17 @@ export function calculateSMA(values: number[], period: number): number[] {
 }
 
 export function calculateEMA(values: number[], period: number): number[] {
-  if (period <= 0 || values.length === 0) return [];
-  const result: number[] = new Array(values.length).fill(NaN);
+  const safe = cleanFiniteSeries(values);
+  if (period <= 0 || safe.length === 0) return [];
+  const result: number[] = new Array(safe.length).fill(NaN);
   const k = 2 / (period + 1);
 
-  if (values.length < period) {
+  if (safe.length < period) {
     // Fallback progressive EMA when series shorter than period
-    let ema = values[0];
+    let ema = safe[0];
     result[0] = ema;
-    for (let i = 1; i < values.length; i++) {
-      ema = values[i] * k + ema * (1 - k);
+    for (let i = 1; i < safe.length; i++) {
+      ema = safe[i] * k + ema * (1 - k);
       result[i] = ema;
     }
     return result;
@@ -34,19 +52,20 @@ export function calculateEMA(values: number[], period: number): number[] {
 
   let sum = 0;
   for (let i = 0; i < period; i++) {
-    sum += values[i];
+    sum += safe[i];
   }
   let ema = sum / period;
   result[period - 1] = ema;
 
-  for (let i = period; i < values.length; i++) {
-    ema = values[i] * k + ema * (1 - k);
+  for (let i = period; i < safe.length; i++) {
+    ema = safe[i] * k + ema * (1 - k);
     result[i] = ema;
   }
   return result;
 }
 
-export function calculateRSI(closes: number[], period = 14): number[] {
+export function calculateRSI(closesRaw: number[], period = 14): number[] {
+  const closes = cleanFiniteSeries(closesRaw);
   const result: number[] = new Array(closes.length).fill(NaN);
   if (closes.length <= period) return result;
 
@@ -107,16 +126,25 @@ export function calculateMACD(
 
 export function calculateATR(candles: Candle[], period = 14): number[] {
   const result: number[] = new Array(candles.length).fill(NaN);
-  if (candles.length <= period) return result;
+  if (candles.length <= period || period <= 0) return result;
 
-  const tr: number[] = new Array(candles.length).fill(0);
-  tr[0] = candles[0].high - candles[0].low;
-  for (let i = 1; i < candles.length; i++) {
-    const prevClose = candles[i - 1].close;
+  const firstClose = Number.isFinite(candles[0]?.close) && candles[0].close > 0 ? candles[0].close : 1;
+  const safeCandles = candles.map((c, idx) => {
+    const fallbackClose = idx > 0 && Number.isFinite(candles[idx - 1].close) ? candles[idx - 1].close : firstClose;
+    const close = Number.isFinite(c.close) && c.close > 0 ? c.close : fallbackClose;
+    const high = Number.isFinite(c.high) ? Math.max(c.high, close) : close;
+    const low = Number.isFinite(c.low) ? Math.min(c.low, close) : close;
+    return { high, low, close };
+  });
+
+  const tr: number[] = new Array(safeCandles.length).fill(0);
+  tr[0] = Math.max(0, safeCandles[0].high - safeCandles[0].low);
+  for (let i = 1; i < safeCandles.length; i++) {
+    const prevClose = safeCandles[i - 1].close;
     tr[i] = Math.max(
-      candles[i].high - candles[i].low,
-      Math.abs(candles[i].high - prevClose),
-      Math.abs(candles[i].low - prevClose),
+      safeCandles[i].high - safeCandles[i].low,
+      Math.abs(safeCandles[i].high - prevClose),
+      Math.abs(safeCandles[i].low - prevClose),
     );
   }
 
@@ -125,7 +153,7 @@ export function calculateATR(candles: Candle[], period = 14): number[] {
   let atr = sum / period;
   result[period] = atr;
 
-  for (let i = period + 1; i < candles.length; i++) {
+  for (let i = period + 1; i < safeCandles.length; i++) {
     atr = (atr * (period - 1) + tr[i]) / period;
     result[i] = atr;
   }
@@ -133,10 +161,11 @@ export function calculateATR(candles: Candle[], period = 14): number[] {
 }
 
 export function calculateBollingerBands(
-  closes: number[],
+  closesRaw: number[],
   period = 20,
   stdDevMult = 2,
 ): { upper: number[]; middle: number[]; lower: number[]; bandwidthPct: number[] } {
+  const closes = cleanFiniteSeries(closesRaw);
   const middle = calculateSMA(closes, period);
   const upper: number[] = new Array(closes.length).fill(NaN);
   const lower: number[] = new Array(closes.length).fill(NaN);
@@ -144,6 +173,7 @@ export function calculateBollingerBands(
 
   for (let i = period - 1; i < closes.length; i++) {
     const mean = middle[i];
+    if (!Number.isFinite(mean)) continue;
     let variance = 0;
     for (let j = i - period + 1; j <= i; j++) {
       const diff = closes[j] - mean;
@@ -172,7 +202,7 @@ export function calculateVWAP(candles: Candle[]): number {
 }
 
 export function calculateADX(candles: Candle[], period = 14): number {
-  if (candles.length < period * 2 + 1) return 20;
+  if (candles.length < 6) return 0;
   const plusDM: number[] = [];
   const minusDM: number[] = [];
   const trList: number[] = [];
@@ -191,23 +221,26 @@ export function calculateADX(candles: Candle[], period = 14): number {
     );
   }
 
-  let trSum = trList.slice(0, period).reduce((a, b) => a + b, 0);
-  let plusSum = plusDM.slice(0, period).reduce((a, b) => a + b, 0);
-  let minusSum = minusDM.slice(0, period).reduce((a, b) => a + b, 0);
+  const effPeriod = Math.min(period, Math.max(2, Math.floor((trList.length - 1) / 2)));
+  if (trList.length <= effPeriod) return 0;
+
+  let trSum = trList.slice(0, effPeriod).reduce((a, b) => a + b, 0);
+  let plusSum = plusDM.slice(0, effPeriod).reduce((a, b) => a + b, 0);
+  let minusSum = minusDM.slice(0, effPeriod).reduce((a, b) => a + b, 0);
 
   const dxValues: number[] = [];
-  for (let i = period; i < trList.length; i++) {
-    trSum = trSum - trSum / period + trList[i];
-    plusSum = plusSum - plusSum / period + plusDM[i];
-    minusSum = minusSum - minusSum / period + minusDM[i];
+  for (let i = effPeriod; i < trList.length; i++) {
+    trSum = trSum - trSum / effPeriod + trList[i];
+    plusSum = plusSum - plusSum / effPeriod + plusDM[i];
+    minusSum = minusSum - minusSum / effPeriod + minusDM[i];
     const pDI = trSum > 0 ? (100 * plusSum) / trSum : 0;
     const mDI = trSum > 0 ? (100 * minusSum) / trSum : 0;
     const denom = pDI + mDI;
     dxValues.push(denom > 0 ? (100 * Math.abs(pDI - mDI)) / denom : 0);
   }
 
-  if (dxValues.length === 0) return 20;
-  const tail = dxValues.slice(-period);
+  if (dxValues.length === 0) return 0;
+  const tail = dxValues.slice(-effPeriod);
   return tail.reduce((a, b) => a + b, 0) / tail.length;
 }
 
@@ -310,7 +343,7 @@ export function computeAllIndicators(candles: Candle[]): TechnicalIndicators {
       atr14: 0,
       bollinger: { upper: 0, middle: 0, lower: 0, bandwidthPct: 0 },
       vwap: 0,
-      adx14: 20,
+      adx14: 0,
       supertrend: { direction: 'BULLISH', value: 0 },
       support: 0,
       resistance: 0,
@@ -341,6 +374,10 @@ export function computeAllIndicators(candles: Candle[]): TechnicalIndicators {
   const safeVal = (arr: number[], fallback: number) =>
     Number.isFinite(arr[lastIdx]) ? arr[lastIdx] : fallback;
 
+  const meanRange =
+    lookback.reduce((sum, c) => sum + Math.max(0, c.high - c.low), 0) /
+    Math.max(1, lookback.length);
+
   return {
     ema9: safeVal(ema9Arr, lastClose),
     ema21: safeVal(ema21Arr, lastClose),
@@ -353,16 +390,16 @@ export function computeAllIndicators(candles: Candle[]): TechnicalIndicators {
       signal: safeVal(macd.signal, 0),
       histogram: safeVal(macd.histogram, 0),
     },
-    atr14: safeVal(atrArr, Math.max(lastClose * 0.015, 0.0001)),
+    atr14: safeVal(atrArr, meanRange > 0 ? meanRange : 0),
     bollinger: {
-      upper: safeVal(bb.upper, lastClose * 1.02),
+      upper: safeVal(bb.upper, lastClose),
       middle: safeVal(bb.middle, lastClose),
-      lower: safeVal(bb.lower, lastClose * 0.98),
-      bandwidthPct: safeVal(bb.bandwidthPct, 4),
+      lower: safeVal(bb.lower, lastClose),
+      bandwidthPct: safeVal(bb.bandwidthPct, 0),
     },
     vwap,
     adx14,
-    supertrend: st[lastIdx] ?? { direction: 'BULLISH', value: lastClose * 0.97 },
+    supertrend: st[lastIdx] ?? { direction: 'BULLISH', value: lastClose },
     support,
     resistance,
   };

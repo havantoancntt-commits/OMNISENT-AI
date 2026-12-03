@@ -19,6 +19,7 @@ export interface RobotRig {
   seatPos: THREE.Vector3;
   baseYaw: number;
   scale: number;
+  headCrownLocalY: number;
   isWarTable: boolean;
   screenCanvas: HTMLCanvasElement;
   screenCtx: CanvasRenderingContext2D;
@@ -113,6 +114,8 @@ export function buildRobotTradingStaff(
   const headGeo = new THREE.BoxGeometry(0.28, 0.24, 0.26);
   const crestGeo = new THREE.BoxGeometry(0.08, 0.08, 0.28);
   const visorGeo = new THREE.BoxGeometry(0.24, 0.075, 0.04);
+  const antennaStemGeo = new THREE.CylinderGeometry(0.012, 0.016, 0.17, 6);
+  const antennaTipGeo = new THREE.SphereGeometry(0.028, 8, 8);
 
   // 5-part Institutional Workstation Console geometries (used for ALL 19 robots)
   const deskFootGeo = new THREE.CylinderGeometry(0.14, 0.19, 0.04, 12);
@@ -121,6 +124,7 @@ export function buildRobotTradingStaff(
   const holoPadGeo = new THREE.BoxGeometry(0.46, 0.012, 0.14);
   const monitorNeckGeo = new THREE.BoxGeometry(0.06, 0.22, 0.04);
   const monitorHousingGeo = new THREE.BoxGeometry(0.76, 0.41, 0.024);
+  const monitorWingGeo = new THREE.BoxGeometry(0.12, 0.38, 0.02);
   const deskScreenGeo = new THREE.PlaneGeometry(0.72, 0.36);
   const rearLedBarGeo = new THREE.BoxGeometry(0.54, 0.022, 0.012);
 
@@ -291,6 +295,15 @@ export function buildRobotTradingStaff(
     const visor = new THREE.Mesh(visorGeo, visorMat);
     visor.position.set(0, 0.02, 0.13);
     headPivot.add(visor);
+
+    // Side Comms Antenna + Neural Beacon on right helmet temple
+    const antennaStem = new THREE.Mesh(antennaStemGeo, titaniumTrimMat);
+    antennaStem.position.set(0.16, 0.12, -0.02);
+    headPivot.add(antennaStem);
+    const antennaTip = new THREE.Mesh(antennaTipGeo, visorMat);
+    antennaTip.position.set(0.16, 0.22, -0.02);
+    headPivot.add(antennaTip);
+
     robotGroup.add(headPivot);
 
     // Part 8: Individual Institutional Workstation Console & Live Display in front of EVERY Robot
@@ -356,6 +369,17 @@ export function buildRobotTradingStaff(
     const monitorHousing = new THREE.Mesh(monitorHousingGeo, obsidianBezelMat);
     monitorTiltGroup.add(monitorHousing);
 
+    // Curved wing accents flanking each agent monitor
+    const leftWing = new THREE.Mesh(monitorWingGeo, obsidianBezelMat);
+    leftWing.position.set(-0.42, 0, 0.03);
+    leftWing.rotation.y = 0.34;
+    monitorTiltGroup.add(leftWing);
+
+    const rightWing = new THREE.Mesh(monitorWingGeo, obsidianBezelMat);
+    rightWing.position.set(0.42, 0, 0.03);
+    rightWing.rotation.y = -0.34;
+    monitorTiltGroup.add(rightWing);
+
     const deskScreen = new THREE.Mesh(deskScreenGeo, screenMat);
     deskScreen.position.z = 0.014;
     monitorTiltGroup.add(deskScreen);
@@ -391,6 +415,7 @@ export function buildRobotTradingStaff(
       seatPos,
       baseYaw: lookYaw,
       scale,
+      headCrownLocalY: 1.54,
       isWarTable,
       screenCanvas,
       screenCtx,
@@ -421,12 +446,15 @@ export function buildRobotTradingStaff(
       headGeo,
       crestGeo,
       visorGeo,
+      antennaStemGeo,
+      antennaTipGeo,
       deskFootGeo,
       deskStandGeo,
       deskTopGeo,
       holoPadGeo,
       monitorNeckGeo,
       monitorHousingGeo,
+      monitorWingGeo,
       deskScreenGeo,
       rearLedBarGeo,
       shadowGeo,

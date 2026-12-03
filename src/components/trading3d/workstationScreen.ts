@@ -8,8 +8,8 @@ import type {
   TradingMode,
   TradingSignal,
 } from '../../engine/types';
-
 import type { Locale } from '../../i18n/translations';
+import { AGENT_SHORT_TAGS, type AgentDialogueBubble } from './agentDialogue';
 
 export interface RobotScreenContext {
   ticker: MarketTicker | null;
@@ -17,32 +17,13 @@ export interface RobotScreenContext {
   portfolio: PortfolioSummary;
   signal: TradingSignal | null;
   activeTurn: DebateTurn | null;
+  activeBubblesByAgent?: Record<string, AgentDialogueBubble>;
   tradingMode: TradingMode;
   openPositionsCount: number;
   locale?: Locale;
 }
 
-const ROLE_SHORT_TAGS: Record<string, string> = {
-  MASTER_ORCHESTRATOR: 'MASTER AI',
-  MARKET_DATA: 'MKT DATA',
-  DATA_INTEGRITY: 'DATA GATE',
-  MARKET_REGIME: 'REGIME AI',
-  TECHNICAL_ANALYSIS: 'TECH TA',
-  ORDER_BOOK_LIQUIDITY: 'L2 BOOK',
-  QUANT_AI: 'QUANT AI',
-  FUNDAMENTAL_RESEARCH: 'TOKENOMICS',
-  ON_CHAIN_INTELLIGENCE: 'ON-CHAIN',
-  NEWS_SENTIMENT: 'SENTIMENT',
-  STRATEGY_GENERATION: 'STRAT GEN',
-  STRATEGY_VALIDATION: 'VALIDATOR',
-  RISK_MANAGEMENT: 'RISK GATE',
-  EXECUTION_AGENT: 'EXECUTION',
-  PORTFOLIO_MANAGEMENT: 'PORTFOLIO',
-  POSITION_MONITORING: 'POS GUARD',
-  EXIT_STRATEGY: 'EXIT MGR',
-  AI_PERFORMANCE: 'PERF AUDIT',
-  CYBERSECURITY: 'SEC VAULT',
-};
+const ROLE_SHORT_TAGS = AGENT_SHORT_TAGS;
 
 function wrapCanvasText(
   ctx: CanvasRenderingContext2D,
@@ -133,6 +114,7 @@ export function buildRobotLiveWorkView(
     portfolio,
     signal,
     activeTurn,
+    activeBubblesByAgent,
     tradingMode,
     openPositionsCount,
     locale = 'vi',
@@ -189,6 +171,22 @@ export function buildRobotLiveWorkView(
     };
   }
 
+  // Highlight active live peer-to-peer dialogue even before RUN debate session starts
+  const activeBubble = activeBubblesByAgent?.[agent.id];
+  if (activeBubble) {
+    return {
+      headline: isEn
+        ? `⇄ LIVE COMMS → ${activeBubble.partnerTag}`
+        : `⇄ GIAO TIẾP TRỰC TIẾP → ${activeBubble.partnerTag}`,
+      body: activeBubble.message,
+      metricLabel: activeBubble.phase,
+      metricValue: activeBubble.metricText,
+      gaugePct: 92,
+      statusTag: 'TALKING',
+      accentCss: activeBubble.accentCss,
+    };
+  }
+
   const sym = ticker?.symbol ?? 'BTC/USDT';
   const baseAsset = ticker?.baseAsset ?? 'BTC';
   const priceStr = ticker
@@ -207,7 +205,7 @@ export function buildRobotLiveWorkView(
       return {
         headline: signal
           ? `${isEn ? 'COUNCIL ORCHESTRATION' : 'ĐIỀU PHỐI HỘI ĐỒNG'} · ${sym}`
-          : `${isEn ? 'AWAITING RUN' : 'CHỜ LỆNH RUN'} · ${sym}`,
+          : `${isEn ? 'WAR-ROOM COORDINATOR' : 'ĐIỀU PHỐI PHÒNG QUANT'} · ${sym}`,
         body: signal
           ? isEn
             ? `19-agent consensus: ${signal.direction} (${signal.confidenceScore}/100) · ${signal.state}. ${signal.conflictsDetected.length} conflict(s) mediated.`
@@ -240,7 +238,11 @@ export function buildRobotLiveWorkView(
           ? `Spread ${spreadBps} bps · Freshness ${ticker ? `${ticker.latencyMs}ms` : '--'} · Listing status: ${ticker?.tradingStatus ?? 'UNKNOWN'}.`
           : `Spread ${spreadBps} bps · Freshness ${ticker ? `${ticker.latencyMs}ms` : '--'} · Trạng thái niêm yết: ${ticker?.tradingStatus ?? 'UNKNOWN'}.`,
         metricLabel: 'DATA SCORE',
-        metricValue: signal ? `${signal.dataQualityScore}/100` : (ticker?.dataStatus === 'LIVE_EXCHANGE' ? 'LIVE OK' : 'UNVERIFIED'),
+        metricValue: signal
+          ? `${signal.dataQualityScore}/100`
+          : ticker?.dataStatus === 'LIVE_EXCHANGE'
+            ? 'LIVE OK'
+            : 'UNVERIFIED',
         gaugePct: signal?.dataQualityScore ?? (ticker?.dataStatus === 'LIVE_EXCHANGE' ? 92 : 0),
         statusTag: ticker?.dataStatus === 'LIVE_EXCHANGE' ? 'VERIFIED' : 'WAIT',
         accentCss: baseCss,
@@ -274,17 +276,23 @@ export function buildRobotLiveWorkView(
     case 'ORDER_BOOK_LIQUIDITY':
       return {
         headline: `${isEn ? 'L2 ORDER BOOK & LIQUIDITY' : 'SỔ LỆNH L2 & THANH KHOẢN'} · ${sym}`,
-        body: orderBook && orderBook.bids.length > 0
-          ? isEn
-            ? `Bid/Ask Imbalance: ${imbPct}% · Spread ${spreadBps} bps · Book depth score ${liqScore}/100 (L2 Live).`
-            : `Mất cân bằng Bid/Ask: ${imbPct}% · Spread ${spreadBps} bps · Độ sâu sổ lệnh ${liqScore}/100 (L2 Live).`
-          : isEn
-            ? `Connecting to live L2 depth stream on ${ticker?.exchange ?? 'venue'} for ${sym}.`
-            : `Đang kết nối sổ lệnh L2 trực tiếp từ ${ticker?.exchange ?? 'sàn'} cho ${sym}.`,
+        body:
+          orderBook && orderBook.bids.length > 0
+            ? isEn
+              ? `Bid/Ask Imbalance: ${imbPct}% · Spread ${spreadBps} bps · Book depth score ${liqScore}/100 (L2 Live).`
+              : `Mất cân bằng Bid/Ask: ${imbPct}% · Spread ${spreadBps} bps · Độ sâu sổ lệnh ${liqScore}/100 (L2 Live).`
+            : isEn
+              ? `Connecting to live L2 depth stream on ${ticker?.exchange ?? 'venue'} for ${sym}.`
+              : `Đang kết nối sổ lệnh L2 trực tiếp từ ${ticker?.exchange ?? 'sàn'} cho ${sym}.`,
         metricLabel: 'IMBALANCE',
         metricValue: orderBook && orderBook.bids.length > 0 ? `${imbPct}% · ${spreadBps}bps` : '--',
         gaugePct: Math.min(100, Math.max(0, Math.round(liqScore))),
-        statusTag: orderBook && orderBook.bids.length > 0 ? (Number(imbPct) >= 0 ? 'BID HEAVY' : 'ASK HEAVY') : 'WAIT',
+        statusTag:
+          orderBook && orderBook.bids.length > 0
+            ? Number(imbPct) >= 0
+              ? 'BID HEAVY'
+              : 'ASK HEAVY'
+            : 'WAIT',
         accentCss: baseCss,
       };
     case 'QUANT_AI':
@@ -312,7 +320,9 @@ export function buildRobotLiveWorkView(
             ? `Monitoring 24h ${baseAsset} volume: $${Math.round((ticker?.volume24hUsd ?? 0) / 1_000_000)}M · Status ${ticker?.tradingStatus ?? 'UNKNOWN'}.`
             : `Giám sát thanh khoản 24h ${baseAsset}: $${Math.round((ticker?.volume24hUsd ?? 0) / 1_000_000)}M · Trạng thái ${ticker?.tradingStatus ?? 'UNKNOWN'}.`,
         metricLabel: 'FUND SCORE',
-        metricValue: signal ? `${signal.fundamentalScore}/100` : `$${Math.round((ticker?.volume24hUsd ?? 0) / 1_000_000)}M VOL`,
+        metricValue: signal
+          ? `${signal.fundamentalScore}/100`
+          : `$${Math.round((ticker?.volume24hUsd ?? 0) / 1_000_000)}M VOL`,
         gaugePct: signal?.fundamentalScore ?? Math.min(100, Math.round(liqScore)),
         statusTag: ticker?.tradingStatus ?? 'READY',
         accentCss: baseCss,
@@ -320,17 +330,19 @@ export function buildRobotLiveWorkView(
     case 'ON_CHAIN_INTELLIGENCE':
       return {
         headline: `${isEn ? 'PERP DERIVATIVES & OI' : 'PHÁI SINH & OPEN INTEREST'} · ${baseAsset}`,
-        body: ticker?.fundingRatePct !== null && ticker?.fundingRatePct !== undefined
-          ? isEn
-            ? `Live Funding Rate: ${ticker.fundingRatePct.toFixed(4)}% · Open Interest: ${ticker.openInterestUsd ? `$${Math.round(ticker.openInterestUsd / 1_000_000)}M` : '--'} (${ticker.exchange}).`
-            : `Funding Rate thực tế: ${ticker.fundingRatePct.toFixed(4)}% · Open Interest: ${ticker.openInterestUsd ? `$${Math.round(ticker.openInterestUsd / 1_000_000)}M` : '--'} (${ticker.exchange}).`
-          : isEn
-            ? `Spot Market (${ticker?.exchange ?? '--'}): No perpetual leverage or funding rate overhead.`
-            : `Thị trường Spot (${ticker?.exchange ?? '--'}): Không có đòn bẩy Perpetual / Funding Rate.`,
+        body:
+          ticker?.fundingRatePct !== null && ticker?.fundingRatePct !== undefined
+            ? isEn
+              ? `Live Funding Rate: ${ticker.fundingRatePct.toFixed(4)}% · Open Interest: ${ticker.openInterestUsd ? `$${Math.round(ticker.openInterestUsd / 1_000_000)}M` : '--'} (${ticker.exchange}).`
+              : `Funding Rate thực tế: ${ticker.fundingRatePct.toFixed(4)}% · Open Interest: ${ticker.openInterestUsd ? `$${Math.round(ticker.openInterestUsd / 1_000_000)}M` : '--'} (${ticker.exchange}).`
+            : isEn
+              ? `Spot Market (${ticker?.exchange ?? '--'}): No perpetual leverage or funding rate overhead.`
+              : `Thị trường Spot (${ticker?.exchange ?? '--'}): Không có đòn bẩy Perpetual / Funding Rate.`,
         metricLabel: 'FUNDING',
-        metricValue: ticker?.fundingRatePct !== null && ticker?.fundingRatePct !== undefined
-          ? `${ticker.fundingRatePct.toFixed(4)}%`
-          : 'SPOT (N/A)',
+        metricValue:
+          ticker?.fundingRatePct !== null && ticker?.fundingRatePct !== undefined
+            ? `${ticker.fundingRatePct.toFixed(4)}%`
+            : 'SPOT (N/A)',
         gaugePct: ticker?.openInterestUsd ? Math.min(100, Math.round(liqScore)) : 40,
         statusTag: ticker?.marketType ?? 'ONLINE',
         accentCss: baseCss,
@@ -384,7 +396,9 @@ export function buildRobotLiveWorkView(
             ? `Current Drawdown: ${portfolio.currentDrawdownPct.toFixed(2)}% · Open Positions: ${openPositionsCount} · Mandatory SL enforced.`
             : `Drawdown hiện tại: ${portfolio.currentDrawdownPct.toFixed(2)}% · Vị thế mở: ${openPositionsCount} · Stop Loss bắt buộc.`,
         metricLabel: 'RISK VETO',
-        metricValue: signal ? signal.riskCheck.decision : `DD ${portfolio.currentDrawdownPct.toFixed(1)}%`,
+        metricValue: signal
+          ? signal.riskCheck.decision
+          : `DD ${portfolio.currentDrawdownPct.toFixed(1)}%`,
         gaugePct: Math.max(10, 100 - Math.round(portfolio.currentDrawdownPct * 8)),
         statusTag: tradingMode === 'EMERGENCY_STOP' ? 'LOCKED' : 'ENFORCING',
         accentCss: tradingMode === 'EMERGENCY_STOP' ? '#EF4444' : baseCss,
@@ -507,7 +521,6 @@ export function drawRobotWorkstationCanvas(
   const view = buildRobotLiveWorkView(agent, ctxData);
   const tag = ROLE_SHORT_TAGS[agent.id] ?? agent.category;
 
-  // 1. Deep Obsidian Glass Background + Subtle Grid
   ctx.fillStyle = '#060D1A';
   ctx.fillRect(0, 0, W, H);
 
@@ -526,16 +539,13 @@ export function drawRobotWorkstationCanvas(
     ctx.stroke();
   }
 
-  // Outer glowing border
   ctx.strokeStyle = view.accentCss;
   ctx.lineWidth = 3;
   ctx.strokeRect(4, 4, W - 8, H - 8);
 
-  // 2. Top Header Strip (y = 6..44)
   ctx.fillStyle = '#0B1526';
   ctx.fillRect(6, 6, W - 12, 38);
 
-  // Role tag pill
   ctx.fillStyle = view.accentCss;
   ctx.fillRect(14, 13, 98, 24);
   ctx.fillStyle = '#040914';
@@ -543,27 +553,23 @@ export function drawRobotWorkstationCanvas(
   ctx.textAlign = 'center';
   ctx.fillText(tag, 63, 30);
 
-  // Agent title
   ctx.textAlign = 'left';
   ctx.fillStyle = '#F8FAFC';
   ctx.font = 'bold 15px sans-serif';
   const shortName = agent.name.replace(/ Agent$/i, '');
   ctx.fillText(shortName, 122, 30);
 
-  // Status badge on right
   ctx.textAlign = 'right';
   ctx.fillStyle = view.accentCss;
   ctx.font = 'bold 13px monospace';
   ctx.fillText(`${view.statusTag} · ${agent.latencyMs}ms`, W - 16, 30);
   ctx.textAlign = 'left';
 
-  // 3. Active Task Headline (y = 50..78)
   ctx.fillStyle = view.accentCss;
   ctx.font = 'bold 14px monospace';
   const headlineLines = wrapCanvasText(ctx, view.headline, W - 32, 1);
   ctx.fillText(headlineLines[0] ?? view.headline, 16, 68);
 
-  // 4. Left Main Task Description Card (x = 14..332, y = 82..210)
   ctx.fillStyle = '#0A1322';
   ctx.fillRect(14, 82, 318, 128);
   ctx.strokeStyle = '#1E293B';
@@ -577,7 +583,6 @@ export function drawRobotWorkstationCanvas(
     ctx.fillText(line, 26, 108 + i * 26);
   });
 
-  // 5. Right Telemetry Gauge & Sparkline Card (x = 342..498, y = 82..210)
   ctx.fillStyle = '#0A1322';
   ctx.fillRect(342, 82, 156, 128);
   ctx.strokeStyle = '#1E293B';
@@ -595,7 +600,6 @@ export function drawRobotWorkstationCanvas(
     ctx.fillText(ln, 352, 124 + idx * 17);
   });
 
-  // Activity bars driven by actual measured gaugePct
   const barSeed = agent.id.split('').reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
   const barCount = 10;
   for (let b = 0; b < barCount; b++) {
@@ -604,19 +608,25 @@ export function drawRobotWorkstationCanvas(
     const bh = Math.max(4, Math.round(ratio * 32));
     const bx = 352 + b * 13;
     const by = 198 - bh;
-    ctx.fillStyle = view.gaugePct > 0 && b < Math.ceil((view.gaugePct / 100) * barCount) ? view.accentCss : '#1E3A5F';
+    ctx.fillStyle =
+      view.gaugePct > 0 && b < Math.ceil((view.gaugePct / 100) * barCount)
+        ? view.accentCss
+        : '#1E3A5F';
     ctx.fillRect(bx, by, 9, bh);
   }
 
-  // 6. Footer Bar (y = 216..244)
   ctx.fillStyle = '#0B1526';
   ctx.fillRect(6, 218, W - 12, 30);
 
-  // Health / activity progress bar
   ctx.fillStyle = '#1E293B';
   ctx.fillRect(16, 228, 120, 10);
   ctx.fillStyle = view.accentCss;
-  ctx.fillRect(16, 228, Math.round((Math.min(100, Math.max(0, view.gaugePct)) / 100) * 120), 10);
+  ctx.fillRect(
+    16,
+    228,
+    Math.round((Math.min(100, Math.max(0, view.gaugePct)) / 100) * 120),
+    10,
+  );
 
   ctx.fillStyle = '#94A3B8';
   ctx.font = '12px monospace';

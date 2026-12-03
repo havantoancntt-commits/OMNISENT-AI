@@ -129,6 +129,16 @@ export function isValidMarketDirectoryQuote(
     }
   }
 
+  if (
+    entry.high24h !== undefined &&
+    entry.low24h !== undefined &&
+    entry.high24h > 0 &&
+    entry.low24h > 0 &&
+    entry.high24h < entry.low24h
+  ) {
+    return false;
+  }
+
   const rawUpdatedAtMs = (entry as MarketDirectoryEntry & { updatedAtMs?: number; timestampUtc?: number }).updatedAtMs
     ?? (entry as MarketDirectoryEntry & { timestampUtc?: number }).timestampUtc;
   if (
@@ -159,7 +169,7 @@ export function computeDirectoryVolatilityPct(entry: MarketDirectoryEntry): numb
   if (entry.lastPrice > 0 && high > low && low > 0) {
     return Number((((high - low) / entry.lastPrice) * 100).toFixed(2));
   }
-  return Number((Math.abs(entry.change24hPct) * 1.45).toFixed(2));
+  return Number(Math.abs(entry.change24hPct).toFixed(2));
 }
 
 export function computeDirectoryRangePositionPct(entry: MarketDirectoryEntry): number {
@@ -169,9 +179,7 @@ export function computeDirectoryRangePositionPct(entry: MarketDirectoryEntry): n
     const pos = ((entry.lastPrice - low) / (high - low)) * 100;
     return Number(Math.max(0, Math.min(100, pos)).toFixed(1));
   }
-  if (entry.change24hPct >= 5) return 82;
-  if (entry.change24hPct <= -5) return 18;
-  return Number(Math.max(10, Math.min(90, 50 + entry.change24hPct * 4)).toFixed(1));
+  return 50;
 }
 
 export function computeDirectoryLiquidityScore(
@@ -187,7 +195,7 @@ export function computeDirectoryLiquidityScore(
         );
   const spreadPts =
     spreadBps <= 0
-      ? 22
+      ? 8
       : spreadBps <= 1.5
         ? 35
         : spreadBps <= 4
