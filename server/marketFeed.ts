@@ -2,6 +2,7 @@ import WebSocket from 'ws';
 import { computeAllIndicators, detectMarketRegime } from '../src/engine/indicators.ts';
 import {
   mergeLiveTickIntoCandles,
+  validateCandleSeriesIntegrity,
   validateLiveQuoteTick,
 } from '../src/engine/priceFeedGuard.ts';
 import {
@@ -438,13 +439,18 @@ export class MarketFeedManager {
           continue;
         }
       }
-      this.lastWsEventMeta.set(metaKey, {
-        eventTimeMs: params.eventTimeMs && params.eventTimeMs > 0 ? params.eventTimeMs : prevMeta?.eventTimeMs ?? 0,
-        localMs: now,
-        lastPrice: derivedLast,
-        bidPrice: bid,
-        askPrice: ask,
-      });
+      setBoundedMapEntry(
+        this.lastWsEventMeta,
+        metaKey,
+        {
+          eventTimeMs: params.eventTimeMs && params.eventTimeMs > 0 ? params.eventTimeMs : prevMeta?.eventTimeMs ?? 0,
+          localMs: now,
+          lastPrice: derivedLast,
+          bidPrice: bid,
+          askPrice: ask,
+        },
+        320,
+      );
 
       const finalBid = bid > 0 ? bid : derivedLast;
       const finalAsk = ask >= finalBid ? ask : derivedLast;
@@ -2849,8 +2855,17 @@ export class MarketFeedManager {
     }
 
     if (cleanCandles.length >= 20) {
+      const seriesCheck = validateCandleSeriesIntegrity({
+        candles: cleanCandles,
+        interval: safeInterval,
+        livePrice: liveTicker?.lastPrice,
+        nowMs: Date.now(),
+      });
       const stitchedCandles =
-        liveTicker && liveTicker.dataStatus === 'LIVE_EXCHANGE' && liveTicker.lastPrice > 0
+        liveTicker &&
+        liveTicker.dataStatus === 'LIVE_EXCHANGE' &&
+        liveTicker.lastPrice > 0 &&
+        seriesCheck.safeToStitchLiveTick
           ? mergeLiveTickIntoCandles(cleanCandles, liveTicker.lastPrice, liveTicker.timestampUtc, safeInterval)
           : cleanCandles;
       setBoundedMapEntry(

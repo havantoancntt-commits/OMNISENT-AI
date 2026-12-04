@@ -150,6 +150,95 @@ export function clearAllInMemorySessions(): void {
   clearAllAuthSessionRecords();
 }
 
+interface AuthFailureTracker {
+  failures: number;
+  firstFailureMs: number;
+  lockedUntilMs: number;
+}
+
+const authFailureTrackers = new Map<string, AuthFailureTracker>();
+const DEFAULT_AUTH_MAX_FAILURES = 5;
+const DEFAULT_AUTH_WINDOW_MS = 15 * 60_000;
+const DEFAULT_AUTH_LOCKOUT_MS = 5 * 60_000;
+
+export function checkAuthLockout(
+  ipKey: string,
+  nowMs: number = Date.now(),
+): { locked: boolean; retryAfterSec: number; failures: number } {
+  const cleanKey = ipKey.trim() || 'unknown';
+  const entry = authFailureTrackers.get(cleanKey);
+  if (!entry) {
+    return { locked: false, retryAfterSec: 0, failures: 0 };
+  }
+  if (entry.lockedUntilMs > nowMs) {
+    return {
+      locked: true,
+      retryAfterSec: Math.max(1, Math.ceil((entry.lockedUntilMs - nowMs) / 1000)),
+      failures: entry.failures,
+    };
+  }
+  if (nowMs - entry.firstFailureMs > DEFAULT_AUTH_WINDOW_MS) {
+    authFailureTrackers.delete(cleanKey);
+    return { locked: false, retryAfterSec: 0, failures: 0 };
+  }
+  return { locked: false, retryAfterSec: 0, failures: entry.failures };
+}
+
+export function recordAuthFailure(
+  ipKey: string,
+  options?: {
+    maxAttempts?: number;
+    windowMs?: number;
+    lockoutMs?: number;
+    nowMs?: number;
+  },
+): { locked: boolean; retryAfterSec: number; failures: number; justLocked: boolean } {
+  const cleanKey = ipKey.trim() || 'unknown';
+  const nowMs = options?.nowMs ?? Date.now();
+  const maxAttempts = options?.maxAttempts ?? DEFAULT_AUTH_MAX_FAILURES;
+  const windowMs = options?.windowMs ?? DEFAULT_AUTH_WINDOW_MS;
+  const lockoutMs = options?.lockoutMs ?? DEFAULT_AUTH_LOCKOUT_MS;
+
+  const existing = authFailureTrackers.get(cleanKey);
+  let tracker: AuthFailureTracker;
+  if (!existing || nowMs - existing.firstFailureMs > windowMs) {
+    tracker = { failures: 1, firstFailureMs: nowMs, lockedUntilMs: 0 };
+  } else {
+    tracker = {
+      failures: existing.failures + 1,
+      firstFailureMs: existing.firstFailureMs,
+      lockedUntilMs: existing.lockedUntilMs,
+    };
+  }
+
+  let justLocked = false;
+  if (tracker.failures >= maxAttempts && tracker.lockedUntilMs <= nowMs) {
+    tracker.lockedUntilMs = nowMs + lockoutMs;
+    justLocked = true;
+  }
+
+  authFailureTrackers.set(cleanKey, tracker);
+  if (authFailureTrackers.size > 2000) {
+    for (const [k, v] of authFailureTrackers.entries()) {
+      if (v.lockedUntilMs <= nowMs && nowMs - v.firstFailureMs > windowMs) {
+        authFailureTrackers.delete(k);
+      }
+    }
+  }
+
+  const locked = tracker.lockedUntilMs > nowMs;
+  return {
+    locked,
+    retryAfterSec: locked ? Math.max(1, Math.ceil((tracker.lockedUntilMs - nowMs) / 1000)) : 0,
+    failures: tracker.failures,
+    justLocked,
+  };
+}
+
+export function clearAuthFailures(ipKey: string): void {
+  authFailureTrackers.delete(ipKey.trim() || 'unknown');
+}
+
 export function getConfiguredEnvTokens(): Array<{ token: string; role: Role; actor: string }> {
   const entries: Array<{ token: string; role: Role; actor: string }> = [];
   const defs: Array<{ envKey: string; role: Role; actor: string }> = [

@@ -116,6 +116,86 @@ export function intervalToMs(interval: string): number {
   }
 }
 
+export interface CandleSeriesIntegrityReport {
+  valid: boolean;
+  missingGapCount: number;
+  maxGapIntervals: number;
+  staleCandles: boolean;
+  divergencePct: number;
+  safeToStitchLiveTick: boolean;
+  reason?: string;
+}
+
+export function validateCandleSeriesIntegrity(params: {
+  candles: Candle[];
+  interval: string;
+  livePrice?: number;
+  nowMs?: number;
+}): CandleSeriesIntegrityReport {
+  const { candles, interval, livePrice = 0, nowMs = Date.now() } = params;
+  if (candles.length === 0) {
+    return {
+      valid: false,
+      missingGapCount: 0,
+      maxGapIntervals: 0,
+      staleCandles: true,
+      divergencePct: 0,
+      safeToStitchLiveTick: false,
+      reason: 'EMPTY_SERIES',
+    };
+  }
+
+  const bucketMs = intervalToMs(interval);
+  let missingGapCount = 0;
+  let maxGapIntervals = 0;
+
+  for (let i = 1; i < candles.length; i++) {
+    const dt = candles[i].timestamp - candles[i - 1].timestamp;
+    if (dt <= 0) {
+      return {
+        valid: false,
+        missingGapCount,
+        maxGapIntervals,
+        staleCandles: true,
+        divergencePct: 0,
+        safeToStitchLiveTick: false,
+        reason: 'NON_MONOTONIC_TIMESTAMPS',
+      };
+    }
+    if (dt > bucketMs * 1.5) {
+      const missed = Math.max(1, Math.round(dt / bucketMs) - 1);
+      missingGapCount += missed;
+      if (missed > maxGapIntervals) maxGapIntervals = missed;
+    }
+  }
+
+  const last = candles[candles.length - 1];
+  const ageFromLastCandleMs = Math.max(0, nowMs - last.timestamp);
+  const staleCandles = ageFromLastCandleMs > bucketMs * 4;
+  const divergencePct =
+    livePrice > 0 && last.close > 0
+      ? Number(((Math.abs(livePrice - last.close) / last.close) * 100).toFixed(3))
+      : 0;
+  const excessiveDivergence = divergencePct > 20;
+
+  const safeToStitchLiveTick =
+    livePrice > 0 && !staleCandles && !excessiveDivergence;
+
+  return {
+    valid: true,
+    missingGapCount,
+    maxGapIntervals,
+    staleCandles,
+    divergencePct,
+    safeToStitchLiveTick,
+    reason: excessiveDivergence
+      ? 'EXCESSIVE_TICK_DIVERGENCE'
+      : staleCandles
+        ? 'STALE_CANDLE_TAIL'
+        : undefined,
+  };
+}
+
 export function mergeLiveTickIntoCandles(
   candles: Candle[],
   livePrice: number,

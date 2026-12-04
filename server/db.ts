@@ -2999,6 +2999,28 @@ export function listAuthCredentials(): Array<{
   }));
 }
 
+export function updateAuthCredentialPasswordHash(id: string, passwordHash: string): boolean {
+  const row = db
+    .prepare('SELECT id, actor, role, created_at_utc FROM auth_credentials WHERE id = ?')
+    .get(id) as
+    | { id: string; actor: string; role: string; created_at_utc: string }
+    | undefined;
+  if (!row) return false;
+  db.prepare('UPDATE auth_credentials SET password_hash = ? WHERE id = ?').run(passwordHash, id);
+  if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    enqueuePgSync('updateAuthCredentialPasswordHash', (q) =>
+      upsertAuthCredentialInPg(q, {
+        id: row.id,
+        actor: row.actor,
+        role: row.role,
+        passwordHash,
+        createdAtUtc: row.created_at_utc,
+      }),
+    );
+  }
+  return true;
+}
+
 export function saveAuthSessionRecord(params: {
   tokenHash: string;
   actor: string;
@@ -3044,6 +3066,17 @@ export function getAuthSessionRecord(tokenHash: string): {
     };
   } catch {
     return null;
+  }
+}
+
+export function getActiveAuthSessionCount(nowMs: number = Date.now()): number {
+  try {
+    const row = db
+      .prepare('SELECT COUNT(*) as c FROM auth_sessions WHERE expires_at_ms > ?')
+      .get(nowMs) as { c: number } | undefined;
+    return Number(row?.c ?? 0);
+  } catch {
+    return 0;
   }
 }
 

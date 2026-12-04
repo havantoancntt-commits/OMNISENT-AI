@@ -193,30 +193,53 @@ export function calculateVWAP(candles: Candle[]): number {
   const recent = candles.slice(-24);
   let pvSum = 0;
   let volSum = 0;
+  let lastValidClose = 0;
   for (const c of recent) {
-    const typical = (c.high + c.low + c.close) / 3;
-    pvSum += typical * c.volume;
-    volSum += c.volume;
+    const close = Number.isFinite(c.close) && c.close > 0 ? c.close : lastValidClose;
+    if (!(close > 0)) continue;
+    lastValidClose = close;
+    const high = Number.isFinite(c.high) ? Math.max(c.high, close) : close;
+    const low = Number.isFinite(c.low) ? Math.min(c.low, close) : close;
+    const vol = Number.isFinite(c.volume) && c.volume > 0 ? c.volume : 0;
+    const typical = (high + low + close) / 3;
+    pvSum += typical * vol;
+    volSum += vol;
   }
-  return volSum > 0 ? pvSum / volSum : candles[candles.length - 1].close;
+  if (volSum > 0) return pvSum / volSum;
+  if (lastValidClose > 0) return lastValidClose;
+  const fallback = candles[candles.length - 1]?.close;
+  return Number.isFinite(fallback) && fallback > 0 ? fallback : 0;
 }
 
 export function calculateADX(candles: Candle[], period = 14): number {
-  if (candles.length < 6) return 0;
+  if (candles.length < 6 || period <= 0) return 0;
+  const firstClose =
+    candles.find((c) => Number.isFinite(c.close) && c.close > 0)?.close ?? 0;
+  if (!(firstClose > 0)) return 0;
+
+  let prevClose = firstClose;
+  const safeCandles = candles.map((c) => {
+    const close = Number.isFinite(c.close) && c.close > 0 ? c.close : prevClose;
+    prevClose = close;
+    const high = Number.isFinite(c.high) ? Math.max(c.high, close) : close;
+    const low = Number.isFinite(c.low) ? Math.min(c.low, close) : close;
+    return { high, low, close };
+  });
+
   const plusDM: number[] = [];
   const minusDM: number[] = [];
   const trList: number[] = [];
 
-  for (let i = 1; i < candles.length; i++) {
-    const upMove = candles[i].high - candles[i - 1].high;
-    const downMove = candles[i - 1].low - candles[i].low;
+  for (let i = 1; i < safeCandles.length; i++) {
+    const upMove = safeCandles[i].high - safeCandles[i - 1].high;
+    const downMove = safeCandles[i - 1].low - safeCandles[i].low;
     plusDM.push(upMove > downMove && upMove > 0 ? upMove : 0);
     minusDM.push(downMove > upMove && downMove > 0 ? downMove : 0);
     trList.push(
       Math.max(
-        candles[i].high - candles[i].low,
-        Math.abs(candles[i].high - candles[i - 1].close),
-        Math.abs(candles[i].low - candles[i - 1].close),
+        safeCandles[i].high - safeCandles[i].low,
+        Math.abs(safeCandles[i].high - safeCandles[i - 1].close),
+        Math.abs(safeCandles[i].low - safeCandles[i - 1].close),
       ),
     );
   }
@@ -228,20 +251,30 @@ export function calculateADX(candles: Candle[], period = 14): number {
   let plusSum = plusDM.slice(0, effPeriod).reduce((a, b) => a + b, 0);
   let minusSum = minusDM.slice(0, effPeriod).reduce((a, b) => a + b, 0);
 
-  const dxValues: number[] = [];
+  const computeDx = (tr: number, pDm: number, mDm: number): number => {
+    const pDI = tr > 0 ? (100 * pDm) / tr : 0;
+    const mDI = tr > 0 ? (100 * mDm) / tr : 0;
+    const denom = pDI + mDI;
+    return denom > 0 ? (100 * Math.abs(pDI - mDI)) / denom : 0;
+  };
+
+  const dxValues: number[] = [computeDx(trSum, plusSum, minusSum)];
   for (let i = effPeriod; i < trList.length; i++) {
     trSum = trSum - trSum / effPeriod + trList[i];
     plusSum = plusSum - plusSum / effPeriod + plusDM[i];
     minusSum = minusSum - minusSum / effPeriod + minusDM[i];
-    const pDI = trSum > 0 ? (100 * plusSum) / trSum : 0;
-    const mDI = trSum > 0 ? (100 * minusSum) / trSum : 0;
-    const denom = pDI + mDI;
-    dxValues.push(denom > 0 ? (100 * Math.abs(pDI - mDI)) / denom : 0);
+    dxValues.push(computeDx(trSum, plusSum, minusSum));
   }
 
   if (dxValues.length === 0) return 0;
-  const tail = dxValues.slice(-effPeriod);
-  return tail.reduce((a, b) => a + b, 0) / tail.length;
+  if (dxValues.length < effPeriod) {
+    return dxValues.reduce((a, b) => a + b, 0) / dxValues.length;
+  }
+  let adx = dxValues.slice(0, effPeriod).reduce((a, b) => a + b, 0) / effPeriod;
+  for (let i = effPeriod; i < dxValues.length; i++) {
+    adx = (adx * (effPeriod - 1) + dxValues[i]) / effPeriod;
+  }
+  return adx;
 }
 
 export function calculateSupertrend(

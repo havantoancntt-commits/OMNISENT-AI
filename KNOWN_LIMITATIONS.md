@@ -1,8 +1,8 @@
 # Known Limitations & External Dependencies — OMNISENT-AI
 
-1. **Full Multi-Instance PostgreSQL Ledger Cutover Pending**:
-   - `server/dbAdapter.ts` now provides real `pg.Pool`, transaction wrappers (`withPostgresTransaction`), `verifyPostgresConnection`, and SQL schema migrations (`001_initial.sql`, `002_sessions_and_audit_immutability.sql`).
-   - However, operational trade/position/portfolio read-write calls in `server/db.ts` execute synchronously against SQLite (`node:sqlite`) for local/single-node simplicity. Scaling horizontally across multiple serverless or container instances requires porting `server/db.ts` write/read repositories to async `queryPostgres` / `withPostgresTransaction` calls so zero ledger state remains node-local.
+1. **PostgreSQL Dual-Persistence Active When `DATABASE_URL` Configured (SQLite Primary for Local Single-Node)**:
+   - `server/dbAdapter.ts`, `server/pgRepository.ts`, and `server/migrations/postgres/001–003` implement full parameterized PostgreSQL (`pg.Pool`) migrations, transactional write-through replication (`enqueuePgSync`), manual `/api/admin/db/migrate|sync` controls, and serverless cold-start hydration (`ensureColdStartHydratedOnce`).
+   - Operational synchronous reads still execute locally against SQLite (`node:sqlite` WAL) hydrated on cold start from PostgreSQL. True multi-writer active-active horizontal concurrency across simultaneous ephemeral nodes remains bounded by external managed PostgreSQL/Redis provisioning and staging verification.
 
 2. **Unprovisioned External PostgreSQL & Upstash Redis in Sandbox**:
    - Neither a live PostgreSQL instance nor an Upstash Redis instance exists in this container. Only driver configuration, SQL migrations, distributed REST wrappers, and unreachable-host negative probing (`POSTGRES_UNREACHABLE_SQLITE_FALLBACK`) were executed locally.

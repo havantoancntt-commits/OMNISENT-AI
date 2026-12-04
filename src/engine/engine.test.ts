@@ -6989,4 +6989,88 @@ test('apiClient buildAuthenticatedWsUrl strips URL ?token= parameters and emits 
   clearAuthSession();
 });
 
+test('calculateADX uses Wilder smoothing on strong trends, calculateVWAP sanitizes NaN fields, and validateCandleSeriesIntegrity gates stale or divergent candles', async () => {
+  const { calculateADX, calculateVWAP } = await import('./indicators.ts');
+  const { validateCandleSeriesIntegrity } = await import('./priceFeedGuard.ts');
+
+  const now = 1_750_000_000_000;
+  const uptrendCandles = Array.from({ length: 40 }, (_, i) => {
+    const base = 100 + i * 2.5;
+    return {
+      timestamp: now - (39 - i) * 3600_000,
+      open: base - 0.5,
+      high: base + 1.2,
+      low: base - 0.8,
+      close: base + 0.8,
+      volume: i === 10 ? NaN : 500 + i * 10,
+    };
+  });
+  // Inject a single corrupted NaN candle mid-series
+  uptrendCandles[12] = {
+    ...uptrendCandles[12],
+    high: NaN,
+    low: Infinity,
+    close: NaN,
+  };
+
+  const adx = calculateADX(uptrendCandles, 14);
+  const vwap = calculateVWAP(uptrendCandles);
+  assert.equal(Number.isFinite(adx), true);
+  assert.ok(adx > 35, `Expected strong monotonic uptrend Wilder ADX > 35, got ${adx}`);
+  assert.equal(Number.isFinite(vwap) && vwap > 100, true);
+
+  // Healthy series allows live tick stitching
+  const healthy = validateCandleSeriesIntegrity({
+    candles: uptrendCandles.map((c, idx) => ({
+      ...c,
+      open: 100 + idx,
+      high: 102 + idx,
+      low: 99 + idx,
+      close: 101 + idx,
+      volume: 1000,
+    })),
+    interval: '1h',
+    livePrice: 141,
+    nowMs: now + 600_000,
+  });
+  assert.equal(healthy.valid, true);
+  assert.equal(healthy.missingGapCount, 0);
+  assert.equal(healthy.staleCandles, false);
+  assert.equal(healthy.safeToStitchLiveTick, true);
+
+  // Excessive >20% divergence blocks stitching a phantom spike
+  const divergent = validateCandleSeriesIntegrity({
+    candles: uptrendCandles.map((c, idx) => ({
+      ...c,
+      open: 100,
+      high: 102,
+      low: 99,
+      close: 100,
+      volume: 1000,
+      timestamp: now - (39 - idx) * 3600_000,
+    })),
+    interval: '1h',
+    livePrice: 135,
+    nowMs: now + 600_000,
+  });
+  assert.equal(divergent.safeToStitchLiveTick, false);
+  assert.equal(divergent.reason, 'EXCESSIVE_TICK_DIVERGENCE');
+
+  // Missing candle gap detection + stale tail
+  const gappedCandles = [
+    { timestamp: now - 10 * 3600_000, open: 100, high: 101, low: 99, close: 100, volume: 10 },
+    { timestamp: now - 6 * 3600_000, open: 100, high: 101, low: 99, close: 100, volume: 10 },
+  ];
+  const gapped = validateCandleSeriesIntegrity({
+    candles: gappedCandles,
+    interval: '1h',
+    livePrice: 100.5,
+    nowMs: now,
+  });
+  assert.equal(gapped.valid, true);
+  assert.equal(gapped.missingGapCount, 3);
+  assert.equal(gapped.staleCandles, true);
+  assert.equal(gapped.safeToStitchLiveTick, false);
+});
+
 

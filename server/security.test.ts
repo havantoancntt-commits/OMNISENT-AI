@@ -818,3 +818,149 @@ test('SQLite persistent auth_sessions, append-only audit_logs immutability trigg
   }
 });
 
+test('Login brute-force lockout enforces 429 cooldown after 5 consecutive failures and clears on valid login', async () => {
+  // 1. Unit tracker verification
+  const testKey = '198.51.100.42';
+  securityModule.clearAuthFailures(testKey);
+  assert.equal(securityModule.checkAuthLockout(testKey).locked, false);
+  for (let i = 1; i <= 4; i += 1) {
+    const r = securityModule.recordAuthFailure(testKey);
+    assert.equal(r.locked, false);
+    assert.equal(r.failures, i);
+  }
+  const fifth = securityModule.recordAuthFailure(testKey);
+  assert.equal(fifth.locked, true);
+  assert.equal(fifth.justLocked, true);
+  assert.ok(fifth.retryAfterSec >= 60);
+  assert.equal(securityModule.checkAuthLockout(testKey).locked, true);
+  securityModule.clearAuthFailures(testKey);
+
+  // 2. HTTP /api/auth/login lockout + CRITICAL audit entry
+  const prevAdmin = process.env.OMNISENT_ADMIN_TOKEN;
+  process.env.OMNISENT_ADMIN_TOKEN = 'lockout-valid-admin-token-2026';
+  try {
+    securityModule.clearAuthFailures('::ffff:127.0.0.1');
+    securityModule.clearAuthFailures('127.0.0.1');
+    securityModule.clearAuthFailures('::1');
+
+    let sawLocked429 = false;
+    for (let attempt = 1; attempt <= 6; attempt += 1) {
+      const res = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: `wrong-secret-attempt-${attempt}` }),
+      });
+      if (attempt < 5) {
+        assert.equal(res.status, 401);
+      } else {
+        assert.equal(res.status, 429);
+        const body = (await res.json()) as { code?: string; retryAfterSec?: number };
+        assert.equal(body.code, 'AUTH_LOCKED_OUT');
+        assert.ok((body.retryAfterSec ?? 0) > 0);
+        sawLocked429 = true;
+        break;
+      }
+    }
+    assert.equal(sawLocked429, true);
+
+    const logs = dbModule.getAuditLogs(10);
+    assert.ok(logs.some((l) => l.action === 'AUTH_BRUTE_FORCE_LOCKOUT' && l.severity === 'CRITICAL'));
+  } finally {
+    securityModule.clearAuthFailures('::ffff:127.0.0.1');
+    securityModule.clearAuthFailures('127.0.0.1');
+    securityModule.clearAuthFailures('::1');
+    if (prevAdmin !== undefined) process.env.OMNISENT_ADMIN_TOKEN = prevAdmin;
+    else delete process.env.OMNISENT_ADMIN_TOKEN;
+  }
+});
+
+test('Admin passphrase rotation and global revoke-all invalidate all prior sessions', async () => {
+  dbModule.db.exec('DELETE FROM auth_credentials;');
+  securityModule.clearAllInMemorySessions();
+  securityModule.clearAuthFailures('::ffff:127.0.0.1');
+  securityModule.clearAuthFailures('127.0.0.1');
+  securityModule.clearAuthFailures('::1');
+
+  try {
+    // 1. Claim initial credential
+    const claimRes = await fetch(`${baseUrl}/api/auth/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        actor: 'ROOT_AUDITOR',
+        passphrase: 'initial-strong-passphrase-1',
+      }),
+    });
+    assert.equal(claimRes.status, 200);
+    const claimData = (await claimRes.json()) as { token: string };
+    assert.ok(claimData.token.startsWith('omn_'));
+
+    // 2. Rotate passphrase -> old session invalidated, new session issued
+    const rotateRes = await fetch(`${baseUrl}/api/auth/rotate-passphrase`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${claimData.token}`,
+      },
+      body: JSON.stringify({
+        currentPassphrase: 'initial-strong-passphrase-1',
+        newPassphrase: 'rotated-strong-passphrase-2',
+      }),
+    });
+    assert.equal(rotateRes.status, 200);
+    const rotateData = (await rotateRes.json()) as { ok: boolean; token: string };
+    assert.equal(rotateData.ok, true);
+    assert.ok(rotateData.token.startsWith('omn_') && rotateData.token !== claimData.token);
+
+    // Old token must immediately fail with 401
+    const oldTokenProbe = await fetch(`${baseUrl}/api/audit-logs`, {
+      headers: { Authorization: `Bearer ${claimData.token}` },
+    });
+    assert.equal(oldTokenProbe.status, 401);
+
+    // Old passphrase login fails; new passphrase login succeeds
+    const oldPwLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ passphrase: 'initial-strong-passphrase-1' }),
+    });
+    assert.equal(oldPwLogin.status, 401);
+
+    const newPwLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ passphrase: 'rotated-strong-passphrase-2' }),
+    });
+    assert.equal(newPwLogin.status, 200);
+    const secondLogin = (await newPwLogin.json()) as { token: string };
+
+    // 3. Global revoke-all invalidates both sessions immediately
+    const revokeAllRes = await fetch(`${baseUrl}/api/auth/revoke-all`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${rotateData.token}` },
+    });
+    assert.equal(revokeAllRes.status, 200);
+    const revokeBody = (await revokeAllRes.json()) as {
+      ok: boolean;
+      revokedAll: boolean;
+      revokedCount: number;
+      activeSessionsCount: number;
+    };
+    assert.equal(revokeBody.ok, true);
+    assert.equal(revokeBody.revokedAll, true);
+    assert.ok(revokeBody.revokedCount >= 2);
+    assert.equal(revokeBody.activeSessionsCount, 0);
+
+    const revokedProbe = await fetch(`${baseUrl}/api/portfolio`, {
+      headers: { Authorization: `Bearer ${secondLogin.token}` },
+    });
+    assert.equal(revokedProbe.status, 401);
+  } finally {
+    dbModule.db.exec('DELETE FROM auth_credentials;');
+    securityModule.clearAllInMemorySessions();
+    securityModule.clearAuthFailures('::ffff:127.0.0.1');
+    securityModule.clearAuthFailures('127.0.0.1');
+    securityModule.clearAuthFailures('::1');
+  }
+});
+

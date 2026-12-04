@@ -21,6 +21,7 @@ import {
   disconnectExchange,
   expireStaleAutoProposals,
   failAutoJob,
+  getActiveAuthSessionCount,
   getAgentLogs,
   getAgents,
   getAuditLogs,
@@ -66,6 +67,7 @@ import {
   setTradingMode,
   unlockEmergencyStopState,
   updateAgent,
+  updateAuthCredentialPasswordHash,
   updateExchangeVerificationStatus,
   upsertAutoProposal,
   upsertPosition,
@@ -99,6 +101,9 @@ import {
 } from './src/engine/vectorMemory.ts';
 import {
   apiCorsMiddleware,
+  checkAuthLockout,
+  clearAllInMemorySessions,
+  clearAuthFailures,
   createRateLimiter,
   extractBearerOrAdminToken,
   getConfiguredEnvTokens,
@@ -107,6 +112,7 @@ import {
   isAuthEnforced,
   issueInMemorySessionToken,
   logStructuredEvent,
+  recordAuthFailure,
   redactSecrets,
   requestContextMiddleware,
   requireRole,
@@ -255,6 +261,8 @@ const requireSystemAdmin = requireRole('SYSTEM_ADMIN', hasClaimedAuthCredential)
 
 app.use('/api/auth/login', authRateLimiter);
 app.use('/api/auth/claim', authRateLimiter);
+app.use('/api/auth/revoke-all', authRateLimiter, requireSystemAdmin);
+app.use('/api/auth/rotate-passphrase', authRateLimiter, requireSystemAdmin);
 app.use('/api/ai', aiRateLimiter, requireTrader);
 app.use('/api/exchanges/test', exchangeRateLimiter, requireExchangeAdmin);
 app.use('/api/exchanges/connect', exchangeRateLimiter, requireExchangeAdmin);
@@ -694,6 +702,7 @@ app.get('/api/auth/status', (req, res) => {
     role: auth.role,
     actor: auth.actor,
     method: auth.method,
+    activeSessionsCount: auth.authenticated ? getActiveAuthSessionCount() : null,
   });
 });
 
@@ -733,6 +742,18 @@ app.post('/api/auth/claim', (req, res) => {
 });
 
 app.post('/api/auth/login', (req, res) => {
+  const clientIp = String(req.ip || req.socket?.remoteAddress || 'unknown');
+  const lockout = checkAuthLockout(clientIp);
+  if (lockout.locked) {
+    res.setHeader('Retry-After', String(lockout.retryAfterSec));
+    res.status(429).json({
+      error: `Tạm khóa đăng nhập do nhập sai nhiều lần. Vui lòng thử lại sau ${lockout.retryAfterSec}s.`,
+      code: 'AUTH_LOCKED_OUT',
+      retryAfterSec: lockout.retryAfterSec,
+    });
+    return;
+  }
+
   const secret = String(req.body?.token ?? req.body?.passphrase ?? '').trim();
   if (!secret) {
     res.status(400).json({ error: 'Vui lòng nhập Token hoặc mật khẩu điều hành.' });
@@ -741,6 +762,7 @@ app.post('/api/auth/login', (req, res) => {
 
   for (const envEntry of getConfiguredEnvTokens()) {
     if (timingSafeTokenEqual(envEntry.token, secret)) {
+      clearAuthFailures(clientIp);
       const session = issueInMemorySessionToken(envEntry.actor, envEntry.role);
       appendAuditLog({
         category: 'SECURITY',
@@ -757,6 +779,7 @@ app.post('/api/auth/login', (req, res) => {
   const creds = listAuthCredentials();
   for (const cred of creds) {
     if (verifyPasswordScrypt(secret, cred.passwordHash)) {
+      clearAuthFailures(clientIp);
       const role =
         cred.role === 'RISK_OFFICER' ||
         cred.role === 'EXCHANGE_ADMIN' ||
@@ -777,6 +800,26 @@ app.post('/api/auth/login', (req, res) => {
     }
   }
 
+  const failure = recordAuthFailure(clientIp);
+  if (failure.justLocked) {
+    appendAuditLog({
+      category: 'SECURITY',
+      severity: 'CRITICAL',
+      actor: 'AUTH_GUARD',
+      action: 'AUTH_BRUTE_FORCE_LOCKOUT',
+      details: `Tạm khóa đăng nhập ${failure.retryAfterSec}s sau ${failure.failures} lần nhập sai thông tin xác thực liên tiếp.`,
+    });
+  }
+  if (failure.locked) {
+    res.setHeader('Retry-After', String(failure.retryAfterSec));
+    res.status(429).json({
+      error: `Nhập sai thông tin xác thực quá số lần cho phép. Tạm khóa trong ${failure.retryAfterSec}s.`,
+      code: 'AUTH_LOCKED_OUT',
+      retryAfterSec: failure.retryAfterSec,
+    });
+    return;
+  }
+
   res.status(401).json({ error: 'Token hoặc mật khẩu điều hành không chính xác.' });
 });
 
@@ -784,6 +827,77 @@ app.post('/api/auth/logout', (req, res) => {
   const supplied = extractBearerOrAdminToken(req.headers);
   const revoked = revokeInMemorySessionToken(supplied);
   res.json({ ok: true, revoked });
+});
+
+app.post('/api/auth/revoke-all', (req, res) => {
+  const auth = (req as AuthenticatedRequest).auth;
+  const beforeCount = getActiveAuthSessionCount();
+  clearAllInMemorySessions();
+  appendAuditLog({
+    category: 'SECURITY',
+    severity: 'WARNING',
+    actor: auth?.actor ?? 'SYSTEM_ADMIN',
+    action: 'AUTH_ALL_SESSIONS_REVOKED',
+    details: `Thu hồi toàn bộ ${beforeCount} phiên điều hành đang hoạt động.`,
+  });
+  res.json({
+    ok: true,
+    revokedAll: true,
+    revokedCount: beforeCount,
+    activeSessionsCount: getActiveAuthSessionCount(),
+  });
+});
+
+app.post('/api/auth/rotate-passphrase', (req, res) => {
+  const auth = (req as AuthenticatedRequest).auth;
+  const currentPassphrase = String(req.body?.currentPassphrase ?? '').trim();
+  const newPassphrase = String(req.body?.newPassphrase ?? '').trim();
+  if (!currentPassphrase || !newPassphrase) {
+    res.status(400).json({ error: 'Vui lòng cung cấp mật khẩu hiện tại và mật khẩu mới.' });
+    return;
+  }
+  if (newPassphrase.length < 10) {
+    res.status(400).json({ error: 'Mật khẩu mới phải có tối thiểu 10 ký tự.' });
+    return;
+  }
+  if (newPassphrase === currentPassphrase) {
+    res.status(400).json({ error: 'Mật khẩu mới phải khác mật khẩu hiện tại.' });
+    return;
+  }
+
+  const creds = listAuthCredentials();
+  if (creds.length === 0) {
+    res.status(409).json({
+      error: 'Chưa có mật khẩu cục bộ được claim trong cơ sở dữ liệu (hệ thống đang dùng env token hoặc dev-open).',
+    });
+    return;
+  }
+
+  const matched = creds.find((c) => verifyPasswordScrypt(currentPassphrase, c.passwordHash));
+  if (!matched) {
+    res.status(401).json({ error: 'Mật khẩu hiện tại không chính xác.' });
+    return;
+  }
+
+  const updatedHash = hashPasswordScrypt(newPassphrase);
+  updateAuthCredentialPasswordHash(matched.id, updatedHash);
+  clearAllInMemorySessions();
+  const nextRole =
+    matched.role === 'RISK_OFFICER' ||
+    matched.role === 'EXCHANGE_ADMIN' ||
+    matched.role === 'TRADER' ||
+    matched.role === 'SYSTEM_ADMIN'
+      ? matched.role
+      : 'SYSTEM_ADMIN';
+  const nextSession = issueInMemorySessionToken(matched.actor, nextRole);
+  appendAuditLog({
+    category: 'SECURITY',
+    severity: 'WARNING',
+    actor: auth?.actor ?? matched.actor,
+    action: 'AUTH_PASSPHRASE_ROTATED',
+    details: `Xoay vòng mật khẩu scrypt cho ${matched.actor} và thu hồi toàn bộ phiên cũ.`,
+  });
+  res.json({ ok: true, ...nextSession });
 });
 
 app.get('/api/health', async (req, res) => {
@@ -3225,7 +3339,7 @@ async function runAutonomousExecutionCycle(
       }
     }
   } catch (err) {
-    const errMsg = err instanceof Error ? err.message : 'Lỗi kết nối sàn';
+    const errMsg = redactSecrets(err instanceof Error ? err.message : 'Lỗi kết nối sàn');
     autoExecRuntime.lastSchedulerError = errMsg;
     autoExecRuntime.lastSummary = `Chu kỳ Auto-Execution tạm hoãn: ${errMsg}`;
     logStructuredEvent('WARN', 'AUTO_EXEC_CYCLE_ERROR', { trigger, message: errMsg });
@@ -3470,7 +3584,7 @@ app.post('/api/auto-trade/proposals/:id/approve', async (req, res) => {
   } catch (err) {
     const latest = syncPortfolioAndPositions();
     res.status(409).json({
-      error: err instanceof Error ? err.message : 'Không thể khớp đề xuất do thay đổi trạng thái vị thế.',
+      error: err instanceof Error ? redactSecrets(err.message) : 'Không thể khớp đề xuất do thay đổi trạng thái vị thế.',
       portfolio: latest.portfolio,
       positions: latest.positions,
       stateRevision: getStateRevision(),
@@ -4325,7 +4439,7 @@ app.post('/api/orders', async (req, res) => {
   } catch (err) {
     const latest = syncPortfolioAndPositions();
     res.status(409).json({
-      error: err instanceof Error ? err.message : 'Không thể khớp lệnh do xung đột trạng thái hoặc giới hạn rủi ro.',
+      error: err instanceof Error ? redactSecrets(err.message) : 'Không thể khớp lệnh do xung đột trạng thái hoặc giới hạn rủi ro.',
       portfolio: latest.portfolio,
       positions: latest.positions,
       stateRevision: getStateRevision(),
@@ -4752,7 +4866,7 @@ app.post('/api/backtest', async (req, res) => {
     });
     res.json({ result });
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Backtest thất bại.' });
+    res.status(400).json({ error: err instanceof Error ? redactSecrets(err.message) : 'Backtest thất bại.' });
   }
 });
 
@@ -4808,7 +4922,7 @@ app.post('/api/backtest/benchmark', async (req, res) => {
     });
     res.json({ benchmark });
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Benchmark chiến lược thất bại.' });
+    res.status(400).json({ error: err instanceof Error ? redactSecrets(err.message) : 'Benchmark chiến lược thất bại.' });
   }
 });
 
@@ -4858,7 +4972,7 @@ app.post('/api/backtest/optimize', async (req, res) => {
 
     res.json({ optimization });
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Walk-Forward Optimization thất bại.' });
+    res.status(400).json({ error: err instanceof Error ? redactSecrets(err.message) : 'Walk-Forward Optimization thất bại.' });
   }
 });
 
@@ -4979,7 +5093,7 @@ app.post('/api/exchanges/test', async (req, res) => {
     res.json({ verification });
   } catch (err) {
     res.status(500).json({
-      error: err instanceof Error ? err.message : 'Lỗi kiểm tra xác thực sàn giao dịch.',
+      error: err instanceof Error ? redactSecrets(err.message) : 'Lỗi kiểm tra xác thực sàn giao dịch.',
     });
   }
 });
@@ -5134,7 +5248,7 @@ app.post('/api/exchanges/connect', async (req, res) => {
     res.json({ exchanges: buildMergedExchanges(), verification });
   } catch (err) {
     res.status(500).json({
-      error: err instanceof Error ? err.message : 'Lỗi mã hóa và lưu khóa vào Security Vault.',
+      error: err instanceof Error ? redactSecrets(err.message) : 'Lỗi mã hóa và lưu khóa vào Security Vault.',
     });
   }
 });
@@ -5199,7 +5313,7 @@ app.post('/api/exchanges/:id/verify', async (req, res) => {
     res.json({ verification, exchanges: buildMergedExchanges() });
   } catch (err) {
     res.status(500).json({
-      error: err instanceof Error ? err.message : 'Lỗi kiểm tra lại API Key.',
+      error: err instanceof Error ? redactSecrets(err.message) : 'Lỗi kiểm tra lại API Key.',
     });
   }
 });
@@ -5265,7 +5379,7 @@ app.post('/api/exchanges/verify-all', async (_req, res) => {
     res.json({ results, exchanges: buildMergedExchanges() });
   } catch (err) {
     res.status(500).json({
-      error: err instanceof Error ? err.message : 'Lỗi kiểm tra đồng loạt Security Vault.',
+      error: err instanceof Error ? redactSecrets(err.message) : 'Lỗi kiểm tra đồng loạt Security Vault.',
     });
   }
 });

@@ -1,6 +1,7 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
+  Database,
   Eye,
   EyeOff,
   KeyRound,
@@ -14,13 +15,15 @@ import {
 } from 'lucide-react';
 import { getLocalizedExchangeSpec } from '../engine/exchangeCatalog';
 import type {
+  AuditChainVerifyResponse,
   AuditLogEntry,
   ExchangeEnvironment,
   ExchangeInfo,
   ExchangeVerificationStatus,
+  SystemHealthDiagnosticsResponse,
 } from '../engine/types';
 import { useI18n } from '../i18n/I18nContext';
-import { apiFetch } from '../lib/apiClient';
+import { apiFetch, clearAuthSession, setAuthSession } from '../lib/apiClient';
 
 interface ExchangeSecurityHubProps {
   exchanges: ExchangeInfo[];
@@ -93,6 +96,171 @@ export const ExchangeSecurityHub: React.FC<ExchangeSecurityHubProps> = ({
   const [canStageUnverified, setCanStageUnverified] = useState(false);
   const [allowUnverifiedStage, setAllowUnverifiedStage] = useState(false);
   const [feedback, setFeedback] = useState<FeedbackState | null>(null);
+
+  const [auditVerify, setAuditVerify] = useState<AuditChainVerifyResponse | null>(null);
+  const [auditVerifying, setAuditVerifying] = useState(false);
+  const [infraHealth, setInfraHealth] = useState<SystemHealthDiagnosticsResponse | null>(null);
+  const [infraLoading, setInfraLoading] = useState(false);
+  const [infraActionBusy, setInfraActionBusy] = useState<'migrate' | 'sync' | 'revoke' | null>(null);
+  const [infraFeedback, setInfraFeedback] = useState<{ tone: 'success' | 'warning' | 'error'; text: string } | null>(null);
+  const [authSessionMeta, setAuthSessionMeta] = useState<{
+    hasClaimedCredential: boolean;
+    activeSessionsCount: number | null;
+    authenticated: boolean;
+  } | null>(null);
+  const [rotateOpen, setRotateOpen] = useState(false);
+  const [currentPassphrase, setCurrentPassphrase] = useState('');
+  const [newPassphrase, setNewPassphrase] = useState('');
+  const [rotateBusy, setRotateBusy] = useState(false);
+  const [rotateFeedback, setRotateFeedback] = useState<{ tone: 'success' | 'warning' | 'error'; text: string } | null>(null);
+
+  const loadInfraHealth = useCallback(async (probePg = false) => {
+    setInfraLoading(true);
+    try {
+      const [healthRes, authRes] = await Promise.all([
+        apiFetch(probePg ? '/api/health?probe=1' : '/api/health'),
+        apiFetch('/api/auth/status'),
+      ]);
+      if (healthRes.ok) {
+        const data = (await healthRes.json()) as SystemHealthDiagnosticsResponse;
+        setInfraHealth(data);
+      }
+      if (authRes.ok) {
+        const authData = (await authRes.json()) as {
+          hasClaimedCredential?: boolean;
+          activeSessionsCount?: number | null;
+          authenticated?: boolean;
+        };
+        setAuthSessionMeta({
+          hasClaimedCredential: Boolean(authData.hasClaimedCredential),
+          activeSessionsCount:
+            typeof authData.activeSessionsCount === 'number' ? authData.activeSessionsCount : null,
+          authenticated: Boolean(authData.authenticated),
+        });
+      }
+    } catch {
+      // ignore network error cleanly
+    } finally {
+      setInfraLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadInfraHealth(false);
+  }, [loadInfraHealth]);
+
+  const handleVerifyAuditChain = async () => {
+    setAuditVerifying(true);
+    try {
+      const res = await apiFetch('/api/audit-logs/verify');
+      if (res.ok) {
+        const data = (await res.json()) as AuditChainVerifyResponse;
+        setAuditVerify(data);
+      }
+    } finally {
+      setAuditVerifying(false);
+    }
+  };
+
+  const handleAdminInfraAction = async (action: 'migrate' | 'sync' | 'revoke') => {
+    setInfraActionBusy(action);
+    setInfraFeedback(null);
+    try {
+      const endpoint =
+        action === 'migrate'
+          ? '/api/admin/db/migrate'
+          : action === 'sync'
+            ? '/api/admin/db/sync'
+            : '/api/auth/revoke-all';
+      const res = await apiFetch(endpoint, { method: 'POST' });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        detail?: string;
+        revokedCount?: number;
+        snapshotSync?: { rowsSynced?: number };
+        migration?: { currentVersion?: number };
+      };
+      if (!res.ok) {
+        setInfraFeedback({
+          tone: res.status === 503 ? 'warning' : 'error',
+          text: data.error || `HTTP ${res.status}`,
+        });
+      } else if (action === 'migrate') {
+        setInfraFeedback({
+          tone: 'success',
+          text: `PostgreSQL schema v${data.migration?.currentVersion ?? 3} ready.`,
+        });
+      } else if (action === 'sync') {
+        setInfraFeedback({
+          tone: 'success',
+          text: `PostgreSQL snapshot sync completed (${data.snapshotSync?.rowsSynced ?? 0} rows).`,
+        });
+      } else {
+        clearAuthSession();
+        setInfraFeedback({
+          tone: 'warning',
+          text: `Revoked ${data.revokedCount ?? 0} active operator session(s).`,
+        });
+      }
+      await loadInfraHealth(action !== 'revoke');
+      onRefreshExchanges();
+    } catch {
+      setInfraFeedback({ tone: 'error', text: 'Network error communicating with backend.' });
+    } finally {
+      setInfraActionBusy(null);
+    }
+  };
+
+  const handleRotatePassphrase = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setRotateFeedback(null);
+    if (newPassphrase.trim().length < 10) {
+      setRotateFeedback({ tone: 'error', text: t('sec.rotate.minLengthErr') });
+      return;
+    }
+    setRotateBusy(true);
+    try {
+      const res = await apiFetch('/api/auth/rotate-passphrase', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          currentPassphrase: currentPassphrase.trim(),
+          newPassphrase: newPassphrase.trim(),
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        token?: string;
+        actor?: string;
+        role?: string;
+      };
+      if (!res.ok) {
+        setRotateFeedback({
+          tone: res.status === 409 ? 'warning' : 'error',
+          text: data.error || `HTTP ${res.status}`,
+        });
+        return;
+      }
+      if (data.token && data.actor && data.role) {
+        setAuthSession({
+          token: data.token,
+          actor: data.actor,
+          role: data.role,
+        });
+      }
+      setCurrentPassphrase('');
+      setNewPassphrase('');
+      setRotateFeedback({ tone: 'success', text: t('sec.rotate.successMsg') });
+      await loadInfraHealth(false);
+      onRefreshExchanges();
+    } catch {
+      setRotateFeedback({ tone: 'error', text: 'Network error communicating with backend.' });
+    } finally {
+      setRotateBusy(false);
+    }
+  };
 
   const selectedSpec = useMemo(() => getLocalizedExchangeSpec(selectedId, locale), [selectedId, locale]);
   const selectedExchange = useMemo(
@@ -883,11 +1051,269 @@ export const ExchangeSecurityHub: React.FC<ExchangeSecurityHubProps> = ({
         </form>
       </section>
 
-      {/* Immutable Audit Trail */}
+      {/* Infrastructure, Database & Session Security Diagnostics */}
+      <section
+        data-testid="infra-diagnostics-panel"
+        className="rounded-xl border border-slate-800/90 bg-[#0E1522] p-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-3">
+          <div className="flex items-center gap-2">
+            <Database className="h-4 w-4 shrink-0 text-cyan-400" />
+            <div>
+              <h2 className="font-display text-base font-semibold text-slate-100">
+                {t('sec.infra.title')}
+              </h2>
+              <p className="text-xs text-slate-400">{t('sec.infra.subtitle')}</p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            data-testid="probe-infra-btn"
+            onClick={() => void loadInfraHealth(true)}
+            disabled={infraLoading}
+            className="flex min-h-[34px] items-center gap-1.5 rounded-lg border border-slate-700 bg-[#070B12] px-3 text-xs font-medium text-slate-200 hover:border-cyan-500/50 hover:text-cyan-300 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${infraLoading ? 'animate-spin' : ''}`} />
+            <span>{t('sec.infra.refreshBtn')}</span>
+          </button>
+        </div>
+
+        {infraHealth && (
+          <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5 font-mono tabular-nums text-xs">
+            <div className="rounded-lg border border-slate-800 bg-[#070B12] px-3 py-2.5">
+              <p className="font-sans text-[11px] text-slate-400">{t('sec.infra.dbEngine')}</p>
+              <p className="mt-1 font-semibold text-slate-100">
+                {infraHealth.database.storageBackend.activeDriver}
+              </p>
+            </div>
+            <div className="rounded-lg border border-slate-800 bg-[#070B12] px-3 py-2.5">
+              <p className="font-sans text-[11px] text-slate-400">{t('sec.infra.schemaVer')}</p>
+              <p className="mt-1 font-semibold text-cyan-300">
+                v{infraHealth.database.schemaVersion} · {infraHealth.database.journalMode.toUpperCase()}
+              </p>
+            </div>
+            <div className="rounded-lg border border-slate-800 bg-[#070B12] px-3 py-2.5">
+              <p className="font-sans text-[11px] text-slate-400">{t('sec.infra.pgSync')}</p>
+              <p
+                className={`mt-1 font-semibold ${
+                  infraHealth.database.storageBackend.postgresConnected
+                    ? 'text-emerald-400'
+                    : infraHealth.database.storageBackend.postgresConfigured
+                      ? 'text-amber-300'
+                      : 'text-slate-400'
+                }`}
+              >
+                {infraHealth.database.storageBackend.postgresConnected
+                  ? 'PG CONNECTED'
+                  : infraHealth.database.storageBackend.postgresConfigured
+                    ? 'PG CONFIGURED'
+                    : t('sec.infra.notConfigured')}
+              </p>
+            </div>
+            <div className="rounded-lg border border-slate-800 bg-[#070B12] px-3 py-2.5">
+              <p className="font-sans text-[11px] text-slate-400">{t('sec.infra.rateLimit')}</p>
+              <p className="mt-1 font-semibold text-slate-200">
+                {infraHealth.rateLimitBackend}
+              </p>
+            </div>
+            <div className="rounded-lg border border-slate-800 bg-[#070B12] px-3 py-2.5">
+              <p className="font-sans text-[11px] text-slate-400">{t('sec.infra.vaultKey')}</p>
+              <p
+                className={`mt-1 font-semibold ${
+                  infraHealth.vaultPersistentKeyConfigured ? 'text-emerald-400' : 'text-amber-300'
+                }`}
+              >
+                {infraHealth.vaultPersistentKeyConfigured
+                  ? t('sec.infra.configured')
+                  : t('sec.infra.ephemeral')}
+              </p>
+            </div>
+          </div>
+        )}
+
+        {infraHealth?.database.pgSync && (
+          <p className="mt-2.5 font-mono text-[11px] text-slate-400">
+            {t('sec.infra.pgQueue', {
+              pending: infraHealth.database.pgSync.pendingJobs,
+              synced: infraHealth.database.pgSync.completedJobs,
+              failed: infraHealth.database.pgSync.failedJobs,
+            })}
+            {authSessionMeta?.activeSessionsCount !== null && authSessionMeta?.activeSessionsCount !== undefined
+              ? ` · ${t('sec.infra.sessionsActive', { count: authSessionMeta.activeSessionsCount })}`
+              : ''}
+          </p>
+        )}
+
+        {infraFeedback && (
+          <p
+            className={`mt-3 rounded-lg border px-3 py-2 text-xs ${
+              infraFeedback.tone === 'success'
+                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                : infraFeedback.tone === 'warning'
+                  ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+                  : 'border-rose-500/40 bg-rose-500/10 text-rose-300'
+            }`}
+          >
+            {infraFeedback.text}
+          </p>
+        )}
+
+        <div className="mt-3 flex flex-wrap gap-2">
+          <button
+            type="button"
+            data-testid="admin-db-migrate-btn"
+            disabled={infraActionBusy !== null}
+            onClick={() => void handleAdminInfraAction('migrate')}
+            className="min-h-[36px] rounded-lg border border-slate-700 bg-[#070B12] px-3 text-xs font-medium text-slate-200 hover:border-cyan-500/50 hover:text-cyan-300 disabled:opacity-50"
+          >
+            {t('sec.infra.migrateBtn')}
+          </button>
+          <button
+            type="button"
+            data-testid="admin-db-sync-btn"
+            disabled={infraActionBusy !== null}
+            onClick={() => void handleAdminInfraAction('sync')}
+            className="min-h-[36px] rounded-lg border border-slate-700 bg-[#070B12] px-3 text-xs font-medium text-slate-200 hover:border-cyan-500/50 hover:text-cyan-300 disabled:opacity-50"
+          >
+            {t('sec.infra.syncBtn')}
+          </button>
+          <button
+            type="button"
+            data-testid="admin-revoke-sessions-btn"
+            disabled={infraActionBusy !== null}
+            onClick={() => void handleAdminInfraAction('revoke')}
+            className="min-h-[36px] rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 text-xs font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
+          >
+            {t('sec.infra.revokeSessionsBtn')}
+          </button>
+          <button
+            type="button"
+            data-testid="toggle-rotate-passphrase-btn"
+            aria-expanded={rotateOpen}
+            onClick={() => {
+              setRotateOpen((prev) => !prev);
+              setRotateFeedback(null);
+            }}
+            className="min-h-[36px] rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-3 text-xs font-medium text-cyan-300 hover:bg-cyan-500/20"
+          >
+            {t('sec.rotate.toggleBtn')}
+          </button>
+        </div>
+
+        {rotateOpen && (
+          <form
+            onSubmit={handleRotatePassphrase}
+            data-testid="rotate-passphrase-form"
+            className="mt-4 rounded-xl border border-slate-800 bg-[#070B12] p-3.5 text-xs"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="font-display text-sm font-semibold text-slate-100">
+                {t('sec.rotate.title')}
+              </h3>
+              {authSessionMeta && !authSessionMeta.hasClaimedCredential && (
+                <span className="text-[11px] text-amber-300">{t('sec.rotate.unclaimedNote')}</span>
+              )}
+            </div>
+
+            <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-slate-400" htmlFor="rotate-current-pass">
+                  {t('sec.rotate.currentLabel')}
+                </label>
+                <input
+                  id="rotate-current-pass"
+                  type="password"
+                  autoComplete="current-password"
+                  value={currentPassphrase}
+                  onChange={(e) => setCurrentPassphrase(e.target.value)}
+                  className="min-h-[38px] w-full rounded-lg border border-slate-800 bg-[#0E1522] px-3 font-mono text-xs text-slate-100 focus:border-cyan-500/60 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-slate-400" htmlFor="rotate-new-pass">
+                  {t('sec.rotate.newLabel')}
+                </label>
+                <input
+                  id="rotate-new-pass"
+                  type="password"
+                  autoComplete="new-password"
+                  value={newPassphrase}
+                  onChange={(e) => setNewPassphrase(e.target.value)}
+                  className="min-h-[38px] w-full rounded-lg border border-slate-800 bg-[#0E1522] px-3 font-mono text-xs text-slate-100 focus:border-cyan-500/60 focus:outline-none"
+                />
+              </div>
+            </div>
+
+            {rotateFeedback && (
+              <p
+                className={`mt-2.5 rounded-lg border px-3 py-2 text-xs ${
+                  rotateFeedback.tone === 'success'
+                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                    : rotateFeedback.tone === 'warning'
+                      ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+                      : 'border-rose-500/40 bg-rose-500/10 text-rose-300'
+                }`}
+              >
+                {rotateFeedback.text}
+              </p>
+            )}
+
+            <div className="mt-3 flex justify-end">
+              <button
+                type="submit"
+                disabled={rotateBusy || !currentPassphrase.trim() || !newPassphrase.trim()}
+                className="min-h-[36px] rounded-lg bg-cyan-600 px-3.5 text-xs font-semibold text-white hover:bg-cyan-500 disabled:opacity-45"
+              >
+                {rotateBusy ? t('sec.rotate.submittingBtn') : t('sec.rotate.submitBtn')}
+              </button>
+            </div>
+          </form>
+        )}
+      </section>
+
+      {/* Immutable Audit Trail with Cryptographic SHA-256 Chain Verifier */}
       <section className="rounded-xl border border-slate-800/90 bg-[#0E1522] p-4">
-        <h2 className="mb-3 font-display text-base font-semibold text-slate-100">
-          {t('sec.auditTitle', { count: auditLogs.length })}
-        </h2>
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <h2 className="font-display text-base font-semibold text-slate-100">
+            {t('sec.auditTitle', { count: auditLogs.length })}
+          </h2>
+          <button
+            type="button"
+            data-testid="verify-audit-chain-btn"
+            disabled={auditVerifying}
+            onClick={() => void handleVerifyAuditChain()}
+            className="flex min-h-[34px] items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-3 text-xs font-semibold text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-50"
+          >
+            <ShieldCheck className="h-3.5 w-3.5" />
+            <span>
+              {auditVerifying ? t('sec.audit.verifyingBtn') : t('sec.audit.verifyBtn')}
+            </span>
+          </button>
+        </div>
+
+        {auditVerify && (
+          <div
+            data-testid="audit-chain-verify-banner"
+            className={`mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs ${
+              auditVerify.valid
+                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                : 'border-rose-500/40 bg-rose-500/10 text-rose-300'
+            }`}
+          >
+            <span className="font-medium">
+              {auditVerify.valid
+                ? t('sec.audit.verifiedOk', { count: auditVerify.checkedCount })
+                : t('sec.audit.verifiedFail', { broken: auditVerify.brokenIds.length })}
+            </span>
+            {auditVerify.latestHash && (
+              <span className="font-mono text-[11px] opacity-85">
+                Head: {auditVerify.latestHash.slice(0, 16)}…
+              </span>
+            )}
+          </div>
+        )}
+
         <div className="max-h-72 overflow-x-auto overflow-y-auto">
           <table className="w-full text-left text-xs">
             <thead>
@@ -896,6 +1322,7 @@ export const ExchangeSecurityHub: React.FC<ExchangeSecurityHubProps> = ({
                 <th className="py-2 pr-3 font-medium">{t('sec.auditGroupCol')}</th>
                 <th className="py-2 pr-3 font-medium">Actor</th>
                 <th className="py-2 pr-3 font-medium">{t('sec.auditActionCol')}</th>
+                <th className="py-2 pr-3 font-medium">{t('sec.audit.hashCol')}</th>
                 <th className="py-2 font-medium">{t('sec.auditDetailCol')}</th>
               </tr>
             </thead>
@@ -918,6 +1345,9 @@ export const ExchangeSecurityHub: React.FC<ExchangeSecurityHubProps> = ({
                   </td>
                   <td className="py-2 pr-3 text-slate-300">{log.actor}</td>
                   <td className="py-2 pr-3 text-slate-200">{log.action}</td>
+                  <td className="py-2 pr-3 text-slate-500">
+                    {log.recordHash ? `${log.recordHash.slice(0, 10)}…` : '—'}
+                  </td>
                   <td className="py-2 font-sans text-xs text-slate-400">{log.details}</td>
                 </tr>
               ))}

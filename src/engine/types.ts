@@ -1209,3 +1209,124 @@ export interface RegimeAnalogSummary {
   avgSimilarityPct: number;
   topMatchSymbol: string | null;
 }
+
+export interface VerifiedTrackRecordRegimeBreakdown {
+  regime: string;
+  tradesCount: number;
+  wins: number;
+  losses: number;
+  winRatePct: number;
+  avgRMultiple: number;
+  netPnlUsd: number;
+}
+
+export interface VerifiedTrackRecordResponse {
+  verifiedFromLedger: boolean;
+  executionMode: TradingMode;
+  liveExecutionEnabled: boolean;
+  ledgerEpoch: string;
+  stateRevision: number;
+  statisticalConfidence: 'INSUFFICIENT_SAMPLE' | 'MODERATE_SAMPLE' | 'HIGH_SAMPLE';
+  sampleSize: {
+    closedTradesCount: number;
+    openPositionsCount: number;
+    totalOrdersCount: number;
+    filledOrdersCount: number;
+    rejectedOrdersCount: number;
+    pnlSnapshotsCount: number;
+    regimeMemoriesCount: number;
+  };
+  performance: {
+    initialEquityUsd: number;
+    currentEquityUsd: number;
+    realizedPnlUsd: number;
+    unrealizedPnlUsd: number;
+    totalFeesUsd: number;
+    winCount: number;
+    lossCount: number;
+    winRatePct: number | null;
+    profitFactor: number | null;
+    expectancyUsd: number | null;
+    expectancyR: number | null;
+    avgWinUsd: number | null;
+    avgLossUsd: number | null;
+    bestTradeUsd: number | null;
+    worstTradeUsd: number | null;
+    maxObservedDrawdownPct: number;
+    sharpeProxy: number | null;
+  };
+  regimeEdgeBreakdown: VerifiedTrackRecordRegimeBreakdown[];
+  auditSeal: {
+    chainValid: boolean;
+    checkedEntries: number;
+    brokenIds: string[];
+    latestAuditHash: string | null;
+    proofDigestSha256: string;
+  };
+  disclaimer: string;
+  generatedAtUtc: string;
+}
+
+export interface AuditChainVerifyResponse {
+  valid: boolean;
+  checkedCount: number;
+  brokenIds: string[];
+  latestHash: string | null;
+  genesisHashPresent: boolean;
+  ledgerEpoch: string;
+  stateRevision: number;
+  verifiedAtUtc: string;
+}
+
+export interface SystemHealthDiagnosticsResponse {
+  status: string;
+  tradingMode: TradingMode;
+  liveExchangeFeed: boolean;
+  liveExecutionEnabled: boolean;
+  wsSupported: boolean;
+  feedAgeMs: number | null;
+  dataIntegrityHealthy: boolean;
+  vaultPersistentKeyConfigured: boolean;
+  strictVaultProduction: boolean;
+  adminAuthEnabled: boolean;
+  authEnforced: boolean;
+  rateLimitBackend: string;
+  scheduler: {
+    state: string;
+    workerHeartbeatUtc: string | null;
+    lastSchedulerError: string | null;
+    isServerlessRuntime: boolean;
+  };
+  database: {
+    healthy: boolean;
+    journalMode: string;
+    isEphemeralStorage: boolean;
+    dataDir: string;
+    schemaVersion: number;
+    openPositions: number;
+    totalOrders: number;
+    deadLetterJobs: number;
+    storageBackend: {
+      activeDriver: string;
+      postgresConfigured: boolean;
+      postgresPoolReady: boolean;
+      postgresConnected: boolean;
+      redisConfigured: boolean;
+      multiInstanceSafe: boolean;
+    };
+    pgSync: {
+      configured: boolean;
+      hydratedFromPg: boolean;
+      seededPgOnBoot: boolean;
+      pendingJobs: number;
+      completedJobs: number;
+      failedJobs: number;
+      droppedJobs: number;
+      lastSyncUtc: string | null;
+      lastHydrationUtc: string | null;
+      lastSyncError: string | null;
+    };
+  };
+  timestampUtc: string;
+}
+
