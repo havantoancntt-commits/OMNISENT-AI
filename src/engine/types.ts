@@ -441,6 +441,13 @@ export interface TradingSignal {
   htfAlignment?: HtfAlignment;
   expectedValueR?: number;
   recommendedRiskPct?: number;
+  bestEmpiricalStrategyId?: BacktestStrategyId;
+  bestEmpiricalStrategyLabel?: string;
+  strategyHealthStatus?: StrategySurvivalStatus;
+  empiricalProfitFactor?: number | null;
+  empiricalExpectancyUsd?: number | null;
+  analogMemorySummary?: RegimeAnalogSummary;
+  executionRoutePlan?: SmartExecutionRoutePlan;
   provenance?: {
     source: string;
     exchange: string;
@@ -485,10 +492,38 @@ export interface AdaptiveConfluenceFactor {
   detail: string;
 }
 
+export type AlphaRegimeSleeve =
+  | 'TREND_PULLBACK'
+  | 'SQUEEZE_BREAKOUT'
+  | 'SWEEP_REVERSION'
+  | 'ENSEMBLE_CONSENSUS'
+  | 'STANDBY';
+
+export interface CausalAlphaTelemetry {
+  hurstExponent: number;
+  hurstRegime: HurstRegimeClass;
+  efficiencyRatio: number;
+  squeezeState: SqueezeState;
+  squeezeCompressionRatio: number;
+  divergenceSignal: 'BULLISH_DIV' | 'BEARISH_DIV' | 'NONE';
+  sweepSignal: 'LOW_SWEEP_RECLAIM' | 'HIGH_SWEEP_RECLAIM' | 'NONE';
+  fvgSignal: 'BULLISH_FVG' | 'BEARISH_FVG' | 'NONE';
+  signedVolumeDeltaPct: number;
+  smartAbsorption: 'BULL_ABSORPTION' | 'BEAR_ABSORPTION' | 'NONE';
+  kalmanSignal: KalmanTrendSignal;
+  cusumBreak: CusumBreakSignal;
+  gkVolRegime: GarmanKlassVolRegime;
+  activeSleeve: AlphaRegimeSleeve;
+  bayesianWinProbPct: number;
+  fundingCrowdFuel?: 'SHORT_SQUEEZE_FUEL' | 'LONG_SQUEEZE_RISK' | 'NEUTRAL';
+  basisConfirmation?: 'SPOT_LEAD_BULL' | 'SPOT_LEAD_BEAR' | 'NEUTRAL';
+}
+
 export interface AdaptiveConfluenceSummary {
   strategyId: 'ADAPTIVE_CONFLUENCE_ALPHA';
   strategyName: string;
   regimeMode: 'TREND_PULLBACK' | 'MEAN_REVERSION' | 'STANDBY';
+  activeSleeve?: AlphaRegimeSleeve;
   direction: OrderSide | 'NO_TRADE';
   confluenceScore: number; // 0 - 100
   bullScore: number;
@@ -503,6 +538,7 @@ export interface AdaptiveConfluenceSummary {
   expectedValueR?: number;
   recommendedRiskPct?: number;
   factors: AdaptiveConfluenceFactor[];
+  alphaTelemetry?: CausalAlphaTelemetry;
 }
 
 export type BacktestStrategyId =
@@ -588,6 +624,10 @@ export interface StrategyBenchmarkEntry {
   strategyLabel: string;
   compositeScore: number;
   isHighestWinRate: boolean;
+  survivalStatus?: 'ELITE' | 'VIABLE' | 'PRUNED_LOSING';
+  pruneReason?: string | null;
+  expectancyR?: number;
+  calmarRatio?: number;
   result: BacktestResult;
 }
 
@@ -599,6 +639,9 @@ export interface StrategyBenchmarkResult {
   candleCount: number;
   bestWinRateStrategyId: BacktestStrategyId;
   bestCompositeStrategyId: BacktestStrategyId;
+  viableCount?: number;
+  prunedCount?: number;
+  allLosingRegime?: boolean;
   entries: StrategyBenchmarkEntry[];
 }
 
@@ -618,6 +661,8 @@ export interface OptimizationCandidateSummary {
   outOfSampleMaxDdPct: number;
   outOfSampleTrades: number;
   walkForwardScore: number;
+  oosSurvivalStatus?: 'ELITE_OOS' | 'VIABLE_OOS' | 'PRUNED_LOSING_OOS';
+  oosCalmarRatio?: number;
 }
 
 export interface BacktestOptimizationResult {
@@ -637,6 +682,8 @@ export interface BacktestOptimizationResult {
   outOfSampleResult: BacktestResult;
   fullHistoryResult: BacktestResult;
   candidatesEvaluated: number;
+  viableCandidatesCount?: number;
+  allOosLosingWarning?: boolean;
   topCandidates: OptimizationCandidateSummary[];
 }
 
@@ -783,6 +830,24 @@ export interface FullMarketOpportunity {
   backtestProfitFactor: number | null;
   backtestReturnPct: number | null;
   backtestTradesCount: number;
+  backtestExpectancyUsd?: number | null;
+  backtestSurvivalStatus?: 'ELITE' | 'VIABLE' | 'PRUNED_LOSING';
+  strategyHealthStatus?: StrategySurvivalStatus;
+  winningStrategyId?: BacktestStrategyId;
+  winningStrategyLabel?: string;
+  divergenceSignal?: 'BULLISH_DIV' | 'BEARISH_DIV' | 'NONE';
+  sweepSignal?: 'LOW_SWEEP_RECLAIM' | 'HIGH_SWEEP_RECLAIM' | 'NONE';
+  squeezeState?: SqueezeState;
+  hurstExponent?: number;
+  spotOiRegime?: SpotOiRegime;
+  spotOiAuthenticityScore?: number | null;
+  spotVsPerpLeadPct?: number | null;
+  oiChangePct?: number | null;
+  whaleFlowPhase?: WhaleFlowPhase;
+  smartMoneyScore?: number | null;
+  manipulationRiskScore?: number | null;
+  whaleNetFlowUsd?: number | null;
+  takerBuyPct?: number | null;
   compositeAlphaScore: number;
   reasoningSummary: string;
 }
@@ -805,6 +870,7 @@ export interface FullMarketScanResponse {
   durationMs: number;
   scannedAtUtc: string;
   opportunities: FullMarketOpportunity[];
+  marketFlow?: MarketWideCapitalFlowSnapshot;
 }
 
 export type HurstRegimeClass =
@@ -1040,6 +1106,282 @@ export interface PortfolioTailRiskSnapshot {
   computedAtUtc: string;
 }
 
+export interface DerivativeOiPoint {
+  timestamp: number;
+  openInterestUsd: number;
+  fundingRatePct?: number | null;
+  price?: number;
+}
+
+export type SpotOiRegime =
+  | 'ORGANIC_SPOT_BREAKOUT'
+  | 'ORGANIC_SPOT_SELLOFF'
+  | 'SHORT_SQUEEZE_FUEL'
+  | 'LEVERAGED_PUMP_TRAP'
+  | 'LONG_LIQUIDATION_FLUSH'
+  | 'SPOT_ABSORPTION'
+  | 'BALANCED'
+  | 'INSUFFICIENT_DATA';
+
+export interface SpotOiFundingDivergenceSnapshot {
+  regime: SpotOiRegime;
+  verdictDirection: OrderSide | 'NEUTRAL';
+  authenticityScore: number; // 0 - 100
+  spotCvdDeltaPct: number | null; // -100 to +100
+  perpCvdDeltaPct: number | null; // -100 to +100
+  spotVsPerpLeadPct: number | null; // spotCvdDeltaPct - perpCvdDeltaPct
+  priceReturnWindowPct: number;
+  oiChangePct: number | null;
+  openInterestUsdM: number | null;
+  fundingRatePct: number | null;
+  spotPerpBasisBps: number | null;
+  spotVenueLabel: string | null;
+  derivativesVenueLabel: string | null;
+  oiDataStatus: 'LIVE_HISTORY' | 'SNAPSHOT_ONLY' | 'UNAVAILABLE';
+  spotDataStatus: 'LIVE_SPOT_FEED' | 'SPOT_SAME_FEED' | 'UNAVAILABLE';
+  confidenceAdjustment: number; // -12 to +10
+  leverageCapMultiplier: number; // 0.5 - 1.0
+  rationale: string;
+}
+
+export interface ExchangeTradePrint {
+  id: string;
+  timestamp: number;
+  price: number;
+  quantity: number;
+  notionalUsd: number;
+  side: 'BUY' | 'SELL';
+}
+
+export interface WhalePositioningRatioPoint {
+  timestamp: number;
+  topTraderLongShortRatio: number | null;
+  globalLongShortRatio: number | null;
+  takerBuySellRatio: number | null;
+}
+
+export interface L2SpoofRiskAnalysis {
+  spoofRiskScore: number; // 0 - 100
+  wallImbalanceRatio: number; // -1 to +1 (bid wall dominance positive, ask wall dominance negative)
+  bidWallPullCount: number;
+  askWallPullCount: number;
+  largestBidWallUsd: number | null;
+  largestAskWallUsd: number | null;
+  dominantWallAction:
+    | 'BID_SPOOF_PULL'
+    | 'ASK_SPOOF_PULL'
+    | 'BID_ABSORPTION_WALL'
+    | 'ASK_SUPPRESSION_WALL'
+    | 'BALANCED'
+    | 'INSUFFICIENT_SNAPSHOTS';
+}
+
+export type WhaleFlowPhase =
+  | 'EARLY_IGNITION_PUMP'
+  | 'SHARK_ACCUMULATION'
+  | 'WHALE_DISTRIBUTION'
+  | 'SPOOF_PUMP_TRAP'
+  | 'COORDINATED_DUMP'
+  | 'STOP_HUNT_FLUSH'
+  | 'RETAIL_FOMO_CHASE'
+  | 'BALANCED_FLOW'
+  | 'INSUFFICIENT_DATA';
+
+export interface WhaleCapitalFlowSnapshot {
+  phase: WhaleFlowPhase;
+  verdictDirection: OrderSide | 'NEUTRAL';
+  smartMoneyScore: number; // 0 - 100
+  manipulationRiskScore: number; // 0 - 100
+  earlyDetectionUrgency: 'CRITICAL_EARLY' | 'ELEVATED' | 'NORMAL' | 'LOW';
+  whaleThresholdUsd: number;
+  whaleNetFlowUsd: number | null;
+  retailNetFlowUsd: number | null;
+  whaleBuyVolumeUsd: number | null;
+  whaleSellVolumeUsd: number | null;
+  whaleTradeCount: number;
+  totalTapeTrades: number;
+  takerBuyPct: number | null;
+  tradeVelocityRatio: number | null;
+  topTraderLongShortRatio: number | null;
+  globalLongShortRatio: number | null;
+  smartVsRetailSpread: number | null;
+  spoofAnalysis: L2SpoofRiskAnalysis;
+  tapeDataStatus: 'LIVE_TRADES' | 'OHLCV_PROXY' | 'UNAVAILABLE';
+  positioningStatus: 'LIVE_RATIOS' | 'UNAVAILABLE';
+  confidenceAdjustment: number; // -14 to +12
+  leverageCapMultiplier: number; // 0.45 to 1.0
+  earlySignals: string[];
+  rationale: string;
+}
+
+export type MarketRotationRegime =
+  | 'BROAD_INFLOW'
+  | 'BTC_DOMINANCE_SIPHON'
+  | 'RISK_ON_ALT_ROTATION'
+  | 'RISK_OFF_OUTFLOW'
+  | 'CHOPPY_ROTATION';
+
+export interface MarketCapitalFlowPairSignal {
+  symbol: string;
+  baseAsset: string;
+  exchange: string;
+  marketType: MarketType;
+  lastPrice: number;
+  change24hPct: number;
+  volume24hUsd: number;
+  flowScore: number; // -100 to +100
+  smartMoneyScore: number; // 0 - 100
+  manipulationRiskScore: number; // 0 - 100
+  whalePhase: WhaleFlowPhase;
+  volumeSurgeRatio: number | null;
+  fundingRatePct: number | null;
+  openInterestUsd: number | null;
+  whaleNetFlowUsd: number | null;
+  earlyAlertTag: string | null;
+}
+
+export interface MarketWideCapitalFlowSnapshot {
+  computedAtUtc: string;
+  pairsEvaluated: number;
+  totalVolume24hUsd: number;
+  spotVolumeSharePct: number;
+  perpVolumeSharePct: number;
+  spotLeadBiasPct: number;
+  majorsNetFlowBiasPct: number;
+  altcoinsNetFlowBiasPct: number;
+  rotationRegime: MarketRotationRegime;
+  venueFlows: Array<{
+    exchange: string;
+    volume24hUsd: number;
+    sharePct: number;
+    avgChange24hPct: number;
+    flowBiasScore: number;
+  }>;
+  topInflows: MarketCapitalFlowPairSignal[];
+  topOutflows: MarketCapitalFlowPairSignal[];
+  earlyWhaleAnomalies: MarketCapitalFlowPairSignal[];
+  summaryText: string;
+}
+
+export type WhaleTransferChain = 'BTC' | 'ETH' | 'ERC20';
+
+export type WhaleTransferDirection =
+  | 'EXCHANGE_DEPOSIT'
+  | 'EXCHANGE_WITHDRAWAL'
+  | 'CROSS_EXCHANGE'
+  | 'INTERNAL_EXCHANGE'
+  | 'TREASURY_SHIFT'
+  | 'WALLET_TO_WALLET';
+
+export type WhaleTransferImpact =
+  | 'BEARISH_SELL_PRESSURE'
+  | 'BULLISH_COLD_ACCUMULATION'
+  | 'BULLISH_BUYING_POWER'
+  | 'BEARISH_LIQUIDITY_DRAIN'
+  | 'NEUTRAL_REPOSITION';
+
+export type WhaleTransferSeverity = 'CRITICAL' | 'HIGH' | 'ELEVATED' | 'INFO';
+
+export type WalletEntityKind = 'EXCHANGE' | 'TREASURY' | 'MARKET_MAKER' | 'CUSTODY' | 'WHALE_WALLET';
+
+export interface OnChainWhaleTransfer {
+  id: string;
+  txHash: string;
+  chain: WhaleTransferChain;
+  asset: string;
+  tradingSymbol: string;
+  amountAsset: number;
+  amountUsd: number;
+  priceUsd: number;
+  direction: WhaleTransferDirection;
+  impact: WhaleTransferImpact;
+  severity: WhaleTransferSeverity;
+  fromAddress: string;
+  fromLabel: string;
+  fromKind: WalletEntityKind;
+  fromVenue: string | null;
+  toAddress: string;
+  toLabel: string;
+  toKind: WalletEntityKind;
+  toVenue: string | null;
+  confirmations: number;
+  blockNumber: number | null;
+  timestampMs: number;
+  source: 'MEMPOOL_SPACE' | 'ETHEREUM_RPC';
+  explorerUrl: string;
+  heuristicNote: string | null;
+}
+
+export interface SmartWhaleTransferAlert {
+  id: string;
+  transferId: string;
+  txHash: string;
+  asset: string;
+  tradingSymbol: string;
+  chain: WhaleTransferChain;
+  direction: WhaleTransferDirection;
+  impact: WhaleTransferImpact;
+  severity: WhaleTransferSeverity;
+  amountAsset: number;
+  amountUsd: number;
+  venue: string | null;
+  headline: string;
+  rationale: string;
+  timestampMs: number;
+  explorerUrl: string;
+}
+
+export interface WhaleTransferFlowBucket {
+  bucketStartMs: number;
+  label: string;
+  bullishFlowUsd: number;
+  bearishFlowUsd: number;
+  neutralMoveUsd: number;
+  netPressureUsd: number;
+  txCount: number;
+}
+
+export interface WhaleTransferFeedSummary {
+  cryptoDepositUsd: number;
+  cryptoWithdrawalUsd: number;
+  stablecoinInflowUsd: number;
+  stablecoinOutflowUsd: number;
+  walletToWalletUsd: number;
+  netSmartPressureUsd: number;
+  depositCount: number;
+  withdrawalCount: number;
+  cryptoDepositCount?: number;
+  cryptoWithdrawalCount?: number;
+  stablecoinInflowCount?: number;
+  stablecoinOutflowCount?: number;
+  totalTrackedCount: number;
+  criticalAlertsCount: number;
+  venueNetFlows: Array<{
+    venue: string;
+    cryptoDepositUsd: number;
+    cryptoWithdrawalUsd: number;
+    stablecoinInflowUsd: number;
+    netSignalScore: number;
+    txCount: number;
+  }>;
+  buckets: WhaleTransferFlowBucket[];
+}
+
+export interface WhaleTransferFeedSnapshot {
+  transfers: OnChainWhaleTransfer[];
+  alerts: SmartWhaleTransferAlert[];
+  summary: WhaleTransferFeedSummary;
+  chainStatus: {
+    btc: 'LIVE' | 'DEGRADED' | 'SYNCING';
+    eth: 'LIVE' | 'DEGRADED' | 'SYNCING';
+    btcLatestBlock: number | null;
+    ethLatestBlock: number | null;
+    lastPollMs: number;
+    lastError: string | null;
+  };
+  updatedAtUtc: string;
+}
+
 export interface QuantIntelligenceSnapshot {
   hurst: HurstRegimeResult;
   microstructure: MicrostructureIntel;
@@ -1048,6 +1390,8 @@ export interface QuantIntelligenceSnapshot {
   quantV2?: QuantAlgorithmsV2Snapshot;
   conformal?: ConformalCalibrationResult;
   crossExchangeRadar?: CrossExchangeBasisRadar;
+  spotOiDivergence?: SpotOiFundingDivergenceSnapshot;
+  whaleFlow?: WhaleCapitalFlowSnapshot;
   compositeEdgeScore: number; // 0 - 100
   computedAtUtc: string;
 }
@@ -1175,6 +1519,60 @@ export interface AutoExecutionEngineStatus {
   workerHeartbeatUtc?: string | null;
   lastSchedulerError?: string | null;
   isServerlessRuntime?: boolean;
+  strategyPruning?: StrategyPruningReport;
+}
+
+export type StrategySurvivalStatus =
+  | 'ELITE_ALPHA'
+  | 'ACTIVE'
+  | 'THROTTLED'
+  | 'PRUNED_LOSING'
+  | 'INSUFFICIENT_SAMPLE';
+
+export interface StrategyHealthRecord {
+  strategyGroupId: string;
+  strategyLabel: string;
+  tradesCount: number;
+  winCount: number;
+  lossCount: number;
+  winRatePct: number;
+  profitFactor: number;
+  expectancyR: number;
+  expectancyUsd: number;
+  netPnlUsd: number;
+  consecutiveLosses: number;
+  status: StrategySurvivalStatus;
+  kellyScaleMultiplier: number; // 0 (pruned) to 1.35 (elite)
+  pruneReason: string | null;
+}
+
+export interface SymbolPerformanceRecord {
+  symbol: string;
+  tradesCount: number;
+  winRatePct: number;
+  profitFactor: number;
+  expectancyR: number;
+  netPnlUsd: number;
+  consecutiveLosses: number;
+  status: StrategySurvivalStatus;
+  pruneReason: string | null;
+}
+
+export interface StrategyPruningReport {
+  totalClosedTrades: number;
+  overallWinRatePct: number | null;
+  overallProfitFactor: number | null;
+  overallExpectancyR: number | null;
+  overallNetPnlUsd: number;
+  consecutivePortfolioLosses: number;
+  eliteStrategyIds: string[];
+  throttledStrategyIds: string[];
+  prunedStrategyIds: string[];
+  prunedSymbols: string[];
+  strategies: StrategyHealthRecord[];
+  symbols: SymbolPerformanceRecord[];
+  summaryText: string;
+  computedAtUtc: string;
 }
 
 export type RegimeMemoryOutcomeStatus = 'ANALYZED' | 'OPEN' | 'WIN' | 'LOSS' | 'EXPIRED';

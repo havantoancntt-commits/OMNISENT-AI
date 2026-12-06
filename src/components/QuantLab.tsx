@@ -599,6 +599,12 @@ export const QuantLab: React.FC<QuantLabProps> = ({
               </div>
             </div>
 
+            {optimization.allOosLosingWarning && (
+              <div className="mt-3 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+                {t('quant.wfoAllLosingWarn')}
+              </div>
+            )}
+
             <div className="mt-3 overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead>
@@ -622,7 +628,16 @@ export const QuantLab: React.FC<QuantLabProps> = ({
                         {cand.strategyLabel}{' '}
                         <span className="font-mono text-[11px] text-slate-400">
                           ({cand.stopLossAtrMult}/{cand.takeProfitAtrMult}x{cand.useTrailingProfitLock ? ' Trail' : ''})
-                        </span>
+                        </span>{' '}
+                        {cand.oosSurvivalStatus === 'ELITE_OOS' ? (
+                          <span className="font-mono text-[10px] font-bold text-emerald-400">
+                            {t('quant.bmStatusElite')}
+                          </span>
+                        ) : cand.oosSurvivalStatus === 'PRUNED_LOSING_OOS' ? (
+                          <span className="font-mono text-[10px] font-bold text-rose-400">
+                            {t('quant.bmStatusPruned')}
+                          </span>
+                        ) : null}
                       </td>
                       <td className="py-1.5 pr-3 text-right text-slate-300">
                         {cand.inSampleWinRatePct.toFixed(1)}%
@@ -679,7 +694,10 @@ export const QuantLab: React.FC<QuantLabProps> = ({
                   })}
                 </h3>
               </div>
-              <span className="text-[11px] text-slate-400">
+              <span className="font-mono text-[11px] tabular-nums text-slate-400">
+                {typeof benchmark.viableCount === 'number' && typeof benchmark.prunedCount === 'number'
+                  ? `${t('quant.bmViableMeta', { viable: benchmark.viableCount, pruned: benchmark.prunedCount })} · `
+                  : ''}
                 {t('quant.bmHint')}
               </span>
             </div>
@@ -724,12 +742,26 @@ export const QuantLab: React.FC<QuantLabProps> = ({
                           >
                             <span
                               className={`font-medium ${
-                                isSelected ? 'text-cyan-300' : 'text-slate-100'
+                                entry.survivalStatus === 'PRUNED_LOSING'
+                                  ? 'text-slate-400 line-through decoration-rose-500/50'
+                                  : isSelected
+                                    ? 'text-cyan-300'
+                                    : 'text-slate-100'
                               }`}
                             >
                               {entry.strategyLabel}
                             </span>
-                            {entry.isHighestWinRate && (
+                            {entry.survivalStatus === 'ELITE' && (
+                              <span className="font-mono text-[10px] font-bold text-emerald-400">
+                                {t('quant.bmStatusElite')}
+                              </span>
+                            )}
+                            {entry.survivalStatus === 'PRUNED_LOSING' && (
+                              <span className="font-mono text-[10px] font-bold text-rose-400">
+                                {t('quant.bmStatusPruned')}
+                              </span>
+                            )}
+                            {entry.isHighestWinRate && entry.survivalStatus !== 'PRUNED_LOSING' && (
                               <span className="font-mono text-[10px] font-bold text-emerald-400">
                                 {t('quant.bmTopWin')}
                               </span>
@@ -775,6 +807,7 @@ export const QuantLab: React.FC<QuantLabProps> = ({
         <EquityChart
           points={result?.equityCurve ?? []}
           initialCapital={result?.config.initialCapitalUsd ?? initialCapitalUsd}
+          monteCarlo={result?.monteCarlo ?? null}
         />
 
         {result && (

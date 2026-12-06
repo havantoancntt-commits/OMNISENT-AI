@@ -1419,7 +1419,7 @@ export function closePositionAtomically(params: {
         severity: params.auditSeverity ?? 'INFO',
         actor: params.actor,
         action: params.auditAction,
-        details: `Đóng vị thế ${pos.symbol} ${pos.side} @ $${closePrice} (${params.closeReason}), PnL ròng $${realizedNetUsd.toFixed(2)} (${rMultiple >= 0 ? '+' : ''}${rMultiple}R).`,
+        details: `Đóng vị thế ${pos.symbol} ${pos.side} @ $${closePrice} (${params.closeReason}), PnL ròng $${realizedNetUsd.toFixed(2)} (${rMultiple >= 0 ? '+' : ''}${rMultiple}R) · Chiến lược=${pos.strategyName}`,
       });
 
       let regimeOutcome: NonNullable<Parameters<typeof syncClosePositionTxInPg>[1]>['regimeOutcome'];
@@ -1625,6 +1625,20 @@ export function getOrderByIdempotencyKeys(keys: string[]): OrderRecord | null {
     riskDecision: r.risk_decision as OrderRecord['riskDecision'],
     createdAtUtc: r.created_at_utc,
   };
+}
+
+export function releaseRejectedIdempotencyKey(key: string): void {
+  const clean = String(key || '').trim();
+  if (!clean) return;
+  const rows = db
+    .prepare("SELECT id FROM orders WHERE idempotency_key = ? AND status = 'REJECTED'")
+    .all(clean) as Array<{ id: string }>;
+  for (const row of rows) {
+    db.prepare('UPDATE orders SET idempotency_key = ? WHERE id = ?').run(
+      `${clean}::REJ-${row.id.slice(-6)}`,
+      row.id,
+    );
+  }
 }
 
 export function saveSignal(signal: TradingSignal): void {
@@ -1880,14 +1894,21 @@ export function getClosedTradeOutcomes(
   pnlUsd: number;
   rMultiple: number;
   closedAtUtc: string;
+  strategyName?: string;
 }> {
   let minRowId = 0;
+  let resetTsUtc = '';
   if (currentEpochOnly) {
     const resetRow = db
-      .prepare("SELECT MAX(rowid) as r FROM audit_logs WHERE action = 'SESSION_RESET'")
-      .get() as { r?: number | null } | undefined;
+      .prepare(
+        "SELECT MAX(rowid) as r, MAX(timestamp_utc) as ts FROM audit_logs WHERE action = 'SESSION_RESET'",
+      )
+      .get() as { r?: number | null; ts?: string | null } | undefined;
     if (resetRow?.r && Number.isFinite(resetRow.r)) {
       minRowId = Number(resetRow.r);
+    }
+    if (resetRow?.ts) {
+      resetTsUtc = String(resetRow.ts);
     }
   }
   const rows = db
@@ -1898,11 +1919,33 @@ export function getClosedTradeOutcomes(
     )
     .all(minRowId, limit) as Array<{ details: string; timestamp_utc: string }>;
 
+  const closeOrderRows = db
+    .prepare(
+      `SELECT symbol, strategy_name, created_at_utc FROM orders
+       WHERE idempotency_key LIKE 'CLOSE-%' AND created_at_utc >= ?
+       ORDER BY created_at_utc DESC LIMIT ?`,
+    )
+    .all(resetTsUtc, Math.max(limit * 2, 120)) as Array<{
+    symbol: string;
+    strategy_name: string;
+    created_at_utc: string;
+  }>;
+  const orderStrategyByTsSym = new Map<string, string>();
+  for (const ord of closeOrderRows) {
+    const cleaned = String(ord.strategy_name || '')
+      .replace(/\s*\[(MANUAL_CLOSE|STOP_LOSS|TAKE_PROFIT|TRAILING_PROFIT)\]\s*/gi, '')
+      .trim();
+    if (cleaned) {
+      orderStrategyByTsSym.set(`${ord.symbol.toUpperCase()}|${ord.created_at_utc}`, cleaned);
+    }
+  }
+
   const outcomes: Array<{
     symbol: string;
     pnlUsd: number;
     rMultiple: number;
     closedAtUtc: string;
+    strategyName?: string;
   }> = [];
 
   for (const r of rows) {
@@ -1912,12 +1955,18 @@ export function getClosedTradeOutcomes(
     if (!m) continue;
     const pnlUsd = Number(m[2]);
     const rMultiple = Number(m[3]);
+    const stratMatch = r.details.match(/Chiến lược=(.+?)\.?\s*$/);
+    const strategyName =
+      stratMatch?.[1]?.trim() ||
+      orderStrategyByTsSym.get(`${m[1].toUpperCase()}|${r.timestamp_utc}`) ||
+      undefined;
     if (Number.isFinite(pnlUsd)) {
       outcomes.push({
         symbol: m[1],
         pnlUsd,
         rMultiple: Number.isFinite(rMultiple) ? rMultiple : 0,
         closedAtUtc: r.timestamp_utc,
+        ...(strategyName ? { strategyName } : {}),
       });
     }
   }

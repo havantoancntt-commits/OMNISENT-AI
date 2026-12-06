@@ -1,6 +1,8 @@
+import { classifyBacktestSurvival } from './strategyPruner.ts';
 import type { MarketDirectoryEntry } from './symbolSearch.ts';
 import type {
   BacktestResult,
+  BacktestStrategyId,
   FullMarketOpportunity,
   MarketBreadthStats,
   MarketTicker,
@@ -10,6 +12,7 @@ import type {
   ScannerSetupArchetype,
   ScannerStrategyFocus,
   SignalQualityTier,
+  StrategySurvivalStatus,
   TradingSignal,
 } from './types.ts';
 
@@ -474,16 +477,28 @@ export function buildDeepVerifiedOpportunity(params: {
   signal: TradingSignal;
   backtest: BacktestResult | null;
   liveTicker?: MarketTicker | null;
+  winningStrategyId?: BacktestStrategyId;
+  winningStrategyLabel?: string;
+  strategyHealthStatus?: StrategySurvivalStatus;
 }): FullMarketOpportunity {
   const { stage1, signal, backtest, liveTicker } = params;
   const htfAlignment = signal.htfAlignment ?? 'NEUTRAL';
   const confluenceScore = signal.quantAlpha?.confluenceScore ?? signal.quantScore;
   const expectedValueR = signal.expectedValueR ?? 0;
+  const alphaTelemetry = signal.quantAlpha?.alphaTelemetry;
+  const resolvedWinningStrategyId =
+    params.winningStrategyId ?? signal.bestEmpiricalStrategyId ?? backtest?.config?.strategyId;
+  const resolvedWinningStrategyLabel =
+    params.winningStrategyLabel ?? signal.bestEmpiricalStrategyLabel;
 
   const btTrades = backtest?.totalTrades ?? 0;
   const btWin = btTrades > 0 && backtest ? backtest.winRatePct : null;
   const btPf = btTrades > 0 && backtest ? backtest.profitFactor : null;
   const btRet = btTrades > 0 && backtest ? backtest.totalReturnPct : null;
+  const btExpectancyUsd = btTrades > 0 && backtest ? backtest.expectancyUsd : null;
+  const btSurvival = backtest ? classifyBacktestSurvival(backtest).survivalStatus : undefined;
+  const resolvedStrategyHealthStatus =
+    params.strategyHealthStatus ?? signal.strategyHealthStatus;
 
   const isApproved = signal.state === 'APPROVED' && signal.direction !== 'NO_TRADE';
   const hasActionableDir = signal.direction !== 'NO_TRADE';
@@ -492,20 +507,73 @@ export function buildDeepVerifiedOpportunity(params: {
 
   const modelWinPct = signal.quantIntel
     ? Number((signal.quantIntel.kelly.winProbabilityUsed * 100).toFixed(1))
-    : null;
+    : alphaTelemetry
+      ? alphaTelemetry.bayesianWinProbPct
+      : null;
 
   // Calibrated win-rate edge from both empirical backtest & quant Kelly win probability
   const btCredibility = btTrades >= 3 ? Math.min(1, btTrades / 6) : btTrades > 0 ? 0.35 : 0;
   const cappedPf = btPf !== null ? Math.min(btPf, 3.5) : 0;
+  const btSurvivalAdj =
+    btSurvival === 'ELITE' ? 24 : btSurvival === 'PRUNED_LOSING' ? -180 : 0;
   const btBonus =
     btTrades > 0 && btWin !== null && btPf !== null
       ? btCredibility *
-        ((btWin - 48) * 0.75 + cappedPf * 9.5 + Math.max(-10, Math.min(20, btRet ?? 0)))
+          ((btWin - 48) * 0.75 + cappedPf * 9.5 + Math.max(-10, Math.min(20, btRet ?? 0))) +
+        btSurvivalAdj
       : 0;
   const winProbBonus =
     modelWinPct !== null
       ? (modelWinPct - 50) * 2.1 + (modelWinPct >= 58 ? 14 : modelWinPct < 45 ? -18 : 0)
       : 0;
+
+  const divAligned =
+    (signal.direction === 'LONG' && alphaTelemetry?.divergenceSignal === 'BULLISH_DIV') ||
+    (signal.direction === 'SHORT' && alphaTelemetry?.divergenceSignal === 'BEARISH_DIV');
+  const sweepAligned =
+    (signal.direction === 'LONG' && alphaTelemetry?.sweepSignal === 'LOW_SWEEP_RECLAIM') ||
+    (signal.direction === 'SHORT' && alphaTelemetry?.sweepSignal === 'HIGH_SWEEP_RECLAIM');
+  const spotOi = signal.quantIntel?.spotOiDivergence;
+  const spotOiAligned =
+    spotOi &&
+    ((signal.direction === 'LONG' &&
+      (spotOi.regime === 'ORGANIC_SPOT_BREAKOUT' ||
+        spotOi.regime === 'SHORT_SQUEEZE_FUEL' ||
+        spotOi.regime === 'SPOT_ABSORPTION')) ||
+      (signal.direction === 'SHORT' && spotOi.regime === 'ORGANIC_SPOT_SELLOFF'));
+  const spotOiTrapPenalty =
+    spotOi?.regime === 'LEVERAGED_PUMP_TRAP' && signal.direction === 'LONG'
+      ? -28
+      : spotOi?.regime === 'LONG_LIQUIDATION_FLUSH' && signal.direction === 'SHORT'
+        ? -22
+        : 0;
+  const whale = signal.quantIntel?.whaleFlow;
+  const whaleAlignedBonus =
+    whale &&
+    ((signal.direction === 'LONG' &&
+      (whale.phase === 'EARLY_IGNITION_PUMP' || whale.phase === 'SHARK_ACCUMULATION')) ||
+      (signal.direction === 'SHORT' &&
+        (whale.phase === 'COORDINATED_DUMP' || whale.phase === 'WHALE_DISTRIBUTION')))
+      ? 18
+      : 0;
+  const whaleTrapPenalty =
+    whale &&
+    signal.direction === 'LONG' &&
+    (whale.phase === 'SPOOF_PUMP_TRAP' ||
+      whale.phase === 'COORDINATED_DUMP' ||
+      whale.phase === 'WHALE_DISTRIBUTION')
+      ? -32
+      : whale && signal.direction === 'SHORT' && whale.phase === 'STOP_HUNT_FLUSH'
+        ? -22
+        : 0;
+  const v6MicroBonus =
+    (divAligned ? 14 : 0) +
+    (sweepAligned ? 12 : 0) +
+    (alphaTelemetry?.squeezeState === 'SQUEEZE_FIRING' ? 10 : 0) +
+    (spotOiAligned ? 16 : 0) +
+    spotOiTrapPenalty +
+    whaleAlignedBonus +
+    whaleTrapPenalty;
 
   const compositeAlphaScore = Number(
     (
@@ -516,7 +584,8 @@ export function buildDeepVerifiedOpportunity(params: {
       stage1.preScreenScore * 0.5 +
       htfPts +
       winProbBonus +
-      btBonus
+      btBonus +
+      v6MicroBonus
     ).toFixed(1),
   );
 
@@ -565,6 +634,24 @@ export function buildDeepVerifiedOpportunity(params: {
     backtestProfitFactor: btPf,
     backtestReturnPct: btRet,
     backtestTradesCount: btTrades,
+    backtestExpectancyUsd: btExpectancyUsd,
+    backtestSurvivalStatus: btSurvival,
+    strategyHealthStatus: resolvedStrategyHealthStatus,
+    winningStrategyId: resolvedWinningStrategyId,
+    winningStrategyLabel: resolvedWinningStrategyLabel,
+    divergenceSignal: alphaTelemetry?.divergenceSignal,
+    sweepSignal: alphaTelemetry?.sweepSignal,
+    squeezeState: alphaTelemetry?.squeezeState,
+    hurstExponent: alphaTelemetry?.hurstExponent,
+    spotOiRegime: spotOi?.regime,
+    spotOiAuthenticityScore: spotOi?.authenticityScore ?? null,
+    spotVsPerpLeadPct: spotOi?.spotVsPerpLeadPct ?? null,
+    oiChangePct: spotOi?.oiChangePct ?? null,
+    whaleFlowPhase: whale?.phase,
+    smartMoneyScore: whale?.smartMoneyScore ?? null,
+    manipulationRiskScore: whale?.manipulationRiskScore ?? null,
+    whaleNetFlowUsd: whale?.whaleNetFlowUsd ?? null,
+    takerBuyPct: whale?.takerBuyPct ?? null,
     compositeAlphaScore,
     reasoningSummary: signal.reasoningSummary,
   };

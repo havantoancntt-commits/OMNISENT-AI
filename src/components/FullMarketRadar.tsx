@@ -628,6 +628,53 @@ export const FullMarketRadar: React.FC<FullMarketRadarProps> = ({
                               ? `${opp.expectedValueR >= 0 ? '+' : ''}${opp.expectedValueR.toFixed(2)}R · R:R ${opp.riskReward}`
                               : t('radar.row.waitDeep')}
                           </div>
+                          {(opp.divergenceSignal && opp.divergenceSignal !== 'NONE') ||
+                          (opp.sweepSignal && opp.sweepSignal !== 'NONE') ||
+                          (opp.spotOiRegime &&
+                            opp.spotOiRegime !== 'BALANCED' &&
+                            opp.spotOiRegime !== 'INSUFFICIENT_DATA') ||
+                          (opp.whaleFlowPhase &&
+                            opp.whaleFlowPhase !== 'BALANCED_FLOW' &&
+                            opp.whaleFlowPhase !== 'INSUFFICIENT_DATA') ? (
+                            <div
+                              className={`text-[10px] ${
+                                opp.spotOiRegime === 'LEVERAGED_PUMP_TRAP' ||
+                                opp.whaleFlowPhase === 'SPOOF_PUMP_TRAP' ||
+                                opp.whaleFlowPhase === 'COORDINATED_DUMP'
+                                  ? 'text-rose-300'
+                                  : opp.whaleFlowPhase === 'EARLY_IGNITION_PUMP' ||
+                                      opp.whaleFlowPhase === 'SHARK_ACCUMULATION'
+                                    ? 'text-emerald-300'
+                                    : 'text-cyan-300/90'
+                              }`}
+                            >
+                              {[
+                                opp.whaleFlowPhase &&
+                                opp.whaleFlowPhase !== 'BALANCED_FLOW' &&
+                                opp.whaleFlowPhase !== 'INSUFFICIENT_DATA'
+                                  ? `${t(`whaleFlow.phase.${opp.whaleFlowPhase}`)} (${opp.smartMoneyScore ?? '--'}/${opp.manipulationRiskScore ?? '--'})`
+                                  : null,
+                                opp.spotOiRegime &&
+                                opp.spotOiRegime !== 'BALANCED' &&
+                                opp.spotOiRegime !== 'INSUFFICIENT_DATA'
+                                  ? `${t(`spotOi.regime.${opp.spotOiRegime}`)}${
+                                      opp.spotOiAuthenticityScore !== null &&
+                                      opp.spotOiAuthenticityScore !== undefined
+                                        ? ` (${opp.spotOiAuthenticityScore})`
+                                        : ''
+                                    }`
+                                  : null,
+                                opp.divergenceSignal && opp.divergenceSignal !== 'NONE'
+                                  ? opp.divergenceSignal.replace('_', ' ')
+                                  : null,
+                                opp.sweepSignal && opp.sweepSignal !== 'NONE'
+                                  ? opp.sweepSignal.replace('_RECLAIM', '').replace('_', ' ')
+                                  : null,
+                              ]
+                                .filter(Boolean)
+                                .join(' · ')}
+                            </div>
+                          ) : null}
                         </td>
 
                         <td className="py-2.5 pr-3 text-right">
@@ -651,6 +698,20 @@ export const FullMarketRadar: React.FC<FullMarketRadarProps> = ({
                                 {(opp.backtestReturnPct ?? 0) >= 0 ? '+' : ''}
                                 {(opp.backtestReturnPct ?? 0).toFixed(2)}%
                               </div>
+                              {(opp.winningStrategyLabel || opp.backtestSurvivalStatus) && (
+                                <div className="text-[10px] text-slate-400">
+                                  {opp.winningStrategyLabel}
+                                  {opp.backtestSurvivalStatus === 'ELITE' ? (
+                                    <span className="ml-1 font-bold text-emerald-400">
+                                      {t('radar.btStatusElite')}
+                                    </span>
+                                  ) : opp.backtestSurvivalStatus === 'PRUNED_LOSING' ? (
+                                    <span className="ml-1 font-bold text-rose-400">
+                                      {t('radar.btStatusPruned')}
+                                    </span>
+                                  ) : null}
+                                </div>
+                              )}
                             </>
                           ) : (
                             <span className="text-slate-500">--</span>

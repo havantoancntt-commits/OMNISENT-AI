@@ -119,9 +119,13 @@ export function computePositionTelemetry(
   const rewardUsd = Number((rewardPerUnit * pos.quantity).toFixed(2));
   const plannedRR = riskPerUnit > 0 ? Number((rewardPerUnit / riskPerUnit).toFixed(2)) : 0;
 
+  const initialSl = pos.initialStopLoss ?? sl;
+  const initialRiskPerUnit = Math.abs(entry - initialSl);
+  const rDenominator = initialRiskPerUnit > 1e-12 ? initialRiskPerUnit : riskPerUnit;
+
   const priceMove = pos.side === 'LONG' ? mark - entry : entry - mark;
   const rMultiple =
-    riskPerUnit > 1e-12 ? Number((priceMove / riskPerUnit).toFixed(2)) : 0;
+    rDenominator > 1e-12 ? Number((priceMove / rDenominator).toFixed(2)) : 0;
 
   const slDistancePct =
     mark > 0

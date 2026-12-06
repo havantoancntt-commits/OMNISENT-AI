@@ -2,8 +2,10 @@ import {
   buildConfluenceSeries,
   evaluateInstitutionalStrategyAtBar,
   STRATEGY_CATALOG,
+  type ConfluencePrecomputedSeries,
 } from './adaptiveConfluence.ts';
 import { calculateATR } from './indicators.ts';
+import { classifyBacktestSurvival, filterViableBacktestEntries } from './strategyPruner.ts';
 import { getSmartPriceDecimals } from './symbolSearch.ts';
 import type {
   BacktestConfig,
@@ -56,13 +58,14 @@ export function runBacktest(
   candles: Candle[],
   config: BacktestConfig,
   dataSourceLabel: string,
+  precomputed?: { atr14: number[]; series: ConfluencePrecomputedSeries },
 ): BacktestResult {
   if (candles.length < 40) {
     throw new Error('Cần tối thiểu 40 cây nến OHLCV để chạy kiểm thử chiến lược.');
   }
 
-  const atr14 = calculateATR(candles, 14);
-  const confluenceSeries = buildConfluenceSeries(candles);
+  const atr14 = precomputed?.atr14 ?? calculateATR(candles, 14);
+  const confluenceSeries = precomputed?.series ?? buildConfluenceSeries(candles);
 
   const feeRate = Math.max(0, config.feeRateBps) / 10_000;
   const slippageRate = Math.max(0, config.slippageBps) / 10_000;
@@ -434,30 +437,55 @@ export function benchmarkAllStrategies(
   baseConfig: Omit<BacktestConfig, 'strategyId'>,
   dataSourceLabel: string,
 ): StrategyBenchmarkResult {
+  if (candles.length < 40) {
+    throw new Error('Cần tối thiểu 40 cây nến OHLCV để chạy kiểm thử chiến lược.');
+  }
+  const sharedPrecomputed = {
+    atr14: calculateATR(candles, 14),
+    series: buildConfluenceSeries(candles),
+  };
+
   const rawEntries = STRATEGY_CATALOG.map((meta) => {
     const result = runBacktest(
       candles,
       { ...baseConfig, strategyId: meta.id },
       dataSourceLabel,
+      sharedPrecomputed,
     );
+    const survival = classifyBacktestSurvival(result);
     const sampleCredibility = result.totalTrades >= 3 ? 1 : result.totalTrades > 0 ? 0.65 : 0;
+    const survivalBonus =
+      survival.survivalStatus === 'ELITE'
+        ? 14
+        : survival.survivalStatus === 'PRUNED_LOSING'
+          ? -35
+          : 0;
     const rawScore =
       result.winRatePct * 0.45 +
       Math.min(result.profitFactor, 4) * 12 +
       Math.max(-5, Math.min(result.sharpeRatio, 4)) * 5 -
-      result.maxDrawdownPct * 0.7;
+      result.maxDrawdownPct * 0.7 +
+      survivalBonus;
     const compositeScore = Number((rawScore * sampleCredibility).toFixed(2));
     return {
       strategyId: meta.id,
       strategyLabel: meta.label,
       compositeScore,
+      survivalStatus: survival.survivalStatus,
+      pruneReason: survival.pruneReason,
+      expectancyR: survival.expectancyR,
+      calmarRatio: survival.calmarRatio,
       result,
     };
   });
 
-  // Identify empirical highest win rate among strategies with >= 1 trade
+  // Identify empirical highest win rate among surviving viable strategies (fallback to all traded if none viable)
+  const tradedViable = rawEntries.filter(
+    (e) => e.result.totalTrades > 0 && e.survivalStatus !== 'PRUNED_LOSING',
+  );
   const traded = rawEntries.filter((e) => e.result.totalTrades > 0);
-  const winSorted = [...(traded.length > 0 ? traded : rawEntries)].sort((a, b) => {
+  const winPool = tradedViable.length > 0 ? tradedViable : traded.length > 0 ? traded : rawEntries;
+  const winSorted = [...winPool].sort((a, b) => {
     if (b.result.winRatePct !== a.result.winRatePct) {
       return b.result.winRatePct - a.result.winRatePct;
     }
@@ -467,11 +495,19 @@ export function benchmarkAllStrategies(
     return b.result.netProfitUsd - a.result.netProfitUsd;
   });
   const bestWinRateStrategyId: BacktestStrategyId =
-    winSorted[0]?.strategyId ?? 'ADAPTIVE_CONFLUENCE_ALPHA';
+    winSorted[0]?.strategyId ?? 'INSTITUTIONAL_ALPHA_ENSEMBLE';
 
+  const survivalOrder = { ELITE: 2, VIABLE: 1, PRUNED_LOSING: 0 } as const;
   const ranked = [...rawEntries].sort((a, b) => {
+    const survDiff =
+      survivalOrder[b.survivalStatus] - survivalOrder[a.survivalStatus];
+    if (survDiff !== 0) return survDiff;
     if (b.compositeScore !== a.compositeScore) return b.compositeScore - a.compositeScore;
-    return b.result.winRatePct - a.result.winRatePct;
+    if (b.result.winRatePct !== a.result.winRatePct) return b.result.winRatePct - a.result.winRatePct;
+    // Prefer regime-adaptive ensemble on exact ties
+    if (a.strategyId === 'INSTITUTIONAL_ALPHA_ENSEMBLE') return -1;
+    if (b.strategyId === 'INSTITUTIONAL_ALPHA_ENSEMBLE') return 1;
+    return 0;
   });
 
   const entries: StrategyBenchmarkEntry[] = ranked.map((item, idx) => ({
@@ -480,8 +516,14 @@ export function benchmarkAllStrategies(
     strategyLabel: item.strategyLabel,
     compositeScore: item.compositeScore,
     isHighestWinRate: item.strategyId === bestWinRateStrategyId && item.result.totalTrades > 0,
+    survivalStatus: item.survivalStatus,
+    pruneReason: item.pruneReason,
+    expectancyR: item.expectancyR,
+    calmarRatio: item.calmarRatio,
     result: item.result,
   }));
+
+  const survivalSummary = filterViableBacktestEntries(entries);
 
   return {
     symbol: baseConfig.symbol,
@@ -490,8 +532,60 @@ export function benchmarkAllStrategies(
     dataSourceLabel,
     candleCount: candles.length,
     bestWinRateStrategyId,
-    bestCompositeStrategyId: entries[0]?.strategyId ?? 'ADAPTIVE_CONFLUENCE_ALPHA',
+    bestCompositeStrategyId: entries[0]?.strategyId ?? 'INSTITUTIONAL_ALPHA_ENSEMBLE',
+    viableCount: survivalSummary.viableEntries.length,
+    prunedCount: survivalSummary.prunedEntries.length,
+    allLosingRegime: survivalSummary.allLosingRegime,
     entries,
+  };
+}
+
+/**
+ * Fast empirical strategy selector across all 4 causal strategies on identical OHLCV history.
+ * Automatically excludes losing strategies (`PRUNED_LOSING`) and flags pairs where all strategies lose.
+ */
+export function selectEmpiricalWinningBacktest(
+  candles: Candle[],
+  baseConfig: Omit<BacktestConfig, 'strategyId'>,
+  dataSourceLabel: string,
+): {
+  benchmark: StrategyBenchmarkResult;
+  bestResult: BacktestResult;
+  bestWinRateResult: BacktestResult;
+  bestStrategyId: BacktestStrategyId;
+  bestStrategyLabel: string;
+  allLosingRegime: boolean;
+  bestSurvivalStatus: 'ELITE' | 'VIABLE' | 'PRUNED_LOSING';
+} {
+  const fastConfig: Omit<BacktestConfig, 'strategyId'> = {
+    ...baseConfig,
+    monteCarloRuns: Math.min(20, Math.max(10, baseConfig.monteCarloRuns || 15)),
+  };
+  const benchmark = benchmarkAllStrategies(candles, fastConfig, dataSourceLabel);
+  const viablePool = benchmark.entries.filter((e) => e.survivalStatus !== 'PRUNED_LOSING');
+  const pool = viablePool.length > 0 ? viablePool : benchmark.entries;
+  const topComposite = pool[0] ?? benchmark.entries[0];
+  const topWin =
+    pool.find((e) => e.strategyId === benchmark.bestWinRateStrategyId) ?? topComposite;
+  // Prefer highest win-rate viable winner if its composite score is within 4 points and PF >= 1.1
+  const chosen =
+    topWin &&
+    topComposite &&
+    topWin.result.totalTrades >= 2 &&
+    topWin.compositeScore >= topComposite.compositeScore - 4 &&
+    topWin.result.profitFactor >= 1.1
+      ? topWin
+      : topComposite;
+
+  return {
+    benchmark,
+    bestResult: chosen.result,
+    bestWinRateResult: topWin.result,
+    bestStrategyId: chosen.strategyId,
+    bestStrategyLabel:
+      STRATEGY_CATALOG.find((s) => s.id === chosen.strategyId)?.shortLabel ?? chosen.strategyLabel,
+    allLosingRegime: Boolean(benchmark.allLosingRegime),
+    bestSurvivalStatus: chosen.survivalStatus ?? 'VIABLE',
   };
 }
 
@@ -515,17 +609,19 @@ function scoreWalkForwardPerformance(res: BacktestResult, initialCapitalUsd: num
 }
 
 function getOosQualityTier(c: OptimizationCandidateSummary): number {
-  if (c.outOfSampleTrades <= 0) return 0;
+  if (c.oosSurvivalStatus === 'PRUNED_LOSING_OOS') return 0;
+  if (c.outOfSampleTrades <= 0) return 2;
   if (
-    c.outOfSampleTrades >= 3 &&
-    c.outOfSampleNetProfitUsd > 0 &&
-    c.outOfSampleProfitFactor >= 1.05 &&
-    c.outOfSampleWinRatePct >= 52
+    c.oosSurvivalStatus === 'ELITE_OOS' ||
+    (c.outOfSampleTrades >= 3 &&
+      c.outOfSampleNetProfitUsd > 0 &&
+      c.outOfSampleProfitFactor >= 1.05 &&
+      c.outOfSampleWinRatePct >= 52)
   ) {
-    return 4;
+    return 5;
   }
-  if (c.outOfSampleNetProfitUsd > 0 && c.outOfSampleWinRatePct >= 50) return 3;
-  if (c.outOfSampleNetProfitUsd > 0) return 2;
+  if (c.outOfSampleNetProfitUsd > 0 && c.outOfSampleWinRatePct >= 50) return 4;
+  if (c.outOfSampleNetProfitUsd > 0) return 3;
   return 1;
 }
 
@@ -570,6 +666,18 @@ export function optimizeStrategyWalkForward(
     monteCarloRuns: Math.min(40, Math.max(20, baseConfig.monteCarloRuns || 40)),
   };
 
+  // Strictly separate In-Sample vs Out-of-Sample precomputed indicator series (zero future bar leakage)
+  const inPrecomputed = {
+    atr14: calculateATR(inSampleCandles, 14),
+    series: buildConfluenceSeries(inSampleCandles),
+  };
+  const oosPrecomputed = canSplitOos
+    ? {
+        atr14: calculateATR(outOfSampleCandles, 14),
+        series: buildConfluenceSeries(outOfSampleCandles),
+      }
+    : inPrecomputed;
+
   for (const strat of STRATEGY_CATALOG) {
     for (const grid of atrPairs) {
       const cfg: BacktestConfig = {
@@ -579,9 +687,19 @@ export function optimizeStrategyWalkForward(
         takeProfitAtrMult: grid.tp,
         useTrailingProfitLock: grid.trail,
       };
-      const inRes = runBacktest(inSampleCandles, cfg, `${dataSourceLabel} (In-Sample)`);
+      const inRes = runBacktest(
+        inSampleCandles,
+        cfg,
+        `${dataSourceLabel} (In-Sample)`,
+        inPrecomputed,
+      );
       const oosRes = canSplitOos
-        ? runBacktest(outOfSampleCandles, cfg, `${dataSourceLabel} (Out-of-Sample)`)
+        ? runBacktest(
+            outOfSampleCandles,
+            cfg,
+            `${dataSourceLabel} (Out-of-Sample)`,
+            oosPrecomputed,
+          )
         : inRes;
 
       const inScore = scoreWalkForwardPerformance(inRes, fastBase.initialCapitalUsd);
@@ -589,6 +707,14 @@ export function optimizeStrategyWalkForward(
       // Anchor In-Sample score so a tiny-sample IS fluke (e.g. PF=99) never overrides genuine OOS performance
       const anchoredInScore = Math.min(oosScore + 15, inScore);
       const walkForwardScore = Number((oosScore * 0.85 + anchoredInScore * 0.15).toFixed(2));
+
+      const oosClass = classifyBacktestSurvival(oosRes);
+      const oosSurvivalStatus: OptimizationCandidateSummary['oosSurvivalStatus'] =
+        oosClass.survivalStatus === 'ELITE'
+          ? 'ELITE_OOS'
+          : oosClass.survivalStatus === 'PRUNED_LOSING'
+            ? 'PRUNED_LOSING_OOS'
+            : 'VIABLE_OOS';
 
       evaluated.push({
         summary: {
@@ -607,6 +733,8 @@ export function optimizeStrategyWalkForward(
           outOfSampleMaxDdPct: oosRes.maxDrawdownPct,
           outOfSampleTrades: oosRes.totalTrades,
           walkForwardScore,
+          oosSurvivalStatus,
+          oosCalmarRatio: oosClass.calmarRatio,
         },
         inSample: inRes,
         outOfSample: oosRes,
@@ -617,6 +745,9 @@ export function optimizeStrategyWalkForward(
   evaluated.sort((a, b) => {
     const tierDiff = getOosQualityTier(b.summary) - getOosQualityTier(a.summary);
     if (tierDiff !== 0) return tierDiff;
+    if (b.summary.outOfSampleNetProfitUsd !== a.summary.outOfSampleNetProfitUsd) {
+      return b.summary.outOfSampleNetProfitUsd - a.summary.outOfSampleNetProfitUsd;
+    }
     if (b.summary.walkForwardScore !== a.summary.walkForwardScore) {
       return b.summary.walkForwardScore - a.summary.walkForwardScore;
     }
@@ -625,6 +756,14 @@ export function optimizeStrategyWalkForward(
     }
     return b.summary.outOfSampleExpectancyUsd - a.summary.outOfSampleExpectancyUsd;
   });
+
+  const viableCandidatesCount = evaluated.filter(
+    (e) =>
+      e.summary.oosSurvivalStatus !== 'PRUNED_LOSING_OOS' &&
+      e.summary.outOfSampleTrades > 0 &&
+      e.summary.outOfSampleNetProfitUsd > 0,
+  ).length;
+  const allOosLosingWarning = viableCandidatesCount === 0;
 
   const winner = evaluated[0];
   const fullCfg: BacktestConfig = {
@@ -655,6 +794,8 @@ export function optimizeStrategyWalkForward(
     outOfSampleResult: winner.outOfSample,
     fullHistoryResult,
     candidatesEvaluated: evaluated.length,
+    viableCandidatesCount,
+    allOosLosingWarning,
     topCandidates: evaluated.slice(0, 6).map((item) => item.summary),
   };
 }

@@ -19,12 +19,15 @@ import {
 import type {
   Candle,
   DataSourceStatus,
+  DerivativeOiPoint,
+  ExchangeTradePrint,
   MarketRegime,
   MarketTicker,
   MarketType,
   OrderBookLevel,
   OrderBookSnapshot,
   Position,
+  WhalePositioningRatioPoint,
 } from '../src/engine/types.ts';
 
 const ALLOWED_CANDLE_INTERVALS = new Set(['1m', '5m', '15m', '30m', '1h', '4h', '1d']);
@@ -215,6 +218,14 @@ export class MarketFeedManager {
   >();
   private orderBookCache = new Map<string, { book: OrderBookSnapshot; fetchedAt: number }>();
   private inFlightOrderBooks = new Map<string, Promise<OrderBookSnapshot>>();
+  private orderBookHistory = new Map<string, OrderBookSnapshot[]>();
+  private tradeTapeCache = new Map<string, { trades: ExchangeTradePrint[]; fetchedAt: number }>();
+  private inFlightTradeTape = new Map<string, Promise<ExchangeTradePrint[]>>();
+  private positioningCache = new Map<string, { points: WhalePositioningRatioPoint[]; fetchedAt: number }>();
+  private inFlightPositioning = new Map<string, Promise<WhalePositioningRatioPoint[]>>();
+  private oiObservedHistory = new Map<string, DerivativeOiPoint[]>();
+  private oiHistApiCache = new Map<string, { points: DerivativeOiPoint[]; fetchedAt: number }>();
+  private inFlightOiHist = new Map<string, Promise<DerivativeOiPoint[]>>();
   private coinbaseStatsCache = new Map<string, { open: string; high: string; low: string; last: string; volume: string; fetchedAt: number }>();
   private exchangeTelemetry = new Map<string, ExchangeProbeTelemetry>();
   private wsSockets = new Map<string, WebSocket>();
@@ -232,6 +243,43 @@ export class MarketFeedManager {
     string,
     { eventTimeMs: number; localMs: number; lastPrice: number; bidPrice: number; askPrice: number }
   >();
+
+  private recordOiSnapshot(
+    symbol: string,
+    marketType: MarketType,
+    exchange: string,
+    openInterestUsd: number | null,
+    fundingRatePct: number | null,
+    price: number,
+    timestampMs: number,
+  ): void {
+    if (
+      (marketType !== 'PERPETUAL' && marketType !== 'FUTURES') ||
+      !openInterestUsd ||
+      !Number.isFinite(openInterestUsd) ||
+      openInterestUsd <= 0
+    ) {
+      return;
+    }
+    const key = tickerKey(symbol, marketType, exchange);
+    const existing = this.oiObservedHistory.get(key) ?? [];
+    const last = existing[existing.length - 1];
+    if (
+      last &&
+      timestampMs - last.timestamp < 20_000 &&
+      Math.abs(openInterestUsd - last.openInterestUsd) / Math.max(1, last.openInterestUsd) < 0.0025
+    ) {
+      return;
+    }
+    const nextPoint: DerivativeOiPoint = {
+      timestamp: Math.max(timestampMs, last ? last.timestamp + 1 : timestampMs),
+      openInterestUsd: Math.round(openInterestUsd),
+      fundingRatePct,
+      price: price > 0 ? price : undefined,
+    };
+    const next = existing.length >= 96 ? [...existing.slice(-95), nextPoint] : [...existing, nextPoint];
+    setBoundedMapEntry(this.oiObservedHistory, key, next, 240);
+  }
 
   constructor() {
     this.initEmptyUniverse();
@@ -498,6 +546,16 @@ export class MarketFeedManager {
         latencyMs: computedLatency,
         tickSize: normalizePricePrecision(derivedLast),
       };
+
+      this.recordOiSnapshot(
+        cfg.symbol,
+        cfg.marketType,
+        cfg.exchange,
+        this.tickers[idx].openInterestUsd,
+        this.tickers[idx].fundingRatePct,
+        derivedLast,
+        now,
+      );
 
       // Stitch live tick onto active cached candles so charts & indicators reflect sub-second ticks
       const cachePrefix = `${cfg.symbol.toUpperCase()}|${cfg.marketType}|${cfg.exchange.toUpperCase()}|`;
@@ -2050,6 +2108,19 @@ export class MarketFeedManager {
       });
 
       this.tickers = nextTickers;
+      for (const tk of nextTickers) {
+        if (tk.dataStatus === 'LIVE_EXCHANGE' && tk.openInterestUsd && tk.openInterestUsd > 0) {
+          this.recordOiSnapshot(
+            tk.symbol,
+            tk.marketType,
+            tk.exchange,
+            tk.openInterestUsd,
+            tk.fundingRatePct,
+            tk.lastPrice,
+            tk.timestampUtc,
+          );
+        }
+      }
       if (nextTickers.some((t) => t.dataStatus === 'LIVE_EXCHANGE' && t.lastPrice > 0)) {
         this.lastSuccessRefreshMs = Date.now();
         this.priceDirty = true;
@@ -2298,6 +2369,18 @@ export class MarketFeedManager {
       });
       if (searchRes.results.length > 0) {
         cfg = this.directoryEntryToConfig(searchRes.results[0]);
+      } else if (marketType || exchange) {
+        cfg = this.findUniverseConfig(symbol, undefined, undefined);
+        if (!cfg) {
+          const wideSearch = await this.searchMarkets(symbol, {
+            marketType: 'ALL',
+            exchange: 'ALL',
+            limit: 5,
+          });
+          if (wideSearch.results.length > 0) {
+            cfg = this.directoryEntryToConfig(wideSearch.results[0]);
+          }
+        }
       }
     }
     if (!cfg) return null;
@@ -2450,6 +2533,15 @@ export class MarketFeedManager {
     } else {
       this.tickers.push(activated);
     }
+    this.recordOiSnapshot(
+      activated.symbol,
+      activated.marketType,
+      activated.exchange,
+      activated.openInterestUsd,
+      activated.fundingRatePct,
+      activated.lastPrice,
+      activated.timestampUtc,
+    );
 
     // Hydrate real 1h OHLCV candles immediately so high24h/low24h/RSI/Regime are accurate
     const candleRes = await this.getCandles(cfg.symbol, cfg.marketType, '1h', cfg.exchange);
@@ -3105,6 +3197,17 @@ export class MarketFeedManager {
         { book: snapshot, fetchedAt: Date.now() },
         MAX_ORDERBOOK_CACHE_ENTRIES,
       );
+      const existingHistory = this.orderBookHistory.get(cacheKey) ?? [];
+      const lastSnap = existingHistory[existingHistory.length - 1];
+      if (!lastSnap || snapshot.timestampUtc - lastSnap.timestampUtc >= 500) {
+        const updatedHistory = [...existingHistory, snapshot].slice(-12);
+        setBoundedMapEntry(
+          this.orderBookHistory,
+          cacheKey,
+          updatedHistory,
+          MAX_ORDERBOOK_CACHE_ENTRIES,
+        );
+      }
       return snapshot;
     }
 
@@ -3130,6 +3233,541 @@ export class MarketFeedManager {
     } finally {
       this.inFlightOrderBooks.delete(cacheKey);
     }
+  }
+
+  public async getOpenInterestHistory(
+    symbol: string,
+    marketType: MarketType = 'PERPETUAL',
+    interval = '1h',
+    exchange?: string,
+  ): Promise<DerivativeOiPoint[]> {
+    if (marketType !== 'PERPETUAL' && marketType !== 'FUTURES') {
+      return [];
+    }
+    const cleanSymbol = sanitizeMarketSymbolInput(symbol);
+    if (!cleanSymbol) return [];
+
+    const cfg = this.findUniverseConfig(cleanSymbol, marketType, exchange);
+    const liveTicker = this.getTicker(cleanSymbol, marketType, cfg?.exchange ?? exchange);
+    const resolvedExchange = (cfg?.exchange ?? liveTicker?.exchange ?? exchange ?? '').toUpperCase();
+    const safeInterval = interval.trim().toLowerCase() === '1d' ? '1d' : interval.trim().toLowerCase();
+    const observedKey = tickerKey(cleanSymbol, marketType, cfg?.exchange ?? liveTicker?.exchange ?? exchange);
+    const observed = this.oiObservedHistory.get(observedKey) ?? [];
+
+    const mergeWithObserved = (apiPts: DerivativeOiPoint[]): DerivativeOiPoint[] => {
+      const merged = new Map<number, DerivativeOiPoint>();
+      for (const p of apiPts) {
+        if (p.timestamp > 0 && p.openInterestUsd > 0) merged.set(p.timestamp, p);
+      }
+      for (const p of observed) {
+        if (p.timestamp > 0 && p.openInterestUsd > 0) merged.set(p.timestamp, p);
+      }
+      if (
+        liveTicker?.openInterestUsd &&
+        liveTicker.openInterestUsd > 0 &&
+        liveTicker.timestampUtc > 0
+      ) {
+        merged.set(liveTicker.timestampUtc, {
+          timestamp: liveTicker.timestampUtc,
+          openInterestUsd: Math.round(liveTicker.openInterestUsd),
+          fundingRatePct: liveTicker.fundingRatePct,
+          price: liveTicker.lastPrice,
+        });
+      }
+      return Array.from(merged.values()).sort((a, b) => a.timestamp - b.timestamp).slice(-48);
+    };
+
+    const cacheKey = `${cleanSymbol.toUpperCase()}|${marketType}|${resolvedExchange}|${safeInterval}`;
+    const cached = this.oiHistApiCache.get(cacheKey);
+    if (cached && Date.now() - cached.fetchedAt < 180_000) {
+      return mergeWithObserved(cached.points);
+    }
+
+    const activeReq = this.inFlightOiHist.get(cacheKey);
+    if (activeReq) {
+      return activeReq;
+    }
+
+    const fetchOiTask = (async (): Promise<DerivativeOiPoint[]> => {
+      let apiPoints: DerivativeOiPoint[] = [];
+      const [rawBase = '', rawQuote = 'USDT'] = cleanSymbol.split('/');
+      const base = rawBase.trim();
+      const quote = rawQuote.trim() || 'USDT';
+      const bnPeriod =
+        safeInterval === '1m' || safeInterval === '5m'
+          ? '5m'
+          : safeInterval === '15m'
+            ? '15m'
+            : safeInterval === '30m'
+              ? '30m'
+              : safeInterval === '4h'
+                ? '4h'
+                : safeInterval === '1d'
+                  ? '1d'
+                  : '1h';
+
+      if (cfg?.exchangeId === 'bybit') {
+        const bybitPeriod =
+          bnPeriod === '5m'
+            ? '5min'
+            : bnPeriod === '15m'
+              ? '15min'
+              : bnPeriod === '30m'
+                ? '30min'
+                : bnPeriod === '4h'
+                  ? '4h'
+                  : bnPeriod === '1d'
+                    ? '1d'
+                    : '1h';
+        const res = await fetchJsonWithTimeout<{
+          retCode: number;
+          result?: { list?: Array<{ openInterest?: string; timestamp?: string }> };
+        }>(
+          `https://api.bybit.com/v5/market/open-interest?category=linear&symbol=${encodeURIComponent(cfg.nativeSymbol)}&intervalTime=${bybitPeriod}&limit=24`,
+          2500,
+        );
+        const list = res.ok && res.data?.retCode === 0 ? res.data.result?.list : undefined;
+        if (Array.isArray(list) && list.length > 0) {
+          const ordered = [...list].reverse();
+          const newestQty = Number(ordered[ordered.length - 1]?.openInterest);
+          const scale =
+            liveTicker?.openInterestUsd && liveTicker.openInterestUsd > 0 && newestQty > 0
+              ? liveTicker.openInterestUsd / newestQty
+              : liveTicker?.lastPrice && liveTicker.lastPrice > 0
+                ? liveTicker.lastPrice
+                : 0;
+          if (scale > 0) {
+            apiPoints = ordered
+              .map((row) => ({
+                timestamp: Number(row.timestamp),
+                openInterestUsd: Math.round(Number(row.openInterest) * scale),
+              }))
+              .filter((p) => Number.isFinite(p.timestamp) && p.timestamp > 0 && p.openInterestUsd > 0);
+          }
+        }
+      } else {
+        const bnSym =
+          cfg?.exchangeId === 'binance'
+            ? cfg.nativeSymbol
+            : `${base}${quote}`;
+        const res = await fetchJsonWithTimeout<
+          Array<{ sumOpenInterest?: string; sumOpenInterestValue?: string; timestamp?: number }>
+        >(
+          `https://fapi.binance.com/futures/data/openInterestHist?symbol=${encodeURIComponent(bnSym)}&period=${bnPeriod}&limit=24`,
+          2500,
+        );
+        if (res.ok && Array.isArray(res.data)) {
+          apiPoints = res.data
+            .map((row) => ({
+              timestamp: Number(row.timestamp),
+              openInterestUsd: Math.round(Number(row.sumOpenInterestValue)),
+            }))
+            .filter((p) => Number.isFinite(p.timestamp) && p.timestamp > 0 && p.openInterestUsd > 0);
+        }
+      }
+
+      setBoundedMapEntry(
+        this.oiHistApiCache,
+        cacheKey,
+        { points: apiPoints, fetchedAt: Date.now() },
+        140,
+      );
+      return mergeWithObserved(apiPoints);
+    })();
+
+    this.inFlightOiHist.set(cacheKey, fetchOiTask);
+    try {
+      return await fetchOiTask;
+    } finally {
+      this.inFlightOiHist.delete(cacheKey);
+    }
+  }
+
+  public getOrderBookHistory(
+    symbol: string,
+    marketType: MarketType = 'PERPETUAL',
+    exchange?: string,
+  ): OrderBookSnapshot[] {
+    const cleanSymbol = sanitizeMarketSymbolInput(symbol);
+    if (!cleanSymbol) return [];
+    const cfg = this.findUniverseConfig(cleanSymbol, marketType, exchange);
+    const ticker = this.getTicker(cleanSymbol, marketType, cfg?.exchange ?? exchange);
+    const resolvedExchange = (cfg?.exchange ?? ticker?.exchange ?? exchange ?? '').toUpperCase();
+    const exactKey = `${cleanSymbol.toUpperCase()}|${marketType}|${resolvedExchange}`;
+    const exact = this.orderBookHistory.get(exactKey);
+    if (exact && exact.length > 0) return exact;
+    const prefix = `${cleanSymbol.toUpperCase()}|${marketType}|`;
+    for (const [k, v] of this.orderBookHistory.entries()) {
+      if (k.startsWith(prefix) && v.length > 0) return v;
+    }
+    return [];
+  }
+
+  /**
+   * Fetches real executed trade tape prints (aggTrades / recent trades) directly from public exchange APIs.
+   * Never fabricates prints; returns empty array if unavailable.
+   */
+  public async getRecentTrades(
+    symbol: string,
+    marketType: MarketType = 'PERPETUAL',
+    exchange?: string,
+  ): Promise<ExchangeTradePrint[]> {
+    const cleanSymbol = sanitizeMarketSymbolInput(symbol);
+    if (!cleanSymbol) return [];
+
+    const cfg = this.findUniverseConfig(cleanSymbol, marketType, exchange);
+    const liveTicker = this.getTicker(cleanSymbol, marketType, cfg?.exchange ?? exchange);
+    const resolvedExchange = (cfg?.exchange ?? liveTicker?.exchange ?? exchange ?? '').toUpperCase();
+    const cacheKey = `${cleanSymbol.toUpperCase()}|${marketType}|${resolvedExchange}`;
+    const cached = this.tradeTapeCache.get(cacheKey);
+    if (cached && Date.now() - cached.fetchedAt < 4_000) {
+      return cached.trades;
+    }
+
+    const activeReq = this.inFlightTradeTape.get(cacheKey);
+    if (activeReq) {
+      return activeReq;
+    }
+
+    const fetchTapeTask = (async (): Promise<ExchangeTradePrint[]> => {
+      let trades: ExchangeTradePrint[] = [];
+      const [rawBase = '', rawQuote = 'USDT'] = cleanSymbol.split('/');
+      const base = rawBase.trim();
+      const quote = rawQuote.trim() || 'USDT';
+
+      const parseBinanceTrades = (rows: Array<{ a?: number; p?: string; q?: string; T?: number; m?: boolean }>) =>
+        rows
+          .map((r, idx): ExchangeTradePrint => {
+            const price = Number(r.p);
+            const quantity = Number(r.q);
+            return {
+              id: String(r.a ?? `BN-${r.T ?? idx}-${idx}`),
+              timestamp: Number(r.T),
+              price,
+              quantity,
+              notionalUsd: Number((price * quantity).toFixed(2)),
+              side: r.m ? 'SELL' : 'BUY',
+            };
+          })
+          .filter(
+            (t) =>
+              Number.isFinite(t.timestamp) &&
+              t.timestamp > 0 &&
+              Number.isFinite(t.price) &&
+              t.price > 0 &&
+              Number.isFinite(t.quantity) &&
+              t.quantity > 0,
+          );
+
+      if (cfg?.exchangeId === 'binance') {
+        const url =
+          cfg.marketType === 'PERPETUAL'
+            ? `https://fapi.binance.com/fapi/v1/aggTrades?symbol=${encodeURIComponent(cfg.nativeSymbol)}&limit=250`
+            : `https://api.binance.com/api/v3/aggTrades?symbol=${encodeURIComponent(cfg.nativeSymbol)}&limit=250`;
+        const res = await fetchJsonWithTimeout<
+          Array<{ a?: number; p?: string; q?: string; T?: number; m?: boolean }>
+        >(url, 2600);
+        if (res.ok && Array.isArray(res.data)) {
+          trades = parseBinanceTrades(res.data);
+        }
+      } else if (cfg?.exchangeId === 'bybit') {
+        const cat = cfg.marketType === 'PERPETUAL' ? 'linear' : 'spot';
+        const res = await fetchJsonWithTimeout<{
+          retCode: number;
+          result?: { list?: Array<{ execId?: string; price?: string; size?: string; side?: string; time?: string }> };
+        }>(
+          `https://api.bybit.com/v5/market/recent-trade?category=${cat}&symbol=${encodeURIComponent(cfg.nativeSymbol)}&limit=250`,
+          2600,
+        );
+        if (res.ok && res.data?.retCode === 0 && Array.isArray(res.data.result?.list)) {
+          trades = res.data.result.list
+            .map((r, idx): ExchangeTradePrint => {
+              const price = Number(r.price);
+              const quantity = Number(r.size);
+              return {
+                id: r.execId ?? `BY-${r.time ?? idx}-${idx}`,
+                timestamp: Number(r.time),
+                price,
+                quantity,
+                notionalUsd: Number((price * quantity).toFixed(2)),
+                side: r.side?.toUpperCase() === 'BUY' ? 'BUY' : 'SELL',
+              };
+            })
+            .filter((t) => Number.isFinite(t.timestamp) && t.timestamp > 0 && t.price > 0 && t.quantity > 0);
+        }
+      } else if (cfg?.exchangeId === 'okx') {
+        const res = await fetchJsonWithTimeout<{
+          code: string;
+          data?: Array<{ tradeId?: string; px?: string; sz?: string; side?: string; ts?: string }>;
+        }>(
+          `https://www.okx.com/api/v5/market/trades?instId=${encodeURIComponent(cfg.nativeSymbol)}&limit=100`,
+          2600,
+        );
+        if (res.ok && res.data?.code === '0' && Array.isArray(res.data.data)) {
+          trades = res.data.data
+            .map((r, idx): ExchangeTradePrint => {
+              const price = Number(r.px);
+              const quantity = Number(r.sz);
+              return {
+                id: r.tradeId ?? `OKX-${r.ts ?? idx}-${idx}`,
+                timestamp: Number(r.ts),
+                price,
+                quantity,
+                notionalUsd: Number((price * quantity).toFixed(2)),
+                side: r.side?.toUpperCase() === 'BUY' ? 'BUY' : 'SELL',
+              };
+            })
+            .filter((t) => Number.isFinite(t.timestamp) && t.timestamp > 0 && t.price > 0 && t.quantity > 0);
+        }
+      } else if (cfg?.exchangeId === 'kraken') {
+        const res = await fetchJsonWithTimeout<{
+          error: string[];
+          result?: Record<string, Array<[string, string, number, string]>>;
+        }>(`https://api.kraken.com/0/public/Trades?pair=${encodeURIComponent(cfg.nativeSymbol)}`, 2600);
+        const list = res.ok && res.data?.result ? res.data.result[cfg.nativeSymbol] : undefined;
+        if (Array.isArray(list)) {
+          trades = list
+            .slice(-200)
+            .map((r, idx): ExchangeTradePrint => {
+              const price = Number(r[0]);
+              const quantity = Number(r[1]);
+              return {
+                id: `KR-${Math.round(Number(r[2]) * 1000)}-${idx}`,
+                timestamp: Math.round(Number(r[2]) * 1000),
+                price,
+                quantity,
+                notionalUsd: Number((price * quantity).toFixed(2)),
+                side: r[3] === 'b' ? 'BUY' : 'SELL',
+              };
+            })
+            .filter((t) => Number.isFinite(t.timestamp) && t.timestamp > 0 && t.price > 0 && t.quantity > 0);
+        }
+      } else if (cfg?.exchangeId === 'coinbase') {
+        const res = await fetchJsonWithTimeout<
+          Array<{ trade_id?: number; price?: string; size?: string; side?: string; time?: string }>
+        >(
+          `https://api.exchange.coinbase.com/products/${encodeURIComponent(cfg.nativeSymbol)}/trades?limit=100`,
+          2600,
+        );
+        if (res.ok && Array.isArray(res.data)) {
+          trades = res.data
+            .map((r, idx): ExchangeTradePrint => {
+              const price = Number(r.price);
+              const quantity = Number(r.size);
+              const ts = r.time ? Date.parse(r.time) : 0;
+              return {
+                id: String(r.trade_id ?? `CB-${idx}`),
+                timestamp: ts,
+                price,
+                quantity,
+                notionalUsd: Number((price * quantity).toFixed(2)),
+                // Coinbase trades `side` is maker side ('sell' maker == taker BUY)
+                side: r.side?.toLowerCase() === 'sell' ? 'BUY' : 'SELL',
+              };
+            })
+            .filter((t) => Number.isFinite(t.timestamp) && t.timestamp > 0 && t.price > 0 && t.quantity > 0);
+        }
+      }
+
+      // Authentic cross-venue fallback if primary exchange tape timed out or is regionally blocked
+      if (trades.length < 15 && cfg?.exchangeId !== 'okx') {
+        const okxInstId = marketType === 'PERPETUAL' ? `${base}-${quote}-SWAP` : `${base}-${quote}`;
+        const res = await fetchJsonWithTimeout<{
+          code: string;
+          data?: Array<{ tradeId?: string; px?: string; sz?: string; side?: string; ts?: string }>;
+        }>(
+          `https://www.okx.com/api/v5/market/trades?instId=${encodeURIComponent(okxInstId)}&limit=100`,
+          2400,
+        );
+        if (res.ok && res.data?.code === '0' && Array.isArray(res.data.data) && res.data.data.length >= 15) {
+          trades = res.data.data
+            .map((r, idx): ExchangeTradePrint => {
+              const price = Number(r.px);
+              const quantity = Number(r.sz);
+              return {
+                id: r.tradeId ?? `OKX-FB-${r.ts ?? idx}-${idx}`,
+                timestamp: Number(r.ts),
+                price,
+                quantity,
+                notionalUsd: Number((price * quantity).toFixed(2)),
+                side: r.side?.toUpperCase() === 'BUY' ? 'BUY' : 'SELL',
+              };
+            })
+            .filter((t) => Number.isFinite(t.timestamp) && t.timestamp > 0 && t.price > 0 && t.quantity > 0);
+        }
+      }
+
+      if (trades.length < 15 && cfg?.exchangeId !== 'bybit') {
+        const cat = marketType === 'PERPETUAL' ? 'linear' : 'spot';
+        const res = await fetchJsonWithTimeout<{
+          retCode: number;
+          result?: { list?: Array<{ execId?: string; price?: string; size?: string; side?: string; time?: string }> };
+        }>(
+          `https://api.bybit.com/v5/market/recent-trade?category=${cat}&symbol=${encodeURIComponent(`${base}${quote}`)}&limit=250`,
+          2400,
+        );
+        if (res.ok && res.data?.retCode === 0 && Array.isArray(res.data.result?.list) && res.data.result.list.length >= 15) {
+          trades = res.data.result.list
+            .map((r, idx): ExchangeTradePrint => {
+              const price = Number(r.price);
+              const quantity = Number(r.size);
+              return {
+                id: r.execId ?? `BY-FB-${r.time ?? idx}-${idx}`,
+                timestamp: Number(r.time),
+                price,
+                quantity,
+                notionalUsd: Number((price * quantity).toFixed(2)),
+                side: r.side?.toUpperCase() === 'BUY' ? 'BUY' : 'SELL',
+              };
+            })
+            .filter((t) => Number.isFinite(t.timestamp) && t.timestamp > 0 && t.price > 0 && t.quantity > 0);
+        }
+      }
+
+      trades.sort((a, b) => a.timestamp - b.timestamp);
+      setBoundedMapEntry(
+        this.tradeTapeCache,
+        cacheKey,
+        { trades, fetchedAt: Date.now() },
+        140,
+      );
+      return trades;
+    })();
+
+    this.inFlightTradeTape.set(cacheKey, fetchTapeTask);
+    try {
+      return await fetchTapeTask;
+    } finally {
+      this.inFlightTradeTape.delete(cacheKey);
+    }
+  }
+
+  /**
+   * Fetches real Top Trader vs Global Account Long/Short positioning ratios & Taker Buy/Sell ratio
+   * from Binance Futures public analytics endpoints. Returns [] for SPOT or unlisted symbols.
+   */
+  public async getWhalePositioningHistory(
+    symbol: string,
+    marketType: MarketType = 'PERPETUAL',
+    exchange?: string,
+  ): Promise<WhalePositioningRatioPoint[]> {
+    if (marketType !== 'PERPETUAL' && marketType !== 'FUTURES') {
+      return [];
+    }
+    const cleanSymbol = sanitizeMarketSymbolInput(symbol);
+    if (!cleanSymbol) return [];
+
+    const cfg = this.findUniverseConfig(cleanSymbol, marketType, exchange);
+    const resolvedExchange = (cfg?.exchange ?? exchange ?? '').toUpperCase();
+    const cacheKey = `${cleanSymbol.toUpperCase()}|${marketType}|${resolvedExchange}`;
+    const cached = this.positioningCache.get(cacheKey);
+    if (cached && Date.now() - cached.fetchedAt < 90_000) {
+      return cached.points;
+    }
+
+    const activeReq = this.inFlightPositioning.get(cacheKey);
+    if (activeReq) {
+      return activeReq;
+    }
+
+    const fetchPosTask = (async (): Promise<WhalePositioningRatioPoint[]> => {
+      const [rawBase = '', rawQuote = 'USDT'] = cleanSymbol.split('/');
+      const base = rawBase.trim();
+      const quote = rawQuote.trim() || 'USDT';
+      const bnSym = cfg?.exchangeId === 'binance' ? cfg.nativeSymbol : `${base}${quote}`;
+
+      const [topRes, globalRes, takerRes] = await Promise.all([
+        fetchJsonWithTimeout<Array<{ timestamp?: number; longShortRatio?: string }>>(
+          `https://fapi.binance.com/futures/data/topLongShortPositionRatio?symbol=${encodeURIComponent(bnSym)}&period=15m&limit=12`,
+          2400,
+        ),
+        fetchJsonWithTimeout<Array<{ timestamp?: number; longShortRatio?: string }>>(
+          `https://fapi.binance.com/futures/data/globalLongShortAccountRatio?symbol=${encodeURIComponent(bnSym)}&period=15m&limit=12`,
+          2400,
+        ),
+        fetchJsonWithTimeout<Array<{ timestamp?: number; buySellRatio?: string }>>(
+          `https://fapi.binance.com/futures/data/takerlongshortRatio?symbol=${encodeURIComponent(bnSym)}&period=15m&limit=12`,
+          2400,
+        ),
+      ]);
+
+      const merged = new Map<number, WhalePositioningRatioPoint>();
+      const ensure = (ts: number): WhalePositioningRatioPoint => {
+        const cur = merged.get(ts) ?? {
+          timestamp: ts,
+          topTraderLongShortRatio: null,
+          globalLongShortRatio: null,
+          takerBuySellRatio: null,
+        };
+        merged.set(ts, cur);
+        return cur;
+      };
+
+      if (topRes.ok && Array.isArray(topRes.data)) {
+        for (const r of topRes.data) {
+          const ts = Number(r.timestamp);
+          const ratio = Number(r.longShortRatio);
+          if (Number.isFinite(ts) && ts > 0 && Number.isFinite(ratio) && ratio > 0) {
+            ensure(ts).topTraderLongShortRatio = ratio;
+          }
+        }
+      }
+      if (globalRes.ok && Array.isArray(globalRes.data)) {
+        for (const r of globalRes.data) {
+          const ts = Number(r.timestamp);
+          const ratio = Number(r.longShortRatio);
+          if (Number.isFinite(ts) && ts > 0 && Number.isFinite(ratio) && ratio > 0) {
+            ensure(ts).globalLongShortRatio = ratio;
+          }
+        }
+      }
+      if (takerRes.ok && Array.isArray(takerRes.data)) {
+        for (const r of takerRes.data) {
+          const ts = Number(r.timestamp);
+          const ratio = Number(r.buySellRatio);
+          if (Number.isFinite(ts) && ts > 0 && Number.isFinite(ratio) && ratio > 0) {
+            ensure(ts).takerBuySellRatio = ratio;
+          }
+        }
+      }
+
+      const points = Array.from(merged.values()).sort((a, b) => a.timestamp - b.timestamp);
+      setBoundedMapEntry(
+        this.positioningCache,
+        cacheKey,
+        { points, fetchedAt: Date.now() },
+        140,
+      );
+      return points;
+    })();
+
+    this.inFlightPositioning.set(cacheKey, fetchPosTask);
+    try {
+      return await fetchPosTask;
+    } finally {
+      this.inFlightPositioning.delete(cacheKey);
+    }
+  }
+
+  public async getWhaleFlowContext(
+    symbol: string,
+    marketType: MarketType = 'PERPETUAL',
+    exchange?: string,
+  ): Promise<{
+    recentTrades: ExchangeTradePrint[];
+    positioningHistory: WhalePositioningRatioPoint[];
+    orderBookHistory: OrderBookSnapshot[];
+  }> {
+    const [recentTrades, positioningHistory] = await Promise.all([
+      this.getRecentTrades(symbol, marketType, exchange).catch(() => []),
+      this.getWhalePositioningHistory(symbol, marketType, exchange).catch(() => []),
+    ]);
+    const orderBookHistory = this.getOrderBookHistory(symbol, marketType, exchange);
+    return {
+      recentTrades,
+      positioningHistory,
+      orderBookHistory,
+    };
   }
 
   public isLiveFeedActive(): boolean {

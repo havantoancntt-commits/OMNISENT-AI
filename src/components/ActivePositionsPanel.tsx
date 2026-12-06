@@ -20,6 +20,7 @@ import type {
   MarketType,
   Position,
 } from '../engine/types';
+import { LiveSparkline } from './RealtimeCharts';
 import { useI18n } from '../i18n/I18nContext';
 
 interface ActivePositionsPanelProps {
@@ -78,6 +79,8 @@ export const ActivePositionsPanel: React.FC<ActivePositionsPanelProps> = ({
   const [raceNotice, setRaceNotice] = useState<string | null>(null);
   const closingIdsRef = useRef<Set<string>>(new Set());
   const lastConfirmMetaRef = useRef<{ id: string; symbol: string } | null>(null);
+  const posMarkHistoryRef = useRef<Record<string, number[]>>({});
+  const [posMarkHistory, setPosMarkHistory] = useState<Record<string, number[]>>({});
 
   // Refresh elapsed open duration every 15s while trades are active
   useEffect(() => {
@@ -85,6 +88,33 @@ export const ActivePositionsPanel: React.FC<ActivePositionsPanelProps> = ({
     const id = window.setInterval(() => setNowMs(Date.now()), 15_000);
     return () => window.clearInterval(id);
   }, [positions.length]);
+
+  // Accumulate real-time mark-price tick trajectory per active position
+  useEffect(() => {
+    let changed = false;
+    const activeIds = new Set(positions.map((p) => p.id));
+    for (const id of Object.keys(posMarkHistoryRef.current)) {
+      if (!activeIds.has(id)) {
+        delete posMarkHistoryRef.current[id];
+        changed = true;
+      }
+    }
+    for (const p of positions) {
+      if (!(p.markPrice > 0)) continue;
+      const existing = posMarkHistoryRef.current[p.id];
+      if (!existing) {
+        posMarkHistoryRef.current[p.id] = [p.entryPrice, p.markPrice];
+        changed = true;
+      } else if (existing[existing.length - 1] !== p.markPrice) {
+        const next = [...existing, p.markPrice];
+        posMarkHistoryRef.current[p.id] = next.length > 36 ? next.slice(next.length - 36) : next;
+        changed = true;
+      }
+    }
+    if (changed) {
+      setPosMarkHistory({ ...posMarkHistoryRef.current });
+    }
+  }, [positions]);
 
   // Keep modal target synchronized with live positions list
   const confirmTarget = confirmTargetId
@@ -556,26 +586,37 @@ export const ActivePositionsPanel: React.FC<ActivePositionsPanelProps> = ({
                     </p>
                   </div>
 
-                  <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 sm:text-right sm:block">
-                    <p
-                      className={`font-mono text-base font-bold tabular-nums sm:text-lg ${
-                        pnlPositive ? 'text-emerald-400' : 'text-rose-400'
-                      }`}
-                    >
-                      {pnlPositive ? '+' : ''}${p.unrealizedPnlUsd.toFixed(2)}{' '}
-                      <span className="text-xs font-semibold">
-                        ({pnlPositive ? '+' : ''}{p.unrealizedPnlPct.toFixed(2)}% ROE)
-                      </span>
-                    </p>
-                    <p className="mt-0.5 flex items-center gap-2 font-mono text-[11px] tabular-nums sm:justify-end">
-                      <span className={tel.rMultiple >= 0 ? 'text-emerald-300' : 'text-rose-300'}>
-                        {tel.rMultiple >= 0 ? '+' : ''}{tel.rMultiple.toFixed(2)}R
-                      </span>
-                      <span className="text-slate-600" aria-hidden="true">·</span>
-                      <span className={`font-sans font-medium ${health.cls}`}>
-                        {health.label}
-                      </span>
-                    </p>
+                  <div className="flex flex-wrap items-center gap-3 sm:justify-end">
+                    <LiveSparkline
+                      values={posMarkHistory[p.id] ?? [p.entryPrice, p.markPrice]}
+                      width={78}
+                      height={28}
+                      baseline={p.entryPrice}
+                      tone={pnlPositive ? 'emerald' : 'rose'}
+                      pulseLive
+                      ariaLabel={`${p.symbol} mark price live trajectory`}
+                    />
+                    <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 sm:text-right sm:block">
+                      <p
+                        className={`font-mono text-base font-bold tabular-nums sm:text-lg ${
+                          pnlPositive ? 'text-emerald-400' : 'text-rose-400'
+                        }`}
+                      >
+                        {pnlPositive ? '+' : ''}${p.unrealizedPnlUsd.toFixed(2)}{' '}
+                        <span className="text-xs font-semibold">
+                          ({pnlPositive ? '+' : ''}{p.unrealizedPnlPct.toFixed(2)}% ROE)
+                        </span>
+                      </p>
+                      <p className="mt-0.5 flex items-center gap-2 font-mono text-[11px] tabular-nums sm:justify-end">
+                        <span className={tel.rMultiple >= 0 ? 'text-emerald-300' : 'text-rose-300'}>
+                          {tel.rMultiple >= 0 ? '+' : ''}{tel.rMultiple.toFixed(2)}R
+                        </span>
+                        <span className="text-slate-600" aria-hidden="true">·</span>
+                        <span className={`font-sans font-medium ${health.cls}`}>
+                          {health.label}
+                        </span>
+                      </p>
+                    </div>
                   </div>
                 </div>
 

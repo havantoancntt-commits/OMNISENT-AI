@@ -1,6 +1,7 @@
 import { inferContractFilter, roundDecimal, roundToTick } from './precision.ts';
 import { computePearsonReturnCorrelation } from './quantIntelligence.ts';
 import { evaluateOrderRisk } from './riskEngine.ts';
+import { resolveStrategyHealthForReport } from './strategyPruner.ts';
 import type {
   AutoExecutionConfig,
   Candle,
@@ -12,6 +13,7 @@ import type {
   Position,
   RiskCheckResult,
   RiskConfig,
+  StrategyPruningReport,
   TradingMode,
   TradingSignal,
 } from './types.ts';
@@ -189,6 +191,7 @@ export interface AutoGateEvaluationInput {
   cooldownUntilMs?: number;
   recentIdempotencyKeys: string[];
   allowTacticalFallback?: boolean;
+  strategyPruningReport?: StrategyPruningReport;
   nowMs?: number;
 }
 
@@ -221,6 +224,7 @@ export function evaluateAutoExecutionCandidate(
     cooldownUntilMs = 0,
     recentIdempotencyKeys,
     allowTacticalFallback = false,
+    strategyPruningReport,
     nowMs = Date.now(),
   } = input;
 
@@ -277,6 +281,39 @@ export function evaluateAutoExecutionCandidate(
   if (signal.quantIntel?.quantV2?.garmanKlass?.volRegime === 'EXTREME_SHOCK') {
     gateFailures.push(
       'Cảnh báo biến động sốc Garman-Klass (EXTREME_SHOCK) — tạm ngưng vào lệnh tự động để bảo vệ vốn.',
+    );
+  }
+  if (signal.executionRoutePlan?.vpinGuardState === 'PAUSED_TOXIC') {
+    gateFailures.push(
+      'Smart Execution Router tạm dừng do phát hiện dòng lệnh độc hại (PAUSED_TOXIC).',
+    );
+  }
+  const spotOi = signal.quantIntel?.spotOiDivergence;
+  if (signal.direction === 'LONG' && spotOi?.regime === 'LEVERAGED_PUMP_TRAP') {
+    gateFailures.push(
+      `Bẫy đòn bẩy Perp (Spot-OI Auth ${spotOi.authenticityScore}/100): Spot CVD không xác nhận đà kéo Perp — Auto Execution chặn FOMO Long.`,
+    );
+  }
+  if (signal.direction === 'SHORT' && spotOi?.regime === 'LONG_LIQUIDATION_FLUSH') {
+    gateFailures.push(
+      `Quét thanh lý Long (OI ${spotOi.oiChangePct ?? 0}%): Spot giữ/hấp thụ — chặn Auto Short đuổi đáy.`,
+    );
+  }
+  const whaleFlow = signal.quantIntel?.whaleFlow;
+  if (
+    signal.direction === 'LONG' &&
+    whaleFlow &&
+    (whaleFlow.phase === 'SPOOF_PUMP_TRAP' ||
+      whaleFlow.phase === 'COORDINATED_DUMP' ||
+      (whaleFlow.phase === 'WHALE_DISTRIBUTION' && whaleFlow.manipulationRiskScore >= 65))
+  ) {
+    gateFailures.push(
+      `Cảnh báo Bơm/Xả Cá Mập (${whaleFlow.phase} · Risk ${whaleFlow.manipulationRiskScore}/100): Auto Execution chặn lệnh LONG vào bẫy xả.`,
+    );
+  }
+  if (signal.direction === 'SHORT' && whaleFlow?.phase === 'STOP_HUNT_FLUSH') {
+    gateFailures.push(
+      `Quét thanh lý Stop-Hunt Cá Mập (Smart ${whaleFlow.smartMoneyScore}/100): chặn Auto Short đuổi đáy.`,
     );
   }
 
@@ -388,14 +425,46 @@ export function evaluateAutoExecutionCandidate(
     gateFailures.push(`${ticker.symbol} đang trong thời gian hạ nhiệt Cooldown (còn ${minsLeft} phút).`);
   }
 
-  // Gate 9: Quarter-Kelly Adaptive Risk Sizing + Deterministic Risk Engine
+  // Gate 10: Self-Pruning & Empirical Profit Survival Gate
+  const liveStrategyHealth = resolveStrategyHealthForReport(
+    strategyPruningReport,
+    signal.strategyName,
+    ticker.symbol,
+  );
+  if (liveStrategyHealth.blockedReason) {
+    gateFailures.push(liveStrategyHealth.blockedReason);
+  }
+  const hasPrunedBacktest =
+    opportunity.backtestSurvivalStatus === 'PRUNED_LOSING' ||
+    (opportunity.backtestTradesCount >= 3 &&
+      (opportunity.backtestProfitFactor ?? 1) < 1.0 &&
+      (opportunity.backtestReturnPct ?? 0) <= 0);
+  if (hasPrunedBacktest) {
+    const retPct = opportunity.backtestReturnPct ?? 0;
+    gateFailures.push(
+      `Chiến lược Backtest thực nghiệm trên ${ticker.symbol} đang thua lỗ (PF ${(opportunity.backtestProfitFactor ?? 0).toFixed(2)}, Return ${retPct >= 0 ? '+' : ''}${retPct.toFixed(2)}%) — Auto Execution tự động loại bỏ.`,
+    );
+  }
+  if (allowTacticalFallback && (strategyPruningReport?.consecutivePortfolioLosses ?? 0) >= 2) {
+    gateFailures.push(
+      `Chuỗi ${strategyPruningReport?.consecutivePortfolioLosses} lệnh thua gần nhất — tạm khóa chế độ Continuity Fallback để bảo vệ vốn.`,
+    );
+  }
+
+  // Gate 9: Quarter-Kelly Adaptive Risk Sizing + Spot-OI De-leveraging Cap + Strategy Health Scale + Deterministic Risk Engine
   const baseRiskPct = signal.recommendedRiskPct ?? riskConfig.riskPerTradePct;
   const kellyVolRisk = signal.quantIntel?.kelly.volAdjustedRiskPct;
   const rawRiskPct =
     config.useKellyAdaptiveRisk && typeof kellyVolRisk === 'number' && kellyVolRisk > 0
       ? Math.min(baseRiskPct, kellyVolRisk)
       : baseRiskPct;
-  const scaledRiskPct = allowTacticalFallback ? rawRiskPct * 0.75 : rawRiskPct;
+  const spotOiCap = Math.min(
+    spotOi?.leverageCapMultiplier ?? 1,
+    whaleFlow?.leverageCapMultiplier ?? 1,
+  );
+  const healthScale = liveStrategyHealth.kellyScaleMultiplier > 0 ? liveStrategyHealth.kellyScaleMultiplier : 1;
+  const scaledRiskPct =
+    (allowTacticalFallback ? rawRiskPct * 0.75 : rawRiskPct) * spotOiCap * healthScale;
   const effectiveRiskPct = Number(
     Math.max(0.1, Math.min(riskConfig.maxRiskPerTradePct, scaledRiskPct)).toFixed(2),
   );
@@ -407,6 +476,10 @@ export function evaluateAutoExecutionCandidate(
   const executionTier: AutoGateEvaluationResult['executionTier'] = allowTacticalFallback
     ? 'PRECISION_CONTINUITY'
     : 'CORE_9_GATE';
+  const rawAutoLeverage =
+    ticker.marketType === 'SPOT' ? 1 : Math.min(signal.leverage, riskConfig.maxLeverage);
+  const cappedAutoLeverage =
+    ticker.marketType === 'SPOT' ? 1 : Math.max(1, Math.round(rawAutoLeverage * spotOiCap));
 
   const orderRequest: OrderRequest = {
     symbol: ticker.symbol,
@@ -414,10 +487,11 @@ export function evaluateAutoExecutionCandidate(
     marketType: ticker.marketType,
     side,
     orderType: 'MARKET',
+    executionRoute: signal.executionRoutePlan?.routeMode ?? 'DIRECT',
     entryPrice: ticker.lastPrice,
     stopLoss: signal.stopLoss,
     takeProfit: tpTarget,
-    leverage: ticker.marketType === 'SPOT' ? 1 : Math.min(signal.leverage, riskConfig.maxLeverage),
+    leverage: cappedAutoLeverage,
     riskPctOverride: effectiveRiskPct,
     strategyName: `${allowTacticalFallback ? 'AutoPrecision' : 'AutoAlpha'} · ${signal.strategyName}`,
     idempotencyKey,

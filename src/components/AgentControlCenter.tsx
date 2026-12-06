@@ -46,6 +46,7 @@ import {
   startMicPcm16kCapture,
   type MicCaptureController,
 } from '../lib/liveAudioEngine';
+import { AgentCouncilVotesChart } from './RealtimeCharts';
 
 const AGENT_CATEGORY_KEYS = {
   ALL: 'agents.cat.ALL',
@@ -1725,6 +1726,12 @@ export const AgentControlCenter: React.FC<AgentControlCenterProps> = ({
           </div>
         </div>
       </section>
+
+      {/* 19-Agent Council Consensus & Department Performance Chart */}
+      <AgentCouncilVotesChart
+        agents={agents}
+        latestSignal={selectedSignal ?? signals[0] ?? null}
+      />
 
       {/* 19 AI Agents Registry Grid */}
       <section className="rounded-xl border border-slate-800/90 bg-[#0E1522] p-4">

@@ -7,9 +7,13 @@ import {
 } from './institutionalAlphaV3.ts';
 import { computeLiquidationRadar } from './liquidationRadar.ts';
 import { computeQuantAlgorithmsV2Snapshot } from './quantAlgorithms.ts';
+import { computeSpotOiFundingDivergence } from './spotOiDivergence.ts';
+import { computeWhaleCapitalFlow } from './whaleCapitalFlow.ts';
 import type {
   Candle,
   CorrelationPairEntry,
+  DerivativeOiPoint,
+  ExchangeTradePrint,
   HurstRegimeClass,
   HurstRegimeResult,
   KellyAllocationResult,
@@ -23,6 +27,7 @@ import type {
   QuantIntelligenceSnapshot,
   RiskConfig,
   SqueezeState,
+  WhalePositioningRatioPoint,
 } from './types.ts';
 
 function clamp(v: number, min: number, max: number): number {
@@ -306,8 +311,16 @@ export function computeKellyAllocation(params: {
 export function computeQuantIntelligenceSnapshot(params: {
   candles: Candle[];
   orderBook?: OrderBookSnapshot | null;
+  orderBookHistory?: OrderBookSnapshot[];
+  recentTrades?: ExchangeTradePrint[];
+  positioningHistory?: WhalePositioningRatioPoint[];
   ticker?: MarketTicker | null;
   allTickers?: MarketTicker[];
+  spotCandles?: Candle[];
+  spotTicker?: MarketTicker | null;
+  derivCandles?: Candle[];
+  derivTicker?: MarketTicker | null;
+  oiHistory?: DerivativeOiPoint[];
   closedOutcomes?: ClosedTradeOutcome[];
   winProbability: number;
   riskReward: number;
@@ -394,7 +407,28 @@ export function computeQuantIntelligenceSnapshot(params: {
     allTickers: params.allTickers,
   });
 
-  score += quantV2.edgeDeltaScore;
+  const spotOiDivergence = computeSpotOiFundingDivergence({
+    candles: params.candles,
+    ticker: params.ticker,
+    allTickers: params.allTickers,
+    spotCandles: params.spotCandles,
+    spotTicker: params.spotTicker,
+    derivCandles: params.derivCandles,
+    derivTicker: params.derivTicker,
+    oiHistory: params.oiHistory,
+  });
+
+  const whaleFlow = computeWhaleCapitalFlow({
+    candles: params.candles,
+    ticker: params.ticker,
+    orderBook: params.orderBook,
+    orderBookHistory: params.orderBookHistory,
+    recentTrades: params.recentTrades,
+    positioningHistory: params.positioningHistory,
+    spotOiDivergence,
+  });
+
+  score += quantV2.edgeDeltaScore + spotOiDivergence.confidenceAdjustment + Math.round(whaleFlow.confidenceAdjustment * 0.65);
   if (crossExchangeRadar?.singleVenueOutlier) score -= 10;
 
   return {
@@ -405,6 +439,8 @@ export function computeQuantIntelligenceSnapshot(params: {
     quantV2,
     conformal,
     crossExchangeRadar,
+    spotOiDivergence,
+    whaleFlow,
     compositeEdgeScore: Math.round(clamp(score, 5, 98)),
     computedAtUtc: new Date().toISOString(),
   };

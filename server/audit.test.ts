@@ -1104,4 +1104,155 @@ test('Verified track-record, audit-chain verification, and admin DB endpoints co
   }
 });
 
+test('Audit regression: period baseline rollover updates portfolio daily/weekly metrics, idempotency replay avoids SQLite crashes, and whale asset pricing falls back to directory', async () => {
+  const { resolveWhaleAssetUsdPrice } = await import('../server/whaleTransferCollector.ts');
+  const { marketFeed } = await import('../server/marketFeed.ts');
+
+  // 1. Whale USD pricing resolves from tickers first, then falls back to highest-volume directory pair
+  const resolvedUni = resolveWhaleAssetUsdPrice(
+    'UNI',
+    [
+      { baseAsset: 'BTC', quoteAsset: 'USDT', lastPrice: 91_000 },
+    ],
+    [
+      { baseAsset: 'UNI', quoteAsset: 'USDT', lastPrice: 12.2, volume24hUsd: 25_000_000 },
+      { baseAsset: 'UNI', quoteAsset: 'USDT', lastPrice: 12.5, volume24hUsd: 95_000_000 },
+    ],
+  );
+  assert.equal(resolvedUni, 12.5);
+  assert.equal(resolveWhaleAssetUsdPrice('USDC', [], []), 1);
+
+  // 2. Period baseline rollover in syncPortfolioAndPositions (/api/state) updates and persists daily/weekly baselines
+  dbModule.resetTradingSession('PAPER');
+  const seeded = dbModule.getPortfolioSummary();
+  dbModule.savePortfolioSummary({
+    ...seeded,
+    realizedPnlUsd: 2_500,
+    totalEquityUsd: seeded.initialEquityUsd + 2_500,
+    dailyBaselineDateUtc: '2020-01-01',
+    dailyBaselineEquityUsd: 10_000,
+    weeklyBaselineIsoWeek: '2020-W01',
+    weeklyBaselineEquityUsd: 10_000,
+  });
+
+  const stateRes = await fetch(`${baseUrl}/api/portfolio`);
+  assert.equal(stateRes.status, 200);
+  const stateJson = (await stateRes.json()) as {
+    portfolio: {
+      dailyBaselineDateUtc?: string;
+      weeklyBaselineIsoWeek?: string;
+      dailyPnlPct: number;
+      weeklyPnlPct: number;
+    };
+  };
+  assert.notEqual(stateJson.portfolio.dailyBaselineDateUtc, '2020-01-01');
+  assert.notEqual(stateJson.portfolio.weeklyBaselineIsoWeek, '2020-W01');
+  assert.equal(stateJson.portfolio.dailyPnlPct, 0);
+  assert.equal(stateJson.portfolio.weeklyPnlPct, 0);
+
+  const persisted = dbModule.getPortfolioSummary();
+  assert.equal(persisted.dailyBaselineDateUtc, stateJson.portfolio.dailyBaselineDateUtc);
+  assert.equal(persisted.weeklyBaselineIsoWeek, stateJson.portfolio.weeklyBaselineIsoWeek);
+
+  // 3. POST /api/orders idempotency collision & rejected-key retry never crash SQLite UNIQUE constraint
+  const feedTickers = marketFeed.getTickers();
+  const btcIdx = feedTickers.findIndex(
+    (t) => t.symbol === 'BTC/USDT' && t.marketType === 'PERPETUAL' && t.exchange === 'Binance',
+  );
+  assert.ok(btcIdx >= 0);
+  const prevBtc = feedTickers[btcIdx];
+  feedTickers[btcIdx] = {
+    ...prevBtc,
+    lastPrice: 91_000,
+    bidPrice: 90_995,
+    askPrice: 91_005,
+    dataStatus: 'LIVE_EXCHANGE',
+    tradingStatus: 'TRADING',
+    timestampUtc: Date.now(),
+  };
+
+  try {
+    // 3a. First rejected order with a fixed idempotencyKey
+    const rej1 = await fetch(`${baseUrl}/api/orders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        idempotencyKey: 'AUDIT-IDEM-RETRY-KEY',
+        symbol: 'BTC/USDT',
+        marketType: 'PERPETUAL',
+        exchange: 'Binance',
+        side: 'LONG',
+        orderType: 'MARKET',
+        entryPrice: 91_000,
+        stopLoss: 89_000,
+        takeProfit: 91_200, // weak R:R -> rejected
+        leverage: 2,
+      }),
+    });
+    assert.equal(rej1.status, 400);
+
+    // 3b. Retrying a still-rejected order with the SAME idempotencyKey returns clean 400 (no SQLite crash)
+    const rej2 = await fetch(`${baseUrl}/api/orders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        idempotencyKey: 'AUDIT-IDEM-RETRY-KEY',
+        symbol: 'BTC/USDT',
+        marketType: 'PERPETUAL',
+        exchange: 'Binance',
+        side: 'LONG',
+        orderType: 'MARKET',
+        entryPrice: 91_000,
+        stopLoss: 89_000,
+        takeProfit: 91_250,
+        leverage: 2,
+      }),
+    });
+    assert.equal(rej2.status, 400);
+
+    // 3c. Fixing parameters and retrying the SAME idempotencyKey succeeds cleanly (HTTP 200)
+    const fill1 = await fetch(`${baseUrl}/api/orders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        idempotencyKey: 'AUDIT-IDEM-RETRY-KEY',
+        symbol: 'BTC/USDT',
+        marketType: 'PERPETUAL',
+        exchange: 'Binance',
+        side: 'LONG',
+        orderType: 'MARKET',
+        entryPrice: 91_000,
+        stopLoss: 89_500,
+        takeProfit: 95_000,
+        leverage: 2,
+      }),
+    });
+    assert.equal(fill1.status, 200);
+
+    // 3d. Replaying the already-filled idempotencyKey returns clean HTTP 409 duplicateIdempotency (no SQLite crash)
+    const replay = await fetch(`${baseUrl}/api/orders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        idempotencyKey: 'AUDIT-IDEM-RETRY-KEY',
+        symbol: 'BTC/USDT',
+        marketType: 'PERPETUAL',
+        exchange: 'Binance',
+        side: 'LONG',
+        orderType: 'MARKET',
+        entryPrice: 91_000,
+        stopLoss: 89_500,
+        takeProfit: 95_000,
+        leverage: 2,
+      }),
+    });
+    assert.equal(replay.status, 409);
+    const replayJson = (await replay.json()) as { duplicateIdempotency?: boolean };
+    assert.equal(replayJson.duplicateIdempotency, true);
+  } finally {
+    feedTickers[btcIdx] = prevBtc;
+  }
+});
+
+
 

@@ -11,7 +11,13 @@ import {
   DEFAULT_RISK_CONFIG,
   evaluateOrderRisk,
 } from './riskEngine.ts';
-import { getTimeframeHours, runBacktest } from './backtester.ts';
+import {
+  benchmarkAllStrategies,
+  getTimeframeHours,
+  optimizeStrategyWalkForward,
+  runBacktest,
+  selectEmpiricalWinningBacktest,
+} from './backtester.ts';
 import {
   computeLiquidationRadar,
   optimizeSlTpWithLiquidationRadar,
@@ -169,9 +175,28 @@ import {
   int16PcmToBase64,
   int16PcmToFloat32,
 } from './pcmAudio.ts';
+import { buildDeepVerifiedOpportunity } from './marketScreener.ts';
+import {
+  computeRealOiChangePct,
+  computeSpotOiFundingDivergence,
+} from './spotOiDivergence.ts';
+import {
+  analyzeL2SpoofAndWalls,
+  computeMarketWideCapitalFlow,
+  computeWhaleCapitalFlow,
+} from './whaleCapitalFlow.ts';
+import { computeAdaptiveConfluenceLiveSnapshot } from './adaptiveConfluence.ts';
+import {
+  classifyBacktestSurvival,
+  computeDynamicProfitAllocation,
+  evaluateStrategyHealthFromOutcomes,
+  filterViableBacktestEntries,
+} from './strategyPruner.ts';
 import { PaperSimulatedExecutionAdapter } from '../../server/executionAdapter.ts';
 import type {
   Candle,
+  DerivativeOiPoint,
+  ExchangeTradePrint,
   MarketTicker,
   OrderBookSnapshot,
   PnlHistoryPoint,
@@ -179,6 +204,7 @@ import type {
   Position,
   RiskContext,
   TradingSignal,
+  WhalePositioningRatioPoint,
 } from './types.ts';
 
 function makeTestCandles(
@@ -7072,5 +7098,1979 @@ test('calculateADX uses Wilder smoothing on strong trends, calculateVWAP sanitiz
   assert.equal(gapped.staleCandles, true);
   assert.equal(gapped.safeToStitchLiveTick, false);
 });
+
+test('Causal Alpha Fusion v6: zero look-ahead causality on ema200/hurst/squeeze/divergence, backtester cache equivalence & smart route propagation', async () => {
+  const {
+    STRATEGY_CATALOG,
+    buildConfluenceSeries,
+    computeAdaptiveConfluenceLiveSnapshot,
+    evaluateInstitutionalStrategyAtBar,
+  } = await import('./adaptiveConfluence.ts');
+  const {
+    benchmarkAllStrategies,
+    optimizeStrategyWalkForward,
+    selectEmpiricalWinningBacktest,
+  } = await import('./backtester.ts');
+  const { buildDeepVerifiedOpportunity } = await import('./marketScreener.ts');
+
+  const baseMs = Date.UTC(2026, 2, 1, 0, 0, 0);
+  // Deterministic wavy uptrend + pullback + sweep structure over 130 bars
+  const bars = Array.from({ length: 130 }, (_, i) => {
+    const wave = Math.sin(i / 4.2) * 1.45 + (i % 19 === 0 ? -2.2 : 0);
+    const drift = i < 70 ? i * 0.35 : 24.5 + (i - 70) * 0.28;
+    const close = 100 + drift + wave;
+    const open = i === 0 ? close - 0.3 : 100 + (i - 1 < 70 ? (i - 1) * 0.35 : 24.5 + (i - 71) * 0.28);
+    const high = Math.max(open, close) + 1.15;
+    const low = Math.min(open, close) - (i === 94 ? 2.6 : 1.05);
+    return {
+      timestamp: baseMs + i * 3600_000,
+      open,
+      high,
+      low,
+      close,
+      volume: 1200 + (i % 11) * 180 + (i === 94 ? 2400 : 0),
+    };
+  });
+
+  const truncBars = bars.slice(0, 95);
+  const fullSeries = buildConfluenceSeries(bars);
+  const truncSeries = buildConfluenceSeries(truncBars);
+  const idx = 94;
+
+  // Progressive EMA200 + v6 causal telemetry fields at bar idx=94 must match identically when future bars [95..129] are hidden
+  assert.ok(
+    Math.abs(fullSeries.ema200[idx] - truncSeries.ema200[idx]) < 1e-9,
+    'ema200 must be strictly causal and independent of future array length',
+  );
+  assert.equal(fullSeries.squeezeState[idx], truncSeries.squeezeState[idx]);
+  assert.equal(fullSeries.sweepSignal[idx], truncSeries.sweepSignal[idx]);
+  assert.equal(fullSeries.fvgSignal[idx], truncSeries.fvgSignal[idx]);
+  assert.equal(fullSeries.divergenceSignal[idx], truncSeries.divergenceSignal[idx]);
+  assert.equal(fullSeries.synthHtfBias[idx], truncSeries.synthHtfBias[idx]);
+  assert.ok(Math.abs(fullSeries.hurst36[idx] - truncSeries.hurst36[idx]) < 1e-9);
+
+  for (const s of STRATEGY_CATALOG) {
+    const evalFull = evaluateInstitutionalStrategyAtBar({
+      strategyId: s.id,
+      candles: bars,
+      series: fullSeries,
+      index: idx,
+      marketType: 'PERPETUAL',
+      baseStopAtrMult: 1.65,
+      baseTpAtrMult: 2.75,
+    });
+    const evalTrunc = evaluateInstitutionalStrategyAtBar({
+      strategyId: s.id,
+      candles: truncBars,
+      series: truncSeries,
+      index: idx,
+      marketType: 'PERPETUAL',
+      baseStopAtrMult: 1.65,
+      baseTpAtrMult: 2.75,
+    });
+    assert.deepEqual(
+      evalFull,
+      evalTrunc,
+      `Strategy ${s.id} must produce bit-identical causal output regardless of future candles`,
+    );
+  }
+
+  // Verify live snapshot populates CausalAlphaTelemetry and preserves 5 factors
+  const indicators = computeAllIndicators(bars);
+  const liveSnap = computeAdaptiveConfluenceLiveSnapshot({
+    candles: bars,
+    indicators,
+    regime: 'STRONG_BULL',
+    marketType: 'PERPETUAL',
+  });
+  assert.equal(liveSnap.factors.length, 5);
+  assert.ok(liveSnap.alphaTelemetry !== undefined);
+  assert.ok(
+    liveSnap.alphaTelemetry.bayesianWinProbPct >= 35 &&
+      liveSnap.alphaTelemetry.bayesianWinProbPct <= 78,
+  );
+
+  // Verify cached runBacktest matches uncached runBacktest identically
+  const baseCfg = {
+    symbol: 'BTC/USDT',
+    timeframe: '1h',
+    marketType: 'PERPETUAL' as const,
+    initialCapitalUsd: 10_000,
+    riskPerTradePct: 1,
+    leverage: 2,
+    feeRateBps: 5,
+    slippageBps: 3,
+    fundingRatePer8hPct: 0.01,
+    stopLossAtrMult: 1.65,
+    takeProfitAtrMult: 2.75,
+    monteCarloRuns: 15,
+    useTrailingProfitLock: true,
+  };
+  const uncachedEnsemble = runBacktest(
+    bars,
+    { ...baseCfg, strategyId: 'INSTITUTIONAL_ALPHA_ENSEMBLE' },
+    'UnitTest',
+  );
+  const benchmark = benchmarkAllStrategies(bars, baseCfg, 'UnitTest');
+  const cachedEnsembleEntry = benchmark.entries.find(
+    (e) => e.strategyId === 'INSTITUTIONAL_ALPHA_ENSEMBLE',
+  );
+  assert.ok(cachedEnsembleEntry !== undefined);
+  assert.equal(cachedEnsembleEntry.result.totalTrades, uncachedEnsemble.totalTrades);
+  assert.equal(cachedEnsembleEntry.result.netProfitUsd, uncachedEnsemble.netProfitUsd);
+  assert.equal(cachedEnsembleEntry.result.winRatePct, uncachedEnsemble.winRatePct);
+
+  const empirical = selectEmpiricalWinningBacktest(bars, baseCfg, 'UnitTest');
+  assert.ok(STRATEGY_CATALOG.some((s) => s.id === empirical.bestStrategyId));
+
+  const wf = optimizeStrategyWalkForward(
+    bars,
+    {
+      symbol: baseCfg.symbol,
+      timeframe: baseCfg.timeframe,
+      marketType: baseCfg.marketType,
+      initialCapitalUsd: baseCfg.initialCapitalUsd,
+      riskPerTradePct: baseCfg.riskPerTradePct,
+      leverage: baseCfg.leverage,
+      feeRateBps: baseCfg.feeRateBps,
+      slippageBps: baseCfg.slippageBps,
+      fundingRatePer8hPct: baseCfg.fundingRatePer8hPct,
+      monteCarloRuns: 20,
+    },
+    'UnitTest-WF',
+  );
+  assert.equal(wf.candidatesEvaluated, 20);
+  assert.ok(Number.isFinite(wf.fullHistoryResult.winRatePct));
+
+  // Verify Multi-Agent pipeline enriches fundingCrowdFuel, analogMemorySummary, bestEmpiricalStrategy & executionRoutePlan
+  const nowTs = Date.now();
+  const livePrice = bars[bars.length - 1].close;
+  const agents = createInitialAgentRegistry(new Date(nowTs).toISOString());
+  const ticker = {
+    symbol: 'BTC/USDT',
+    baseAsset: 'BTC',
+    quoteAsset: 'USDT',
+    exchange: 'Binance',
+    marketType: 'PERPETUAL' as const,
+    lastPrice: livePrice,
+    bidPrice: livePrice - 0.05,
+    askPrice: livePrice + 0.05,
+    high24h: livePrice + 5,
+    low24h: livePrice - 5,
+    change24hPct: 2.1,
+    volume24hUsd: 800_000_000,
+    spreadBps: 0.8,
+    volatility24hPct: 3.4,
+    fundingRatePct: -0.025,
+    openInterestUsd: 350_000_000,
+    liquidityScore: 92,
+    regime: 'STRONG_BULL' as const,
+    rsi14: indicators.rsi14,
+    latencyMs: 22,
+    tickSize: 0.01,
+    lotSize: 0.001,
+    minOrderUsd: 5,
+    maxLeverage: 50,
+    dataStatus: 'LIVE_EXCHANGE' as const,
+    tradingStatus: 'TRADING' as const,
+    sourceLabel: 'Binance Futures REST',
+    timestampUtc: nowTs,
+  };
+  const orderBook = {
+    symbol: 'BTC/USDT',
+    exchange: 'Binance',
+    bids: [
+      { price: livePrice - 0.05, quantity: 120, totalUsd: (livePrice - 0.05) * 120 },
+      { price: livePrice - 0.15, quantity: 220, totalUsd: (livePrice - 0.15) * 220 },
+      { price: livePrice - 0.25, quantity: 300, totalUsd: (livePrice - 0.25) * 300 },
+    ],
+    asks: [
+      { price: livePrice + 0.05, quantity: 60, totalUsd: (livePrice + 0.05) * 60 },
+      { price: livePrice + 0.15, quantity: 90, totalUsd: (livePrice + 0.15) * 90 },
+      { price: livePrice + 0.25, quantity: 110, totalUsd: (livePrice + 0.25) * 110 },
+    ],
+    imbalanceRatio: 0.42,
+    spreadBps: 0.8,
+    dataStatus: 'LIVE_EXCHANGE' as const,
+    timestampUtc: nowTs,
+  };
+  const sig = runMultiAgentDecisionPipeline({
+    ticker,
+    candles: bars,
+    orderBook,
+    riskConfig: DEFAULT_RISK_CONFIG,
+    riskContext: {
+      tradingMode: 'PAPER',
+      accountEquityUsd: 10_000,
+      availableBalanceUsd: 9_500,
+      dailyPnlPct: 0,
+      weeklyPnlPct: 0,
+      currentDrawdownPct: 0,
+      openPositions: [],
+      recentIdempotencyKeys: [],
+    },
+    agents,
+    bestEmpiricalStrategy: {
+      id: empirical.bestStrategyId,
+      label: empirical.bestStrategyLabel,
+    },
+    analogMemorySummary: {
+      matchCount: 4,
+      resolvedCount: 4,
+      winCount: 3,
+      lossCount: 1,
+      analogWinRatePct: 75,
+      avgRMultiple: 1.4,
+      avgSimilarityPct: 78,
+      topMatchSymbol: 'BTC/USDT',
+    },
+  });
+
+  assert.equal(sig.quantAlpha?.alphaTelemetry?.fundingCrowdFuel, 'SHORT_SQUEEZE_FUEL');
+  assert.equal(sig.bestEmpiricalStrategyId, empirical.bestStrategyId);
+  assert.equal(sig.analogMemorySummary?.analogWinRatePct, 75);
+  assert.ok(sig.executionRoutePlan !== undefined);
+
+  const opp = buildDeepVerifiedOpportunity({
+    stage1: {
+      rank: 1,
+      symbol: 'BTC/USDT',
+      baseAsset: 'BTC',
+      quoteAsset: 'USDT',
+      exchange: 'Binance',
+      exchangeId: 'binance',
+      marketType: 'PERPETUAL',
+      lastPrice: livePrice,
+      bidPrice: livePrice - 0.05,
+      askPrice: livePrice + 0.05,
+      change24hPct: 2.1,
+      volume24hUsd: 800_000_000,
+      spreadBps: 0.8,
+      volatility24hPct: 3.4,
+      rangePositionPct: 72,
+      fundingRatePct: -0.025,
+      openInterestUsd: 350_000_000,
+      maxLeverage: 50,
+      archetype: 'SHORT_SQUEEZE',
+      preScreenScore: 84,
+      liquidityScore: 92,
+      deepVerified: false,
+      direction: 'LONG',
+      signalState: 'PRE_SCREEN',
+      confluenceScore: 76,
+      htfAlignment: 'ALIGNED_BULL',
+      expectedValueR: 0.4,
+      riskReward: 2.0,
+      recommendedRiskPct: 0.5,
+      entryPrice: livePrice,
+      stopLoss: 0,
+      takeProfit: 0,
+      backtestWinRatePct: null,
+      backtestProfitFactor: null,
+      backtestReturnPct: null,
+      backtestTradesCount: 0,
+      compositeAlphaScore: 84,
+      reasoningSummary: 'pre',
+    },
+    signal: sig,
+    backtest: empirical.bestResult,
+    liveTicker: ticker,
+  });
+  assert.equal(opp.winningStrategyId, empirical.bestStrategyId);
+  assert.equal(opp.hurstExponent, sig.quantAlpha?.alphaTelemetry?.hurstExponent);
+
+  const autoEval = evaluateAutoExecutionCandidate({
+    config: DEFAULT_AUTO_EXECUTION_CONFIG,
+    tradingMode: 'FULL_AUTO',
+    opportunity: opp,
+    ticker,
+    signal: sig,
+    riskConfig: DEFAULT_RISK_CONFIG,
+    portfolio: {
+      mode: 'PAPER',
+      initialEquityUsd: 10_000,
+      totalEquityUsd: 10_000,
+      availableBalanceUsd: 9_500,
+      usedMarginUsd: 0,
+      realizedPnlUsd: 0,
+      unrealizedPnlUsd: 0,
+      totalFeesUsd: 0,
+      dailyPnlPct: 0,
+      weeklyPnlPct: 0,
+      peakEquityUsd: 10_000,
+      currentDrawdownPct: 0,
+      winCount: 6,
+      lossCount: 4,
+      totalClosedTrades: 10,
+      winRatePct: 60,
+    },
+    openPositions: [],
+    tradesExecutedLastHour: 0,
+    recentIdempotencyKeys: [],
+    nowMs: nowTs,
+  });
+  assert.equal(
+    autoEval.orderRequest.executionRoute,
+    sig.executionRoutePlan?.routeMode ?? 'DIRECT',
+  );
+});
+
+test('Spot CVD vs Futures OI-Funding Engine: accurately separates Organic Spot Breakout vs Leveraged Pump Trap, Short Squeeze Fuel, and Long Liquidation Flush', () => {
+  const nowTs = Date.now();
+  const baseTime = nowTs - 40 * 3600_000;
+
+  const mkBarSeries = (
+    count: number,
+    opts: { priceDrift: number; clvBias: 'BULL' | 'BEAR' | 'FLAT'; baseVol?: number },
+  ): Candle[] => {
+    const out: Candle[] = [];
+    let px = 100;
+    for (let i = 0; i < count; i++) {
+      const open = px;
+      const close = Math.max(10, Number((px * (1 + opts.priceDrift)).toFixed(4)));
+      const range = Math.max(0.4, Math.abs(close - open) + open * 0.01);
+      let high = Math.max(open, close) + range * 0.15;
+      let low = Math.min(open, close) - range * 0.15;
+      if (opts.clvBias === 'BULL') {
+        // Close near absolute top of candle (high CLV buying absorption)
+        high = Math.max(open, close) + range * 0.05;
+        low = Math.min(open, close) - range * 0.95;
+      } else if (opts.clvBias === 'BEAR') {
+        // Close near absolute bottom of candle (negative CLV distribution)
+        high = Math.max(open, close) + range * 0.95;
+        low = Math.min(open, close) - range * 0.05;
+      }
+      out.push({
+        timestamp: baseTime + i * 3600_000,
+        open,
+        high,
+        low,
+        close,
+        volume: (opts.baseVol ?? 1000) * (1 + (i % 3) * 0.12),
+      });
+      px = close;
+    }
+    return out;
+  };
+
+  const spotTicker = makeValidTicker({
+    symbol: 'SOL/USDT',
+    baseAsset: 'SOL',
+    exchange: 'Binance',
+    marketType: 'SPOT',
+    lastPrice: 120,
+    bidPrice: 119.95,
+    askPrice: 120.05,
+    openInterestUsd: null,
+    fundingRatePct: null,
+    timestampUtc: nowTs,
+  });
+  const perpTickerHealthy = makeValidTicker({
+    symbol: 'SOL/USDT',
+    baseAsset: 'SOL',
+    exchange: 'Binance',
+    marketType: 'PERPETUAL',
+    lastPrice: 120.04,
+    bidPrice: 120.0,
+    askPrice: 120.08,
+    openInterestUsd: 260_000_000,
+    fundingRatePct: 0.008,
+    timestampUtc: nowTs,
+  });
+
+  // 1) Organic Spot Breakout: strong Spot buying CLV + moderate OI growth + calm funding
+  const organicSpotCandles = mkBarSeries(30, { priceDrift: 0.005, clvBias: 'BULL' });
+  const organicPerpCandles = mkBarSeries(30, { priceDrift: 0.005, clvBias: 'BULL' });
+  const healthyOi: DerivativeOiPoint[] = Array.from({ length: 14 }, (_, idx) => ({
+    timestamp: nowTs - (13 - idx) * 3600_000,
+    openInterestUsd: Math.round(240_000_000 * (1 + idx * 0.006)),
+  }));
+  const organic = computeSpotOiFundingDivergence({
+    candles: organicPerpCandles,
+    ticker: perpTickerHealthy,
+    spotCandles: organicSpotCandles,
+    spotTicker,
+    derivCandles: organicPerpCandles,
+    derivTicker: perpTickerHealthy,
+    oiHistory: healthyOi,
+  });
+  assert.equal(organic.regime, 'ORGANIC_SPOT_BREAKOUT');
+  assert.equal(organic.verdictDirection, 'LONG');
+  assert.ok(organic.authenticityScore >= 72);
+  assert.ok((organic.spotCvdDeltaPct ?? 0) > 15);
+  assert.equal(organic.leverageCapMultiplier, 1);
+  assert.ok(organic.confidenceAdjustment >= 8);
+  assert.equal(organic.oiDataStatus, 'LIVE_HISTORY');
+
+  // 2) Leveraged Pump Trap: price & Perp CVD surging + OI spiking + high funding, while Spot sells into rally
+  const trapSpotCandles = mkBarSeries(30, { priceDrift: 0.004, clvBias: 'BEAR' });
+  const trapPerpCandles = mkBarSeries(30, { priceDrift: 0.004, clvBias: 'BULL' });
+  const trapPerpTicker = {
+    ...perpTickerHealthy,
+    lastPrice: 120.22,
+    fundingRatePct: 0.055,
+    openInterestUsd: 330_000_000,
+  };
+  const spikeOi: DerivativeOiPoint[] = Array.from({ length: 14 }, (_, idx) => ({
+    timestamp: nowTs - (13 - idx) * 3600_000,
+    openInterestUsd: Math.round(260_000_000 * (1 + idx * 0.02)),
+  }));
+  const trap = computeSpotOiFundingDivergence({
+    candles: trapPerpCandles,
+    ticker: trapPerpTicker,
+    spotCandles: trapSpotCandles,
+    spotTicker,
+    derivCandles: trapPerpCandles,
+    derivTicker: trapPerpTicker,
+    oiHistory: spikeOi,
+  });
+  assert.equal(trap.regime, 'LEVERAGED_PUMP_TRAP');
+  assert.ok(trap.authenticityScore <= 38);
+  assert.equal(trap.leverageCapMultiplier, 0.5);
+  assert.ok(trap.confidenceAdjustment <= -9);
+  assert.ok((trap.spotVsPerpLeadPct ?? 0) < -20);
+
+  // 3) Short Squeeze Fuel: negative funding + backwardation basis while Spot holds firm
+  const squeezeSpotCandles = mkBarSeries(30, { priceDrift: 0.002, clvBias: 'BULL' });
+  const squeezePerpTicker = {
+    ...perpTickerHealthy,
+    lastPrice: 119.86, // -11.7 bps discount vs Spot 120
+    fundingRatePct: -0.026,
+  };
+  const squeeze = computeSpotOiFundingDivergence({
+    candles: squeezeSpotCandles,
+    ticker: squeezePerpTicker,
+    spotCandles: squeezeSpotCandles,
+    spotTicker,
+    derivCandles: squeezeSpotCandles,
+    derivTicker: squeezePerpTicker,
+    oiHistory: healthyOi,
+  });
+  assert.equal(squeeze.regime, 'SHORT_SQUEEZE_FUEL');
+  assert.equal(squeeze.verdictDirection, 'LONG');
+  assert.ok(squeeze.confidenceAdjustment > 0);
+
+  // 4) Long Liquidation Flush: sharp price drop + OI flushing downward while Spot stabilizes
+  const flushSpotCandles = mkBarSeries(30, { priceDrift: -0.004, clvBias: 'BULL' });
+  const flushPerpCandles = mkBarSeries(30, { priceDrift: -0.004, clvBias: 'BEAR' });
+  const flushOi: DerivativeOiPoint[] = Array.from({ length: 14 }, (_, idx) => ({
+    timestamp: nowTs - (13 - idx) * 3600_000,
+    openInterestUsd: Math.round(300_000_000 * (1 - idx * 0.015)),
+  }));
+  const flush = computeSpotOiFundingDivergence({
+    candles: flushPerpCandles,
+    ticker: perpTickerHealthy,
+    spotCandles: flushSpotCandles,
+    spotTicker,
+    derivCandles: flushPerpCandles,
+    derivTicker: perpTickerHealthy,
+    oiHistory: flushOi,
+  });
+  assert.equal(flush.regime, 'LONG_LIQUIDATION_FLUSH');
+  assert.equal(flush.verdictDirection, 'LONG');
+  assert.ok((flush.oiChangePct ?? 0) <= -3.5);
+
+  // 5) Zero-Fabrication & Strict Causality verification
+  const spotOnly = computeSpotOiFundingDivergence({
+    candles: organicSpotCandles,
+    ticker: spotTicker,
+    spotCandles: organicSpotCandles,
+    spotTicker,
+    oiHistory: [], // spot-only: no derivative OI
+  });
+  assert.equal(spotOnly.oiDataStatus, 'UNAVAILABLE');
+  assert.equal(spotOnly.oiChangePct, null);
+  assert.equal(spotOnly.fundingRatePct, null);
+  assert.equal(spotOnly.openInterestUsdM, null);
+  assert.equal(computeRealOiChangePct([{ timestamp: nowTs, openInterestUsd: 1_000_000 }]).oiChangePct, null);
+
+  const prefixOnly = computeSpotOiFundingDivergence({
+    candles: organicPerpCandles.slice(0, 22),
+    ticker: perpTickerHealthy,
+    spotCandles: organicSpotCandles.slice(0, 22),
+    spotTicker,
+    derivCandles: organicPerpCandles.slice(0, 22),
+    derivTicker: perpTickerHealthy,
+    oiHistory: healthyOi.slice(0, 10),
+  });
+  // Mutated suffix candles after idx 21 must never affect computation on slice(0, 22)
+  assert.equal(prefixOnly.spotCvdDeltaPct, computeSpotOiFundingDivergence({
+    candles: [...organicPerpCandles, ...mkBarSeries(5, { priceDrift: -0.1, clvBias: 'BEAR' })].slice(0, 22),
+    ticker: perpTickerHealthy,
+    spotCandles: [...organicSpotCandles, ...mkBarSeries(5, { priceDrift: -0.1, clvBias: 'BEAR' })].slice(0, 22),
+    spotTicker,
+    derivCandles: [...organicPerpCandles, ...mkBarSeries(5, { priceDrift: -0.1, clvBias: 'BEAR' })].slice(0, 22),
+    derivTicker: perpTickerHealthy,
+    oiHistory: healthyOi.slice(0, 10),
+  }).spotCvdDeltaPct);
+});
+
+test('Spot CVD vs OI-Funding Integration: pipeline vetos FOMO longs during LEVERAGED_PUMP_TRAP, scales leverage 0.5x, and auto-exec blocks trap entry', () => {
+  const nowTs = Date.now();
+  const baseTime = nowTs - 65 * 3600_000;
+  // Uptrending Perp candles with strong close highs, while Spot candles fade/distribute heavily
+  const perpCandles: Candle[] = [];
+  const spotCandles: Candle[] = [];
+  let px = 100;
+  for (let i = 0; i < 65; i++) {
+    const open = px;
+    const close = Number((px * (i > 48 ? 1.005 : 1.001)).toFixed(4));
+    const range = Math.max(0.5, close * 0.015);
+    perpCandles.push({
+      timestamp: baseTime + i * 3600_000,
+      open,
+      high: close + range * 0.04,
+      low: Math.min(open, close) - range * 0.9,
+      close,
+      volume: 4500,
+    });
+    spotCandles.push({
+      timestamp: baseTime + i * 3600_000,
+      open,
+      high: Math.max(open, close) + range * 0.95,
+      low: close - range * 0.04,
+      close,
+      volume: 3000,
+    });
+    px = close;
+  }
+
+  const lastPx = perpCandles[perpCandles.length - 1].close;
+  const perpTicker = makeValidTicker({
+    symbol: 'BTC/USDT',
+    baseAsset: 'BTC',
+    exchange: 'Binance',
+    marketType: 'PERPETUAL',
+    lastPrice: lastPx,
+    bidPrice: lastPx - 0.05,
+    askPrice: lastPx + 0.05,
+    spreadBps: 0.9,
+    liquidityScore: 95,
+    volume24hUsd: 950_000_000,
+    fundingRatePct: 0.058,
+    openInterestUsd: 420_000_000,
+    timestampUtc: nowTs,
+  });
+  const spotTicker = makeValidTicker({
+    symbol: 'BTC/USDT',
+    baseAsset: 'BTC',
+    exchange: 'Binance',
+    marketType: 'SPOT',
+    lastPrice: lastPx * 0.9985,
+    bidPrice: lastPx * 0.9984,
+    askPrice: lastPx * 0.9986,
+    openInterestUsd: null,
+    fundingRatePct: null,
+    timestampUtc: nowTs,
+  });
+  const spikeOi: DerivativeOiPoint[] = Array.from({ length: 14 }, (_, idx) => ({
+    timestamp: nowTs - (13 - idx) * 3600_000,
+    openInterestUsd: Math.round(330_000_000 * (1 + idx * 0.019)),
+  }));
+  const book: OrderBookSnapshot = {
+    symbol: 'BTC/USDT',
+    exchange: 'Binance',
+    timestampUtc: nowTs,
+    bids: [{ price: lastPx - 0.05, quantity: 30, totalUsd: 30 * lastPx }],
+    asks: [{ price: lastPx + 0.05, quantity: 22, totalUsd: 22 * lastPx }],
+    spreadBps: 0.9,
+    imbalanceRatio: 0.16,
+    dataStatus: 'LIVE_EXCHANGE',
+  };
+
+  const trapSignal = runMultiAgentDecisionPipeline({
+    ticker: perpTicker,
+    candles: perpCandles,
+    htfCandles: perpCandles,
+    orderBook: book,
+    riskConfig: { ...DEFAULT_RISK_CONFIG, defaultLeverage: 10 },
+    riskContext: makeBaseContext(),
+    agents: createInitialAgentRegistry(new Date(nowTs).toISOString()),
+    allTickers: [perpTicker, spotTicker],
+    spotCandles,
+    spotTicker,
+    derivCandles: perpCandles,
+    derivTicker: perpTicker,
+    oiHistory: spikeOi,
+  });
+
+  assert.equal(trapSignal.quantIntel?.spotOiDivergence?.regime, 'LEVERAGED_PUMP_TRAP');
+  assert.equal(trapSignal.quantIntel?.spotOiDivergence?.leverageCapMultiplier, 0.5);
+  // De-leveraging halves effective leverage (10 -> 5) and blocks LONG FOMO trap
+  assert.ok(trapSignal.leverage <= 5);
+  assert.notEqual(trapSignal.direction, 'LONG');
+  assert.equal(trapSignal.state, 'REJECTED');
+
+  // Auto Execution guard must also reject any synthetic LONG signal if Spot-OI shows LEVERAGED_PUMP_TRAP
+  const forcedLongTrapSignal: TradingSignal = {
+    ...trapSignal,
+    direction: 'LONG',
+    state: 'APPROVED',
+    confidenceScore: 85,
+    expectedValueR: 0.6,
+    riskReward: 2.2,
+    htfAlignment: 'ALIGNED_BULL',
+  };
+  const trapOpp = buildDeepVerifiedOpportunity({
+    stage1: {
+      rank: 1,
+      symbol: 'BTC/USDT',
+      baseAsset: 'BTC',
+      quoteAsset: 'USDT',
+      exchange: 'Binance',
+      exchangeId: 'binance',
+      marketType: 'PERPETUAL',
+      lastPrice: lastPx,
+      bidPrice: lastPx - 0.05,
+      askPrice: lastPx + 0.05,
+      change24hPct: 4.5,
+      volume24hUsd: 950_000_000,
+      spreadBps: 0.9,
+      volatility24hPct: 3.5,
+      rangePositionPct: 92,
+      fundingRatePct: 0.058,
+      openInterestUsd: 420_000_000,
+      maxLeverage: 20,
+      archetype: 'MOMENTUM_BREAKOUT',
+      preScreenScore: 82,
+      liquidityScore: 95,
+      deepVerified: false,
+      direction: 'LONG',
+      signalState: 'PRE_SCREEN',
+      confluenceScore: 80,
+      htfAlignment: 'ALIGNED_BULL',
+      expectedValueR: 0.6,
+      riskReward: 2.2,
+      recommendedRiskPct: 0.5,
+      entryPrice: lastPx,
+      stopLoss: lastPx * 0.97,
+      takeProfit: lastPx * 1.07,
+      backtestWinRatePct: null,
+      backtestProfitFactor: null,
+      backtestReturnPct: null,
+      backtestTradesCount: 0,
+      compositeAlphaScore: 82,
+      reasoningSummary: 'test',
+    },
+    signal: forcedLongTrapSignal,
+    backtest: null,
+    liveTicker: perpTicker,
+  });
+  assert.equal(trapOpp.spotOiRegime, 'LEVERAGED_PUMP_TRAP');
+
+  const blockedAuto = evaluateAutoExecutionCandidate({
+    config: DEFAULT_AUTO_EXECUTION_CONFIG,
+    tradingMode: 'FULL_AUTO',
+    opportunity: trapOpp,
+    ticker: perpTicker,
+    signal: forcedLongTrapSignal,
+    riskConfig: DEFAULT_RISK_CONFIG,
+    portfolio: {
+      mode: 'PAPER',
+      initialEquityUsd: 10_000,
+      totalEquityUsd: 10_000,
+      availableBalanceUsd: 9_500,
+      usedMarginUsd: 0,
+      realizedPnlUsd: 0,
+      unrealizedPnlUsd: 0,
+      totalFeesUsd: 0,
+      dailyPnlPct: 0,
+      weeklyPnlPct: 0,
+      peakEquityUsd: 10_000,
+      currentDrawdownPct: 0,
+      winCount: 5,
+      lossCount: 3,
+      totalClosedTrades: 8,
+      winRatePct: 62.5,
+    },
+    openPositions: [],
+    tradesExecutedLastHour: 0,
+    recentIdempotencyKeys: [],
+    nowMs: nowTs,
+  });
+  assert.equal(blockedAuto.passed, false);
+  assert.ok(blockedAuto.gateFailures.some((f) => f.includes('Bẫy đòn bẩy Perp')));
+});
+
+test('Whale Capital Flow & Early Pump/Dump Manipulation Engine: detects Early Ignition Pump, Spoof Pump Trap, Shark Accumulation, Coordinated Dump, Zero-Fabrication, and Market-Wide Rotation', () => {
+  const nowTs = Date.now();
+  const baseTime = nowTs - 36 * 3600_000;
+
+  const mkCandles = (count: number, drift: number, clvBias: 'BULL' | 'BEAR' | 'FLAT'): Candle[] => {
+    const out: Candle[] = [];
+    let px = 100;
+    for (let i = 0; i < count; i++) {
+      const open = px;
+      const close = Number((px * (1 + drift)).toFixed(4));
+      const range = Math.max(0.4, Math.abs(close - open) + open * 0.01);
+      const high =
+        clvBias === 'BEAR'
+          ? Math.max(open, close) + range * 0.9
+          : Math.max(open, close) + range * 0.08;
+      const low =
+        clvBias === 'BULL'
+          ? Math.min(open, close) - range * 0.9
+          : Math.min(open, close) - range * 0.08;
+      out.push({
+        timestamp: baseTime + i * 3600_000,
+        open,
+        high,
+        low,
+        close,
+        volume: 3000 + (i % 4) * 200,
+      });
+      px = close;
+    }
+    return out;
+  };
+
+  const ticker = makeValidTicker({
+    symbol: 'SOL/USDT',
+    baseAsset: 'SOL',
+    exchange: 'Binance',
+    marketType: 'PERPETUAL',
+    lastPrice: 120,
+    bidPrice: 119.95,
+    askPrice: 120.05,
+    volume24hUsd: 200_000_000, // adaptive whale threshold = clamp(200M * 0.00015, 5k, 50k) = 30,000
+    change24hPct: 4.5,
+    fundingRatePct: 0.01,
+    timestampUtc: nowTs,
+  });
+
+  // 1) EARLY_IGNITION_PUMP: Live whale buy prints accelerating sharply in recent 20% tape
+  const baseTrades: ExchangeTradePrint[] = [];
+  for (let i = 0; i < 24; i++) {
+    baseTrades.push({
+      id: `T-BASE-${i}`,
+      timestamp: nowTs - 600_000 + i * 20_000, // slow baseline spacing (20s)
+      price: 119.5 + i * 0.02,
+      quantity: 40,
+      notionalUsd: 4_800,
+      side: i % 2 === 0 ? 'BUY' : 'SELL',
+    });
+  }
+  for (let i = 0; i < 8; i++) {
+    baseTrades.push({
+      id: `T-IGN-${i}`,
+      timestamp: nowTs - 8_000 + i * 1_000, // high velocity 1s cadence + big $60k whale buys
+      price: 120.0 + i * 0.05,
+      quantity: 500,
+      notionalUsd: 60_000,
+      side: 'BUY',
+    });
+  }
+  const posBull: WhalePositioningRatioPoint[] = [
+    {
+      timestamp: nowTs - 60_000,
+      topTraderLongShortRatio: 1.62,
+      globalLongShortRatio: 1.18,
+      takerBuySellRatio: 1.45,
+    },
+  ];
+  const earlyPump = computeWhaleCapitalFlow({
+    candles: mkCandles(30, 0.003, 'BULL'),
+    ticker,
+    recentTrades: baseTrades,
+    positioningHistory: posBull,
+  });
+  assert.equal(earlyPump.phase, 'EARLY_IGNITION_PUMP');
+  assert.equal(earlyPump.verdictDirection, 'LONG');
+  assert.equal(earlyPump.earlyDetectionUrgency, 'CRITICAL_EARLY');
+  assert.equal(earlyPump.whaleThresholdUsd, 30_000);
+  assert.ok((earlyPump.whaleNetFlowUsd ?? 0) >= 400_000);
+  assert.ok((earlyPump.tradeVelocityRatio ?? 0) > 1.8);
+  assert.ok((earlyPump.smartVsRetailSpread ?? 0) > 0.3);
+  assert.equal(earlyPump.tapeDataStatus, 'LIVE_TRADES');
+  assert.equal(earlyPump.positioningStatus, 'LIVE_RATIOS');
+
+  // 2) SPOOF_PUMP_TRAP: L2 bid wall pulled twice before price ever touched wall + whales selling
+  const obSnap1: OrderBookSnapshot = {
+    symbol: 'SOL/USDT',
+    exchange: 'Binance',
+    timestampUtc: nowTs - 12_000,
+    bids: [
+      { price: 119.9, quantity: 100, totalUsd: 11_990 },
+      { price: 119.5, quantity: 100, totalUsd: 11_950 },
+      { price: 118.8, quantity: 4000, totalUsd: 475_200 }, // huge bid wall below bestBid
+      { price: 118.2, quantity: 3500, totalUsd: 413_700 },
+    ],
+    asks: [
+      { price: 120.1, quantity: 120, totalUsd: 14_412 },
+      { price: 120.5, quantity: 110, totalUsd: 13_255 },
+    ],
+    spreadBps: 1.6,
+    imbalanceRatio: 0.7,
+    dataStatus: 'LIVE_EXCHANGE',
+  };
+  const obSnap2: OrderBookSnapshot = {
+    ...obSnap1,
+    timestampUtc: nowTs - 6_000,
+    bids: [
+      { price: 120.0, quantity: 100, totalUsd: 12_000 },
+      { price: 119.6, quantity: 100, totalUsd: 11_960 },
+      // both $475k and $413k bid walls vanished while bestBid rose to 120.0 (never filled!)
+    ],
+  };
+  const obSnap3: OrderBookSnapshot = {
+    ...obSnap2,
+    timestampUtc: nowTs,
+    bids: [
+      { price: 120.05, quantity: 90, totalUsd: 10_804 },
+      { price: 119.7, quantity: 90, totalUsd: 10_773 },
+      { price: 118.9, quantity: 4200, totalUsd: 499_380 }, // flashed again
+    ],
+  };
+  const obSnap4: OrderBookSnapshot = {
+    ...obSnap3,
+    timestampUtc: nowTs + 2_000,
+    bids: [
+      { price: 120.1, quantity: 80, totalUsd: 9_608 },
+      { price: 119.8, quantity: 80, totalUsd: 9_584 },
+    ],
+  };
+  const spoofCheck = analyzeL2SpoofAndWalls([obSnap1, obSnap2, obSnap3], obSnap4);
+  assert.ok(spoofCheck.bidWallPullCount >= 3);
+  assert.equal(spoofCheck.dominantWallAction, 'BID_SPOOF_PULL');
+  assert.ok(spoofCheck.spoofRiskScore >= 60);
+
+  const whaleDumpTrades: ExchangeTradePrint[] = Array.from({ length: 20 }, (_, i) => ({
+    id: `T-TRAP-${i}`,
+    timestamp: nowTs - 20_000 + i * 1_000,
+    price: 120.1,
+    quantity: i < 8 ? 450 : 30,
+    notionalUsd: i < 8 ? 54_000 : 3_600,
+    side: i < 8 ? 'SELL' : 'BUY',
+  }));
+  const spoofTrap = computeWhaleCapitalFlow({
+    candles: mkCandles(30, 0.004, 'BEAR'),
+    ticker,
+    orderBookHistory: [obSnap1, obSnap2, obSnap3],
+    orderBook: obSnap4,
+    recentTrades: whaleDumpTrades,
+    positioningHistory: [
+      {
+        timestamp: nowTs,
+        topTraderLongShortRatio: 0.92,
+        globalLongShortRatio: 1.48,
+        takerBuySellRatio: 0.88,
+      },
+    ],
+  });
+  assert.equal(spoofTrap.phase, 'SPOOF_PUMP_TRAP');
+  assert.ok(spoofTrap.manipulationRiskScore >= 65);
+  assert.equal(spoofTrap.leverageCapMultiplier, 0.45);
+  assert.equal(spoofTrap.confidenceAdjustment, -14);
+
+  // 3) SHARK_ACCUMULATION: calm/slight pullback candles, net positive whale buys + top traders accumulating
+  const accumTrades: ExchangeTradePrint[] = Array.from({ length: 20 }, (_, i) => ({
+    id: `T-ACC-${i}`,
+    timestamp: nowTs - 120_000 + i * 6_000,
+    price: 119.0,
+    quantity: i % 2 === 0 ? 350 : 25,
+    notionalUsd: i % 2 === 0 ? 41_650 : 2_975,
+    side: i % 2 === 0 ? 'BUY' : 'SELL',
+  }));
+  const accum = computeWhaleCapitalFlow({
+    candles: mkCandles(30, -0.001, 'BULL'),
+    ticker,
+    recentTrades: accumTrades,
+    positioningHistory: posBull,
+  });
+  assert.equal(accum.phase, 'SHARK_ACCUMULATION');
+  assert.equal(accum.verdictDirection, 'LONG');
+  assert.ok(accum.smartMoneyScore >= 68);
+
+  // 4) COORDINATED_DUMP: intense whale selling + negative candles
+  const dumpTrades: ExchangeTradePrint[] = Array.from({ length: 22 }, (_, i) => ({
+    id: `T-DMP-${i}`,
+    timestamp: nowTs - 30_000 + i * 1_200,
+    price: 116.0 - i * 0.1,
+    quantity: i < 16 ? 500 : 20,
+    notionalUsd: i < 16 ? 58_000 : 2_300,
+    side: i < 16 ? 'SELL' : 'BUY',
+  }));
+  const coordDump = computeWhaleCapitalFlow({
+    candles: mkCandles(30, -0.008, 'BEAR'),
+    ticker,
+    recentTrades: dumpTrades,
+  });
+  assert.equal(coordDump.phase, 'COORDINATED_DUMP');
+  assert.equal(coordDump.verdictDirection, 'SHORT');
+
+  // 5) Zero-Fabrication Fallback: empty trade tape & positioning must NEVER invent USD whale flow or L/S ratios
+  const noTape = computeWhaleCapitalFlow({
+    candles: mkCandles(30, 0.001, 'BULL'),
+    ticker,
+    recentTrades: [],
+    positioningHistory: [],
+  });
+  assert.equal(noTape.tapeDataStatus, 'OHLCV_PROXY');
+  assert.equal(noTape.positioningStatus, 'UNAVAILABLE');
+  assert.equal(noTape.whaleNetFlowUsd, null);
+  assert.equal(noTape.retailNetFlowUsd, null);
+  assert.equal(noTape.takerBuyPct, null);
+  assert.equal(noTape.topTraderLongShortRatio, null);
+  assert.equal(noTape.globalLongShortRatio, null);
+
+  // 6) Market-Wide Capital Flow & Rotation Matrix: classifies RISK_ON_ALT_ROTATION vs BTC_DOMINANCE_SIPHON
+  const btcTicker = makeValidTicker({
+    symbol: 'BTC/USDT',
+    baseAsset: 'BTC',
+    exchange: 'Binance',
+    marketType: 'PERPETUAL',
+    lastPrice: 92_000,
+    change24hPct: 1.1,
+    volume24hUsd: 8_000_000_000,
+    timestampUtc: nowTs,
+  });
+  const suiSpot = makeValidTicker({
+    symbol: 'SUI/USDT',
+    baseAsset: 'SUI',
+    exchange: 'OKX',
+    marketType: 'SPOT',
+    lastPrice: 3.4,
+    change24hPct: 8.6,
+    volume24hUsd: 650_000_000,
+    timestampUtc: nowTs,
+  });
+  const arbPerp = makeValidTicker({
+    symbol: 'ARB/USDT',
+    baseAsset: 'ARB',
+    exchange: 'Bybit',
+    marketType: 'PERPETUAL',
+    lastPrice: 1.15,
+    change24hPct: 5.2,
+    volume24hUsd: 420_000_000,
+    fundingRatePct: 0.052, // overheated leverage trap signature
+    timestampUtc: nowTs,
+  });
+
+  const altRotation = computeMarketWideCapitalFlow({
+    tickers: [btcTicker, suiSpot, arbPerp],
+    whaleSignalsByPair: {
+      'SUI/USDT|SPOT|OKX': earlyPump,
+    },
+    nowMs: nowTs,
+  });
+  assert.equal(altRotation.rotationRegime, 'RISK_ON_ALT_ROTATION');
+  assert.ok(altRotation.altcoinsNetFlowBiasPct > altRotation.majorsNetFlowBiasPct);
+  assert.ok(altRotation.venueFlows.length >= 3);
+  assert.ok(altRotation.earlyWhaleAnomalies.some((a) => a.symbol === 'SUI/USDT'));
+
+  const btcSiphon = computeMarketWideCapitalFlow({
+    tickers: [
+      { ...btcTicker, change24hPct: 2.8 },
+      { ...suiSpot, change24hPct: -3.2 },
+      { ...arbPerp, change24hPct: -4.1 },
+    ],
+    nowMs: nowTs,
+  });
+  assert.equal(btcSiphon.rotationRegime, 'BTC_DOMINANCE_SIPHON');
+});
+
+test('Whale Capital Flow integration: Multi-Agent Pipeline ON_CHAIN_INTELLIGENCE vote + Spoof Trap veto, Market Screener ranking/fields, and Auto-Execution Guard', () => {
+  const nowTs = Date.now();
+  const baseTs = nowTs - 120 * 3600_000;
+  const bullCandles: Candle[] = [];
+  let px = 100;
+  for (let i = 0; i < 120; i++) {
+    const open = px;
+    const close = Number((px * (i > 95 ? 1.006 : 1.002)).toFixed(4));
+    const high = Number((Math.max(open, close) * 1.004).toFixed(4));
+    const low = Number((Math.min(open, close) * 0.996).toFixed(4));
+    bullCandles.push({
+      timestamp: baseTs + i * 3600_000,
+      open,
+      high,
+      low,
+      close,
+      volume: 4500 + (i % 5) * 400,
+    });
+    px = close;
+  }
+  const lastPx = bullCandles[bullCandles.length - 1].close;
+
+  const perpTicker = makeValidTicker({
+    symbol: 'SOL/USDT',
+    baseAsset: 'SOL',
+    exchange: 'Binance',
+    marketType: 'PERPETUAL',
+    lastPrice: lastPx,
+    bidPrice: Number((lastPx - 0.05).toFixed(4)),
+    askPrice: Number((lastPx + 0.05).toFixed(4)),
+    spreadBps: 1.5,
+    liquidityScore: 92,
+    volume24hUsd: 240_000_000,
+    change24hPct: 5.2,
+    fundingRatePct: 0.012,
+    openInterestUsd: 180_000_000,
+    timestampUtc: nowTs,
+  });
+
+  // Spoof trap L2 history (bid wall placed and pulled twice before price ever touched wall) + whale sell tape
+  const spoofSnap1: OrderBookSnapshot = {
+    symbol: 'SOL/USDT',
+    exchange: 'Binance',
+    timestampUtc: nowTs - 12_000,
+    bids: [
+      { price: Number((lastPx - 0.1).toFixed(4)), quantity: 50, totalUsd: 50 * lastPx },
+      { price: Number((lastPx - 1.2).toFixed(4)), quantity: 4000, totalUsd: 4000 * lastPx },
+    ],
+    asks: [
+      { price: Number((lastPx + 0.1).toFixed(4)), quantity: 60, totalUsd: 60 * lastPx },
+      { price: Number((lastPx + 0.9).toFixed(4)), quantity: 90, totalUsd: 90 * lastPx },
+    ],
+    spreadBps: 1.5,
+    imbalanceRatio: 0.45,
+    dataStatus: 'LIVE_EXCHANGE',
+  };
+  const spoofSnap2: OrderBookSnapshot = {
+    ...spoofSnap1,
+    timestampUtc: nowTs - 8_000,
+    bids: [
+      { price: Number((lastPx - 0.1).toFixed(4)), quantity: 52, totalUsd: 52 * lastPx },
+      { price: Number((lastPx - 1.2).toFixed(4)), quantity: 45, totalUsd: 45 * lastPx }, // 1st pull
+    ],
+    imbalanceRatio: -0.1,
+  };
+  const spoofSnap3: OrderBookSnapshot = {
+    ...spoofSnap1,
+    timestampUtc: nowTs - 4_000,
+    bids: [
+      { price: Number((lastPx - 0.1).toFixed(4)), quantity: 48, totalUsd: 48 * lastPx },
+      { price: Number((lastPx - 1.5).toFixed(4)), quantity: 4500, totalUsd: 4500 * lastPx }, // new wall placed
+    ],
+    imbalanceRatio: 0.48,
+  };
+  const spoofSnapFinal: OrderBookSnapshot = {
+    ...spoofSnap1,
+    timestampUtc: nowTs,
+    bids: [
+      { price: Number((lastPx - 0.1).toFixed(4)), quantity: 45, totalUsd: 45 * lastPx },
+      { price: Number((lastPx - 1.5).toFixed(4)), quantity: 40, totalUsd: 40 * lastPx }, // 2nd pull
+    ],
+    asks: [
+      { price: Number((lastPx + 0.1).toFixed(4)), quantity: 80, totalUsd: 80 * lastPx },
+      { price: Number((lastPx + 0.8).toFixed(4)), quantity: 95, totalUsd: 95 * lastPx },
+    ],
+    imbalanceRatio: -0.15,
+  };
+
+  const spoofSellTrades: ExchangeTradePrint[] = Array.from({ length: 20 }, (_, i) => ({
+    id: `SP-${i}`,
+    timestamp: nowTs - 60_000 + i * 2_500,
+    price: lastPx,
+    quantity: i < 14 ? 420 : 25,
+    notionalUsd: i < 14 ? 420 * lastPx : 25 * lastPx,
+    side: i < 14 ? 'SELL' : 'BUY',
+  }));
+  const posTrap: WhalePositioningRatioPoint[] = [
+    {
+      timestamp: nowTs - 60_000,
+      topTraderLongShortRatio: 0.82,
+      globalLongShortRatio: 1.75,
+      takerBuySellRatio: 0.72,
+    },
+  ];
+
+  const spoofSignal = runMultiAgentDecisionPipeline({
+    ticker: perpTicker,
+    candles: bullCandles,
+    htfCandles: bullCandles,
+    orderBook: spoofSnapFinal,
+    orderBookHistory: [spoofSnap1, spoofSnap2, spoofSnap3, spoofSnapFinal],
+    recentTrades: spoofSellTrades,
+    positioningHistory: posTrap,
+    riskConfig: { ...DEFAULT_RISK_CONFIG, defaultLeverage: 10 },
+    riskContext: makeBaseContext(),
+    agents: createInitialAgentRegistry(new Date(nowTs).toISOString()),
+  });
+
+  assert.equal(spoofSignal.debateRounds?.length, 7);
+  assert.equal(spoofSignal.debateRounds?.[6]?.phase, 'VERDICT');
+  const onChainVote = spoofSignal.agentVotes.find((v) => v.agentId === 'ON_CHAIN_INTELLIGENCE');
+  assert.ok(onChainVote);
+  assert.equal(onChainVote.stance, 'BEARISH');
+  assert.equal(spoofSignal.quantIntel?.whaleFlow?.phase, 'SPOOF_PUMP_TRAP');
+  assert.ok(spoofSignal.leverage <= 5);
+  assert.notEqual(spoofSignal.direction, 'LONG');
+  assert.equal(spoofSignal.state, 'REJECTED');
+
+  // Early Ignition Pump: accelerating whale buys + top traders leading long
+  const ignTrades: ExchangeTradePrint[] = [
+    ...Array.from({ length: 20 }, (_, i) => ({
+      id: `IG-BASE-${i}`,
+      timestamp: nowTs - 400_000 + i * 18_000,
+      price: lastPx * 0.995,
+      quantity: 30,
+      notionalUsd: 30 * lastPx,
+      side: (i % 2 === 0 ? 'BUY' : 'SELL') as 'BUY' | 'SELL',
+    })),
+    ...Array.from({ length: 8 }, (_, i) => ({
+      id: `IG-HOT-${i}`,
+      timestamp: nowTs - 8_000 + i * 900,
+      price: lastPx,
+      quantity: 550,
+      notionalUsd: 550 * lastPx,
+      side: 'BUY' as const,
+    })),
+  ];
+  const posBull: WhalePositioningRatioPoint[] = [
+    {
+      timestamp: nowTs - 60_000,
+      topTraderLongShortRatio: 1.68,
+      globalLongShortRatio: 1.15,
+      takerBuySellRatio: 1.55,
+    },
+  ];
+  const ignSignal = runMultiAgentDecisionPipeline({
+    ticker: perpTicker,
+    candles: bullCandles,
+    htfCandles: bullCandles,
+    orderBook: {
+      ...spoofSnapFinal,
+      bids: [{ price: Number((lastPx - 0.05).toFixed(4)), quantity: 220, totalUsd: 220 * lastPx }],
+      asks: [{ price: Number((lastPx + 0.05).toFixed(4)), quantity: 80, totalUsd: 80 * lastPx }],
+      imbalanceRatio: 0.45,
+    },
+    recentTrades: ignTrades,
+    positioningHistory: posBull,
+    riskConfig: { ...DEFAULT_RISK_CONFIG, defaultLeverage: 10 },
+    riskContext: makeBaseContext(),
+    agents: createInitialAgentRegistry(new Date(nowTs).toISOString()),
+  });
+
+  assert.equal(ignSignal.quantIntel?.whaleFlow?.phase, 'EARLY_IGNITION_PUMP');
+  const ignVote = ignSignal.agentVotes.find((v) => v.agentId === 'ON_CHAIN_INTELLIGENCE');
+  assert.equal(ignVote?.stance, 'BULLISH');
+  assert.ok(
+    (ignSignal.quantIntel?.compositeEdgeScore ?? 0) >
+      (spoofSignal.quantIntel?.compositeEdgeScore ?? 100),
+  );
+
+  // Market Screener propagates whale metrics & boosts aligned opportunity above trap
+  const stage1Template = {
+    rank: 1,
+    symbol: 'SOL/USDT',
+    baseAsset: 'SOL',
+    quoteAsset: 'USDT',
+    exchange: 'Binance',
+    exchangeId: 'binance',
+    marketType: 'PERPETUAL' as const,
+    lastPrice: lastPx,
+    bidPrice: Number((lastPx - 0.05).toFixed(4)),
+    askPrice: Number((lastPx + 0.05).toFixed(4)),
+    change24hPct: 5.2,
+    volume24hUsd: 240_000_000,
+    spreadBps: 1.5,
+    volatility24hPct: 3.8,
+    rangePositionPct: 86,
+    fundingRatePct: 0.012,
+    openInterestUsd: 180_000_000,
+    maxLeverage: 20,
+    archetype: 'MOMENTUM_BREAKOUT' as const,
+    preScreenScore: 84,
+    liquidityScore: 92,
+    deepVerified: false,
+    direction: 'LONG' as const,
+    signalState: 'PRE_SCREEN' as const,
+    confluenceScore: 82,
+    htfAlignment: 'ALIGNED_BULL' as const,
+    expectedValueR: 0.55,
+    riskReward: 2.2,
+    recommendedRiskPct: 0.5,
+    entryPrice: lastPx,
+    stopLoss: lastPx * 0.97,
+    takeProfit: lastPx * 1.066,
+    backtestWinRatePct: null,
+    backtestProfitFactor: null,
+    backtestReturnPct: null,
+    backtestTradesCount: 0,
+    compositeAlphaScore: 84,
+    reasoningSummary: 'test',
+  };
+
+  const ignOpp = buildDeepVerifiedOpportunity({
+    stage1: stage1Template,
+    signal: ignSignal,
+    backtest: null,
+    liveTicker: perpTicker,
+  });
+  assert.equal(ignOpp.whaleFlowPhase, 'EARLY_IGNITION_PUMP');
+  assert.ok((ignOpp.smartMoneyScore ?? 0) >= 65);
+  assert.ok((ignOpp.whaleNetFlowUsd ?? 0) > 0);
+  assert.ok((ignOpp.takerBuyPct ?? 0) > 60);
+
+  const forcedSpoofLongSignal: TradingSignal = {
+    ...spoofSignal,
+    direction: 'LONG',
+    state: 'APPROVED',
+    confidenceScore: 84,
+    expectedValueR: 0.5,
+    riskReward: 2.2,
+    htfAlignment: 'ALIGNED_BULL',
+  };
+  const spoofOpp = buildDeepVerifiedOpportunity({
+    stage1: stage1Template,
+    signal: forcedSpoofLongSignal,
+    backtest: null,
+    liveTicker: perpTicker,
+  });
+  assert.equal(spoofOpp.whaleFlowPhase, 'SPOOF_PUMP_TRAP');
+  assert.ok(ignOpp.compositeAlphaScore > spoofOpp.compositeAlphaScore);
+
+  const blockedSpoofAuto = evaluateAutoExecutionCandidate({
+    config: DEFAULT_AUTO_EXECUTION_CONFIG,
+    tradingMode: 'FULL_AUTO',
+    opportunity: spoofOpp,
+    ticker: perpTicker,
+    signal: forcedSpoofLongSignal,
+    riskConfig: DEFAULT_RISK_CONFIG,
+    portfolio: {
+      mode: 'PAPER',
+      initialEquityUsd: 10_000,
+      totalEquityUsd: 10_000,
+      availableBalanceUsd: 9_500,
+      usedMarginUsd: 0,
+      realizedPnlUsd: 0,
+      unrealizedPnlUsd: 0,
+      totalFeesUsd: 0,
+      dailyPnlPct: 0,
+      weeklyPnlPct: 0,
+      peakEquityUsd: 10_000,
+      currentDrawdownPct: 0,
+      winCount: 5,
+      lossCount: 3,
+      totalClosedTrades: 8,
+      winRatePct: 62.5,
+    },
+    openPositions: [],
+    tradesExecutedLastHour: 0,
+    recentIdempotencyKeys: [],
+    nowMs: nowTs,
+  });
+  assert.equal(blockedSpoofAuto.passed, false);
+  assert.ok(blockedSpoofAuto.gateFailures.some((f) => f.includes('SPOOF_PUMP_TRAP')));
+  assert.ok(blockedSpoofAuto.orderRequest.leverage <= Math.round(spoofSignal.leverage * 0.5));
+
+  // Regression check: WHALE_DISTRIBUTION triggered via Top/Retail L/S spread with positive whale tape net keeps +$ sign in rationale
+  const fadingCandles = bullCandles.map((c, idx) =>
+    idx >= bullCandles.length - 8
+      ? { ...c, close: c.low + (c.high - c.low) * 0.42 }
+      : c,
+  );
+  const posWhaleDivSignal = runMultiAgentDecisionPipeline({
+    ticker: perpTicker,
+    candles: fadingCandles,
+    htfCandles: fadingCandles,
+    orderBook: {
+      ...spoofSnapFinal,
+      bids: [{ price: Number((lastPx - 0.05).toFixed(4)), quantity: 100, totalUsd: 100 * lastPx }],
+      asks: [{ price: Number((lastPx + 0.05).toFixed(4)), quantity: 100, totalUsd: 100 * lastPx }],
+      imbalanceRatio: 0,
+    },
+    recentTrades: Array.from({ length: 24 }, (_, i) => ({
+      id: `DIV-${i}`,
+      timestamp: nowTs - 60_000 + i * 2_000,
+      price: lastPx,
+      quantity: i < 4 ? 360 : 30,
+      notionalUsd: (i < 4 ? 360 : 30) * lastPx,
+      side: i < 3 || i >= 10 ? ('BUY' as const) : ('SELL' as const),
+    })),
+    positioningHistory: [
+      {
+        timestamp: nowTs - 60_000,
+        topTraderLongShortRatio: 2.15,
+        globalLongShortRatio: 2.85,
+        takerBuySellRatio: 1.05,
+      },
+    ],
+    riskConfig: { ...DEFAULT_RISK_CONFIG, defaultLeverage: 10 },
+    riskContext: makeBaseContext(),
+    agents: createInitialAgentRegistry(new Date(nowTs).toISOString()),
+  });
+  assert.equal(posWhaleDivSignal.quantIntel?.whaleFlow?.phase, 'WHALE_DISTRIBUTION');
+  assert.ok((posWhaleDivSignal.quantIntel?.whaleFlow?.whaleNetFlowUsd ?? 0) > 0);
+  assert.ok(!posWhaleDivSignal.quantIntel?.whaleFlow?.rationale.includes('Whale xả ròng -'));
+  assert.ok(posWhaleDivSignal.quantIntel?.whaleFlow?.rationale.includes('+$'));
+});
+
+test('Self-Pruning & Dynamic Profit Allocation: prunes losing strategies/symbols, boosts Elite Alpha, and caps allocation <= maxRiskPerTradePct', () => {
+  const now = Date.UTC(2026, 11, 5, 12, 0, 0);
+  const ts = (minsAgo: number) => new Date(now - minsAgo * 60_000).toISOString();
+
+  const report = evaluateStrategyHealthFromOutcomes(
+    [
+      // 5 winning outcomes on INSTITUTIONAL_ALPHA_ENSEMBLE -> ELITE_ALPHA
+      { symbol: 'BTC/USDT', pnlUsd: 180, rMultiple: 1.8, closedAtUtc: ts(10), strategyName: 'AutoAlpha · Adaptive Confluence Alpha v6 (INSTITUTIONAL_ALPHA_ENSEMBLE)' },
+      { symbol: 'ETH/USDT', pnlUsd: 145, rMultiple: 1.45, closedAtUtc: ts(20), strategyName: 'INSTITUTIONAL_ALPHA_ENSEMBLE' },
+      { symbol: 'SOL/USDT', pnlUsd: 110, rMultiple: 1.1, closedAtUtc: ts(30), strategyName: 'Omnisent Elite Ensemble v6' },
+      { symbol: 'BTC/USDT', pnlUsd: 95, rMultiple: 0.95, closedAtUtc: ts(40), strategyName: 'INSTITUTIONAL_ALPHA_ENSEMBLE' },
+      { symbol: 'ETH/USDT', pnlUsd: -40, rMultiple: -0.4, closedAtUtc: ts(50), strategyName: 'INSTITUTIONAL_ALPHA_ENSEMBLE' },
+
+      // 5 losing outcomes on QUANT_LIQUIDITY_REVERSION + 3 consecutive losses on DOGE/USDT -> PRUNED_LOSING
+      { symbol: 'DOGE/USDT', pnlUsd: -90, rMultiple: -0.9, closedAtUtc: ts(5), strategyName: 'AutoAlpha · Adaptive Confluence Alpha v6 (QUANT_LIQUIDITY_REVERSION)' },
+      { symbol: 'DOGE/USDT', pnlUsd: -85, rMultiple: -0.85, closedAtUtc: ts(15), strategyName: 'QUANT_LIQUIDITY_REVERSION' },
+      { symbol: 'DOGE/USDT', pnlUsd: -70, rMultiple: -0.7, closedAtUtc: ts(25), strategyName: 'Liquidity Sweep & Pivot Reversion' },
+      { symbol: 'XRP/USDT', pnlUsd: -65, rMultiple: -0.65, closedAtUtc: ts(35), strategyName: 'QUANT_LIQUIDITY_REVERSION' },
+      { symbol: 'XRP/USDT', pnlUsd: 30, rMultiple: 0.3, closedAtUtc: ts(45), strategyName: 'QUANT_LIQUIDITY_REVERSION' },
+    ],
+    new Date(now).toISOString(),
+  );
+
+  assert.equal(report.totalClosedTrades, 10);
+  assert.ok(report.eliteStrategyIds.includes('INSTITUTIONAL_ALPHA_ENSEMBLE'));
+  assert.ok(report.prunedStrategyIds.includes('QUANT_LIQUIDITY_REVERSION'));
+  assert.ok(report.prunedSymbols.includes('DOGE/USDT'));
+
+  const eliteAlloc = computeDynamicProfitAllocation({
+    baseRiskPct: 0.5,
+    maxRiskPct: 0.75,
+    confluenceScore: 86,
+    htfAlignment: 'ALIGNED_BULL',
+    winProbability: 0.65,
+    expectedValueR: 0.48,
+    strategyHealthScale: 1.25,
+    portfolioLossStreak: 0,
+    empiricalProfitFactor: 2.1,
+  });
+  assert.equal(eliteAlloc.allocationTier, 'ELITE_COMPOUND');
+  assert.ok(eliteAlloc.recommendedRiskPct > 0.5 && eliteAlloc.recommendedRiskPct <= 0.75);
+
+  const throttledAlloc = computeDynamicProfitAllocation({
+    baseRiskPct: 0.5,
+    maxRiskPct: 0.75,
+    confluenceScore: 70,
+    htfAlignment: 'NEUTRAL',
+    winProbability: 0.52,
+    expectedValueR: 0.1,
+    strategyHealthScale: 0.5,
+    portfolioLossStreak: 3,
+    empiricalProfitFactor: 0.9,
+  });
+  assert.equal(throttledAlloc.allocationTier, 'DEFENSIVE_THROTTLED');
+  assert.ok(throttledAlloc.recommendedRiskPct < 0.5);
+});
+
+test('Empirical Backtest Survival & Walk-Forward Pruning: flags losing systems, prefers surviving strategies, and checks rejection-wick guard', () => {
+  const baseNow = Date.UTC(2026, 11, 5, 12, 0, 0);
+  const trendCandles = makeTestCandles('SOL/USDT', 160, 180, 3600_000, baseNow).map((c, idx) => {
+    const mult = 1 + idx * 0.0022;
+    return {
+      ...c,
+      open: c.open * mult,
+      high: c.high * mult,
+      low: c.low * mult,
+      close: c.close * mult,
+    };
+  });
+
+  const cfg = {
+    strategyId: 'ADAPTIVE_CONFLUENCE_ALPHA' as const,
+    symbol: 'SOL/USDT',
+    timeframe: '1h',
+    marketType: 'PERPETUAL' as const,
+    initialCapitalUsd: 10_000,
+    riskPerTradePct: 0.5,
+    leverage: 3,
+    feeRateBps: 5,
+    slippageBps: 3,
+    fundingRatePer8hPct: 0.01,
+    stopLossAtrMult: 1.6,
+    takeProfitAtrMult: 2.8,
+    monteCarloRuns: 20,
+    useTrailingProfitLock: true,
+  };
+
+  const bm = benchmarkAllStrategies(trendCandles, cfg, 'Binance Test');
+  assert.equal(bm.entries.length, 4);
+  assert.ok(typeof bm.viableCount === 'number' && typeof bm.prunedCount === 'number');
+  assert.equal((bm.viableCount ?? 0) + (bm.prunedCount ?? 0), 4);
+  for (const e of bm.entries) {
+    assert.ok(e.survivalStatus === 'ELITE' || e.survivalStatus === 'VIABLE' || e.survivalStatus === 'PRUNED_LOSING');
+  }
+
+  const losingBt = runBacktest(trendCandles, cfg, 'Mock');
+  const syntheticLosing = {
+    ...losingBt,
+    totalTrades: 8,
+    winRatePct: 25,
+    profitFactor: 0.55,
+    netProfitUsd: -420,
+    totalReturnPct: -4.2,
+    expectancyUsd: -52.5,
+  };
+  const clsLosing = classifyBacktestSurvival(syntheticLosing);
+  assert.equal(clsLosing.survivalStatus, 'PRUNED_LOSING');
+  assert.ok(clsLosing.pruneReason && clsLosing.pruneReason.includes('PF'));
+
+  const viableCheck = filterViableBacktestEntries([
+    {
+      strategyId: 'ADAPTIVE_CONFLUENCE_ALPHA',
+      strategyLabel: 'Adaptive Alpha',
+      rank: 1,
+      compositeScore: -10,
+      isHighestWinRate: false,
+      survivalStatus: 'PRUNED_LOSING',
+      result: syntheticLosing,
+    },
+    {
+      strategyId: 'INSTITUTIONAL_ALPHA_ENSEMBLE',
+      strategyLabel: 'Elite Ensemble',
+      rank: 2,
+      compositeScore: 60,
+      isHighestWinRate: true,
+      survivalStatus: 'ELITE',
+      result: { ...syntheticLosing, totalTrades: 8, winRatePct: 62.5, profitFactor: 1.85, netProfitUsd: 650, expectancyUsd: 81.25 },
+    },
+  ]);
+  assert.equal(viableCheck.viableEntries.length, 1);
+  assert.equal(viableCheck.prunedEntries.length, 1);
+  assert.equal(viableCheck.allLosingRegime, false);
+
+  const emp = selectEmpiricalWinningBacktest(trendCandles, cfg, 'Binance Test');
+  assert.ok(emp.bestStrategyId);
+  assert.ok(emp.bestSurvivalStatus === 'ELITE' || emp.bestSurvivalStatus === 'VIABLE' || emp.bestSurvivalStatus === 'PRUNED_LOSING');
+
+  const wfo = optimizeStrategyWalkForward(trendCandles, cfg, 'Binance Test');
+  assert.ok(wfo.topCandidates.length > 0);
+  assert.ok(typeof wfo.allOosLosingWarning === 'boolean');
+
+  // Rejection wick defense test on last bar with huge upper shooting-star wick (>45% upper wick)
+  const shootCandles = trendCandles.slice(0, 80).map((c, i, arr) =>
+    i === arr.length - 1
+      ? {
+          ...c,
+          open: c.close * 1.0,
+          high: c.close * 1.08,
+          low: c.close * 0.995,
+          close: c.close * 1.002,
+          volume: c.volume * 2.5,
+        }
+      : c,
+  );
+  const indShoot = computeAllIndicators(shootCandles);
+  const shootRes = computeAdaptiveConfluenceLiveSnapshot({
+    candles: shootCandles,
+    htfCandles: shootCandles,
+    indicators: indShoot,
+    regime: 'BULL',
+    marketType: 'PERPETUAL',
+  });
+  assert.notEqual(shootRes.direction, 'LONG');
+});
+
+test('Multi-Agent Pipeline & Auto-Execution Gate 10: activates Strategy Validation + AI Performance votes and vetos pruned/losing strategies', () => {
+  const nowTs = Date.UTC(2026, 11, 5, 12, 0, 0);
+  const bullCandles = makeTestCandles('ETH/USDT', 3200, 90, 3600_000, nowTs).map((c, idx) => {
+    const mult = 1 + idx * 0.004;
+    return {
+      ...c,
+      open: c.open * mult,
+      high: c.high * mult,
+      low: c.low * mult,
+      close: c.close * mult,
+    };
+  });
+  const lastPx = bullCandles[bullCandles.length - 1].close;
+  const ticker = makeValidTicker({
+    symbol: 'ETH/USDT',
+    exchange: 'Binance',
+    marketType: 'PERPETUAL',
+    lastPrice: lastPx,
+    bidPrice: lastPx - 0.5,
+    askPrice: lastPx + 0.5,
+    spreadBps: 3.1,
+    volume24hUsd: 250_000_000,
+    timestampUtc: nowTs,
+  });
+  const orderBook: OrderBookSnapshot = {
+    symbol: 'ETH/USDT',
+    exchange: 'Binance',
+    dataStatus: 'LIVE_EXCHANGE',
+    bids: [
+      { price: lastPx - 0.5, quantity: 40, totalUsd: 40 * lastPx },
+      { price: lastPx - 1.5, quantity: 80, totalUsd: 80 * lastPx },
+    ],
+    asks: [
+      { price: lastPx + 0.5, quantity: 20, totalUsd: 20 * lastPx },
+      { price: lastPx + 1.5, quantity: 40, totalUsd: 40 * lastPx },
+    ],
+    imbalanceRatio: 0.33,
+    spreadBps: 3.1,
+    timestampUtc: nowTs,
+  };
+
+  const pruningWithQuarantinedSymbol = evaluateStrategyHealthFromOutcomes([
+    { symbol: 'ETH/USDT', pnlUsd: -110, rMultiple: -1.1, closedAtUtc: new Date(nowTs - 60_000).toISOString(), strategyName: 'Adaptive Confluence Alpha v6' },
+    { symbol: 'ETH/USDT', pnlUsd: -95, rMultiple: -0.95, closedAtUtc: new Date(nowTs - 120_000).toISOString(), strategyName: 'Adaptive Confluence Alpha v6' },
+    { symbol: 'ETH/USDT', pnlUsd: -80, rMultiple: -0.8, closedAtUtc: new Date(nowTs - 180_000).toISOString(), strategyName: 'Adaptive Confluence Alpha v6' },
+  ]);
+
+  const vetoedByPruning = runMultiAgentDecisionPipeline({
+    ticker,
+    candles: bullCandles,
+    htfCandles: bullCandles,
+    orderBook,
+    riskConfig: DEFAULT_RISK_CONFIG,
+    riskContext: makeBaseContext(),
+    agents: createInitialAgentRegistry(new Date(nowTs).toISOString()),
+    strategyPruningReport: pruningWithQuarantinedSymbol,
+  });
+  assert.equal(vetoedByPruning.direction, 'NO_TRADE');
+  assert.equal(vetoedByPruning.state, 'REJECTED');
+  assert.ok(vetoedByPruning.agentVotes.some((v) => v.agentId === 'STRATEGY_VALIDATION'));
+  assert.ok(vetoedByPruning.agentVotes.some((v) => v.agentId === 'AI_PERFORMANCE' && v.stance === 'VETO'));
+
+  const vetoedByAllLosingBacktest = runMultiAgentDecisionPipeline({
+    ticker,
+    candles: bullCandles,
+    htfCandles: bullCandles,
+    orderBook,
+    riskConfig: DEFAULT_RISK_CONFIG,
+    riskContext: makeBaseContext(),
+    agents: createInitialAgentRegistry(new Date(nowTs).toISOString()),
+    empiricalBestResult: {
+      id: 'ADAPTIVE_CONFLUENCE_ALPHA',
+      winRatePct: 28,
+      profitFactor: 0.62,
+      netProfitUsd: -510,
+      totalTrades: 9,
+      allLosingRegime: true,
+    },
+  });
+  assert.equal(vetoedByAllLosingBacktest.direction, 'NO_TRADE');
+  assert.equal(vetoedByAllLosingBacktest.state, 'REJECTED');
+  assert.ok(
+    vetoedByAllLosingBacktest.agentVotes.some(
+      (v) => v.agentId === 'STRATEGY_VALIDATION' && v.stance === 'VETO',
+    ),
+  );
+
+  // Auto Execution Gate 10 rejects PRUNED_LOSING backtest opportunity
+  const cleanPassSignal = runMultiAgentDecisionPipeline({
+    ticker,
+    candles: bullCandles,
+    htfCandles: bullCandles,
+    orderBook,
+    riskConfig: DEFAULT_RISK_CONFIG,
+    riskContext: makeBaseContext(),
+    agents: createInitialAgentRegistry(new Date(nowTs).toISOString()),
+  });
+  const forcedApproved: TradingSignal = {
+    ...cleanPassSignal,
+    direction: 'LONG',
+    state: 'APPROVED',
+    riskReward: 2.2,
+    expectedValueR: 0.45,
+    htfAlignment: 'ALIGNED_BULL',
+  };
+  const prunedOpp = buildDeepVerifiedOpportunity({
+    stage1: {
+      rank: 1,
+      symbol: 'ETH/USDT',
+      baseAsset: 'ETH',
+      quoteAsset: 'USDT',
+      exchange: 'Binance',
+      exchangeId: 'binance',
+      marketType: 'PERPETUAL',
+      lastPrice: lastPx,
+      bidPrice: lastPx - 0.5,
+      askPrice: lastPx + 0.5,
+      change24hPct: 3.4,
+      volume24hUsd: 250_000_000,
+      spreadBps: 3.1,
+      volatility24hPct: 3.5,
+      rangePositionPct: 68,
+      fundingRatePct: 0.01,
+      openInterestUsd: 100_000_000,
+      maxLeverage: 50,
+      archetype: 'MOMENTUM_BREAKOUT',
+      preScreenScore: 86,
+      liquidityScore: 92,
+      deepVerified: true,
+      direction: 'LONG',
+      signalState: 'APPROVED',
+      confluenceScore: 82,
+      htfAlignment: 'ALIGNED_BULL',
+      expectedValueR: 0.45,
+      riskReward: 2.2,
+      recommendedRiskPct: 0.5,
+      entryPrice: lastPx,
+      stopLoss: lastPx * 0.97,
+      takeProfit: lastPx * 1.066,
+      backtestWinRatePct: 28,
+      backtestProfitFactor: 0.65,
+      backtestReturnPct: -5.4,
+      backtestTradesCount: 7,
+      backtestSurvivalStatus: 'PRUNED_LOSING',
+      compositeAlphaScore: 80,
+      reasoningSummary: 'test',
+    },
+    signal: forcedApproved,
+    backtest: null,
+    liveTicker: ticker,
+  });
+
+  const gate10Blocked = evaluateAutoExecutionCandidate({
+    config: { ...DEFAULT_AUTO_EXECUTION_CONFIG, enabled: true, executionMode: 'FULL_AUTO' },
+    tradingMode: 'FULL_AUTO',
+    opportunity: { ...prunedOpp, backtestSurvivalStatus: 'PRUNED_LOSING', backtestTradesCount: 7, backtestProfitFactor: 0.65, backtestReturnPct: -5.4 },
+    ticker,
+    signal: forcedApproved,
+    riskConfig: DEFAULT_RISK_CONFIG,
+    portfolio: {
+      mode: 'FULL_AUTO',
+      initialEquityUsd: 10_000,
+      totalEquityUsd: 10_000,
+      availableBalanceUsd: 10_000,
+      usedMarginUsd: 0,
+      realizedPnlUsd: 0,
+      unrealizedPnlUsd: 0,
+      totalFeesUsd: 0,
+      dailyPnlPct: 0,
+      weeklyPnlPct: 0,
+      peakEquityUsd: 10_000,
+      currentDrawdownPct: 0,
+      winCount: 0,
+      lossCount: 0,
+      totalClosedTrades: 0,
+      winRatePct: null,
+    },
+    openPositions: [],
+    tradesExecutedLastHour: 0,
+    recentIdempotencyKeys: [],
+    strategyPruningReport: pruningWithQuarantinedSymbol,
+    nowMs: nowTs,
+  });
+  assert.equal(gate10Blocked.passed, false);
+  assert.ok(gate10Blocked.gateFailures.some((f) => f.includes('tự động loại bỏ') || f.includes('cách ly')));
+});
+
+test('Realtime Charts Engine: Bollinger Bands, Wilder RSI, Bar Countdown, Depth Curve, Sparklines & 19-Agent Council Stats', async () => {
+  const {
+    appendRealtimeSample,
+    buildSparklineGeometry,
+    computeAgentCouncilChartStats,
+    computeBollingerSeries,
+    computeCumulativeDepthCurve,
+    computeRsiSeries,
+    formatBarCloseCountdown,
+    getIntervalDurationMs,
+  } = await import('./realtimeCharts.ts');
+
+  // 1. Bollinger Bands (causal, upper >= middle >= lower)
+  const closes = Array.from({ length: 30 }, (_, i) => 100 + Math.sin(i * 0.4) * 3 + i * 0.25);
+  const bb = computeBollingerSeries(closes, 20, 2);
+  assert.equal(bb.middle.length, 30);
+  assert.equal(bb.upper.length, 30);
+  assert.equal(bb.lower.length, 30);
+  for (let i = 0; i < closes.length; i += 1) {
+    assert.ok(bb.upper[i] >= bb.middle[i]);
+    assert.ok(bb.middle[i] >= bb.lower[i]);
+  }
+  assert.deepEqual(computeBollingerSeries([]), { middle: [], upper: [], lower: [] });
+
+  // 2. Wilder RSI bounded [0, 100], monotone uptrend -> > 70, downtrend -> < 30
+  const upCloses = Array.from({ length: 25 }, (_, i) => 100 + i * 1.2);
+  const downCloses = Array.from({ length: 25 }, (_, i) => 200 - i * 1.2);
+  const upRsi = computeRsiSeries(upCloses, 14);
+  const downRsi = computeRsiSeries(downCloses, 14);
+  assert.equal(upRsi.length, 25);
+  assert.ok(upRsi[upRsi.length - 1] > 70);
+  assert.ok(downRsi[downRsi.length - 1] < 30);
+
+  // 3. Interval durations & bar countdown formatting
+  assert.equal(getIntervalDurationMs('1m'), 60_000);
+  assert.equal(getIntervalDurationMs('15m'), 900_000);
+  assert.equal(getIntervalDurationMs('4h'), 14_400_000);
+  const baseTs = Date.UTC(2026, 11, 5, 12, 0, 0);
+  assert.equal(formatBarCloseCountdown(baseTs + 15_000, '1m'), '00:45');
+  assert.equal(formatBarCloseCountdown(baseTs + 30 * 60_000, '4h'), '03:30:00');
+
+  // 4. Cumulative L2 depth curve ordering and cumulative sums
+  const curve = computeCumulativeDepthCurve(
+    [
+      { price: 102, quantity: 5, totalUsd: 510 },
+      { price: 101, quantity: 3, totalUsd: 303 },
+    ],
+    [
+      { price: 98, quantity: 4, totalUsd: 392 },
+      { price: 99, quantity: 2, totalUsd: 198 },
+    ],
+    10,
+  );
+  assert.equal(curve.midPrice, 100);
+  assert.equal(curve.bids.length, 2);
+  assert.equal(curve.asks.length, 2);
+  // Bids sorted ascending price (98 outermost cum=590 -> 99 inner cum=198)
+  assert.equal(curve.bids[0].price, 98);
+  assert.equal(curve.bids[0].cumulativeUsd, 590);
+  assert.equal(curve.bids[1].price, 99);
+  assert.equal(curve.bids[1].cumulativeUsd, 198);
+  // Asks sorted ascending price (101 inner cum=303 -> 102 outermost cum=813)
+  assert.equal(curve.asks[0].price, 101);
+  assert.equal(curve.asks[0].cumulativeUsd, 303);
+  assert.equal(curve.asks[1].price, 102);
+  assert.equal(curve.asks[1].cumulativeUsd, 813);
+  assert.equal(curve.maxCumulativeUsd, 813);
+
+  // 5. Throttled realtime ring buffer
+  let buf: Array<{ timestampMs: number; val: number }> = [];
+  buf = appendRealtimeSample(buf, { timestampMs: 1000, val: 1 }, 3, 500);
+  buf = appendRealtimeSample(buf, { timestampMs: 1200, val: 2 }, 3, 500); // replaces throttled tail
+  assert.equal(buf.length, 1);
+  assert.equal(buf[0].val, 2);
+  buf = appendRealtimeSample(buf, { timestampMs: 2000, val: 3 }, 3, 500);
+  buf = appendRealtimeSample(buf, { timestampMs: 3000, val: 4 }, 3, 500);
+  buf = appendRealtimeSample(buf, { timestampMs: 4000, val: 5 }, 3, 500); // rolls FIFO cap=3
+  assert.equal(buf.length, 3);
+  assert.deepEqual(
+    buf.map((b) => b.val),
+    [3, 4, 5],
+  );
+
+  // 6. Sparkline geometry & entry baseline polarity
+  const spUp = buildSparklineGeometry([100, 102, 105], 88, 28, 3, 101);
+  assert.ok(spUp !== null);
+  assert.equal(spUp!.isPositive, true);
+  assert.ok(spUp!.baselineY !== null);
+  assert.ok(spUp!.linePath.startsWith('M'));
+  assert.equal(buildSparklineGeometry([], 88, 28), null);
+
+  // 7. 19-Agent Council & Department Health/Vote aggregation
+  const agents = createInitialAgentRegistry(new Date(baseTs).toISOString());
+  const sampleSignal: TradingSignal = {
+    id: 'SIG-CHART',
+    symbol: 'BTC/USDT',
+    exchange: 'Binance',
+    marketType: 'PERPETUAL',
+    direction: 'LONG',
+    entryRange: [90000, 90100],
+    stopLoss: 89000,
+    takeProfitLevels: [92000],
+    positionSizeQty: 0.1,
+    leverage: 2,
+    riskUsd: 100,
+    rewardUsd: 200,
+    riskReward: 2,
+    timeHorizon: '1h',
+    marketRegime: 'BULL',
+    technicalScore: 80,
+    quantScore: 80,
+    liquidityScore: 85,
+    fundamentalScore: 75,
+    sentimentScore: 70,
+    dataQualityScore: 95,
+    riskScore: 90,
+    confidenceScore: 82,
+    calibratedProbabilityNote: 'test',
+    strategyName: 'Test',
+    reasoningSummary: 'Test',
+    conflictsDetected: [],
+    agentVotes: [
+      { agentId: 'TECHNICAL_ANALYSIS', agentName: 'Tech', stance: 'BULLISH', score: 90, rationale: 'Up' },
+      { agentId: 'QUANT_AI', agentName: 'Quant', stance: 'BULLISH', score: 80, rationale: 'EV+' },
+      { agentId: 'ORDER_BOOK_LIQUIDITY', agentName: 'OB', stance: 'BEARISH', score: 40, rationale: 'Ask wall' },
+      { agentId: 'RISK_MANAGEMENT', agentName: 'Risk', stance: 'NEUTRAL', score: 50, rationale: 'Ok' },
+    ],
+    dataSource: 'LIVE_EXCHANGE',
+    timestampUtc: new Date(baseTs).toISOString(),
+    expiresAtUtc: new Date(baseTs + 3600_000).toISOString(),
+    state: 'APPROVED',
+    riskCheck: evaluateOrderRisk(
+      {
+        symbol: 'BTC/USDT',
+        exchange: 'Binance',
+        marketType: 'PERPETUAL',
+        side: 'LONG',
+        orderType: 'LIMIT',
+        entryPrice: 90000,
+        stopLoss: 89000,
+        takeProfit: 92000,
+        leverage: 2,
+        idempotencyKey: 'chart-test',
+        dataStatus: 'LIVE_EXCHANGE',
+      },
+      DEFAULT_RISK_CONFIG,
+      makeBaseContext(),
+    ),
+  };
+  const councilStats = computeAgentCouncilChartStats(agents, sampleSignal);
+  assert.equal(councilStats.departments.length, 7);
+  assert.equal(councilStats.totalVotes, 4);
+  assert.ok(councilStats.bullWeight > councilStats.bearWeight);
+  assert.equal(councilStats.approvedVotes, 3);
+  assert.equal(councilStats.vetoCount, 0);
+});
+
+test('WhaleTransferMonitor classifies exchange deposits/withdrawals, UTXO sweeps, stablecoin dry powder, smart alerts, and buckets deterministically', async () => {
+  const {
+    attributeKnownAddress,
+    buildSmartTransferAlert,
+    classifyWhaleTransfer,
+    computeTransferFlowBuckets,
+    computeWhaleTransferFeedSummary,
+  } = await import('./whaleTransferMonitor.ts');
+
+  const nowMs = Date.UTC(2026, 11, 6, 12, 0, 0);
+
+  // 1. Address attribution across BTC & EVM
+  const btcBinance = attributeKnownAddress('34xp4vRoCGJym3xR7yCVPFHoCNxv4Twseo', 'BTC');
+  assert.equal(btcBinance.venue, 'Binance');
+  assert.equal(btcBinance.kind, 'EXCHANGE');
+
+  const evmCoinbase = attributeKnownAddress('0x71660c4005Ba85c37ccec55d0C4493E66Fe775d3', 'ERC20');
+  assert.equal(evmCoinbase.venue, 'Coinbase');
+  assert.equal(evmCoinbase.kind, 'EXCHANGE');
+
+  const unknownBtc = attributeKnownAddress('bc1qunknownwhale000000000000000000000000001', 'BTC');
+  assert.equal(unknownBtc.kind, 'WHALE_WALLET');
+  assert.equal(unknownBtc.venue, null);
+
+  // 2. BTC Deposit to Binance -> BEARISH_SELL_PRESSURE + CRITICAL Alert
+  const btcDeposit = classifyWhaleTransfer({
+    txHash: 'btc-dep-tx-1',
+    chain: 'BTC',
+    asset: 'BTC',
+    amountAsset: 25,
+    priceUsd: 90_000,
+    fromAddress: 'bc1qunknownwhale000000000000000000000000001',
+    toAddress: '34xp4vRoCGJym3xR7yCVPFHoCNxv4Twseo',
+    confirmations: 0,
+    blockNumber: null,
+    timestampMs: nowMs - 60_000,
+    source: 'MEMPOOL_SPACE',
+  });
+  assert.equal(btcDeposit.direction, 'EXCHANGE_DEPOSIT');
+  assert.equal(btcDeposit.impact, 'BEARISH_SELL_PRESSURE');
+  assert.equal(btcDeposit.severity, 'CRITICAL');
+  assert.equal(btcDeposit.amountUsd, 2_250_000);
+  assert.equal(btcDeposit.toVenue, 'Binance');
+  assert.ok(btcDeposit.explorerUrl.includes('mempool.space/tx/btc-dep-tx-1'));
+
+  const btcDepositAlert = buildSmartTransferAlert(btcDeposit, 100_000);
+  assert.ok(btcDepositAlert !== null);
+  assert.equal(btcDepositAlert!.venue, 'Binance');
+  assert.equal(btcDepositAlert!.severity, 'CRITICAL');
+
+  // 3. ETH Withdrawal from Coinbase -> BULLISH_COLD_ACCUMULATION
+  const ethWithdraw = classifyWhaleTransfer({
+    txHash: '0xethwithdraw1',
+    chain: 'ETH',
+    asset: 'ETH',
+    amountAsset: 400,
+    priceUsd: 3_000,
+    fromAddress: '0x71660c4005Ba85c37ccec55d0C4493E66Fe775d3',
+    toAddress: '0x9999999999999999999999999999999999999999',
+    confirmations: 2,
+    blockNumber: 21000001,
+    timestampMs: nowMs - 120_000,
+    source: 'ETHEREUM_RPC',
+  });
+  assert.equal(ethWithdraw.direction, 'EXCHANGE_WITHDRAWAL');
+  assert.equal(ethWithdraw.impact, 'BULLISH_COLD_ACCUMULATION');
+  assert.equal(ethWithdraw.fromVenue, 'Coinbase');
+
+  // 4. USDT Deposit onto OKX -> BULLISH_BUYING_POWER
+  const usdtInflow = classifyWhaleTransfer({
+    txHash: '0xusdtinflow1',
+    chain: 'ERC20',
+    asset: 'USDT',
+    amountAsset: 2_500_000,
+    priceUsd: 1,
+    fromAddress: '0x5754284f345afc66a98fbb0a0afe71e0f007b949', // Tether Treasury
+    toAddress: '0x6cc5f688a315f3dc28a7781717a9a798a59fda7b', // OKX Hot 1
+    confirmations: 1,
+    blockNumber: 21000002,
+    timestampMs: nowMs - 30_000,
+    source: 'ETHEREUM_RPC',
+  });
+  assert.equal(usdtInflow.direction, 'EXCHANGE_DEPOSIT');
+  assert.equal(usdtInflow.impact, 'BULLISH_BUYING_POWER');
+
+  // 5. BTC UTXO fan-in consolidation heuristic (10 inputs -> 1 output) even on unlabeled addresses
+  const utxoSweep = classifyWhaleTransfer({
+    txHash: 'btc-utxo-sweep',
+    chain: 'BTC',
+    asset: 'BTC',
+    amountAsset: 3,
+    priceUsd: 90_000,
+    fromAddress: 'bc1qunknown1',
+    toAddress: 'bc1qunknown2',
+    confirmations: 1,
+    blockNumber: 870001,
+    timestampMs: nowMs - 180_000,
+    source: 'MEMPOOL_SPACE',
+    utxoInputCount: 10,
+    utxoOutputCount: 1,
+  });
+  assert.equal(utxoSweep.direction, 'EXCHANGE_DEPOSIT');
+  assert.equal(utxoSweep.impact, 'BEARISH_SELL_PRESSURE');
+  assert.ok(utxoSweep.heuristicNote && utxoSweep.heuristicNote.includes('10 UTXO'));
+
+  // 6. Flow bucket aggregation & feed summary math
+  const allTransfers = [btcDeposit, ethWithdraw, usdtInflow, utxoSweep];
+  const alerts = allTransfers
+    .map((tr) => buildSmartTransferAlert(tr, 100_000))
+    .filter((a): a is NonNullable<typeof a> => a !== null);
+
+  const buckets = computeTransferFlowBuckets(allTransfers, 6, 2, nowMs);
+  assert.equal(buckets.length, 6);
+  const sumBull = buckets.reduce((acc, b) => acc + b.bullishFlowUsd, 0);
+  const sumBear = buckets.reduce((acc, b) => acc + b.bearishFlowUsd, 0);
+  assert.equal(sumBull, 1_200_000 + 2_500_000);
+  assert.equal(sumBear, 2_250_000 + 270_000);
+
+  const summary = computeWhaleTransferFeedSummary(allTransfers, alerts, nowMs);
+  assert.equal(summary.cryptoDepositUsd, 2_520_000);
+  assert.equal(summary.cryptoWithdrawalUsd, 1_200_000);
+  assert.equal(summary.stablecoinInflowUsd, 2_500_000);
+  assert.equal(summary.netSmartPressureUsd, 1_200_000 + 2_500_000 - 2_520_000);
+  assert.equal(summary.depositCount, 3);
+  assert.equal(summary.withdrawalCount, 1);
+  assert.equal(summary.cryptoDepositCount, 2);
+  assert.equal(summary.cryptoWithdrawalCount, 1);
+  assert.equal(summary.stablecoinInflowCount, 1);
+  assert.ok(summary.venueNetFlows.some((v) => v.venue === 'Binance'));
+  assert.ok(summary.venueNetFlows.some((v) => v.venue === 'OKX'));
+});
+
+test('computePositionTelemetry anchors rMultiple on initialStopLoss when trailing stop tightens toward entry', () => {
+  const openedMs = Date.UTC(2026, 5, 1, 10, 0, 0);
+  const trailedPos: Position = {
+    id: 'POS-TRAILED-R',
+    symbol: 'BTC/USDT',
+    exchange: 'Binance',
+    marketType: 'PERPETUAL',
+    side: 'LONG',
+    quantity: 0.1,
+    entryPrice: 60_000,
+    markPrice: 61_000,
+    stopLoss: 60_200, // trailed into +0.2R breakeven lock
+    initialStopLoss: 59_000, // original 1R = $1,000 move
+    takeProfit: 63_000,
+    leverage: 2,
+    marginUsd: 3_000,
+    unrealizedPnlUsd: 100,
+    unrealizedPnlPct: 3.33,
+    liquidationPrice: 30_300,
+    fundingPaidUsd: 0,
+    strategyName: 'Trailing R-Anchor Test',
+    mode: 'PAPER',
+    openedAtUtc: new Date(openedMs).toISOString(),
+  };
+
+  const tel = computePositionTelemetry(trailedPos, openedMs + 30 * 60_000);
+  assert.equal(tel.rMultiple, 1);
+});
+
+
+
+
+
+
+
 
 

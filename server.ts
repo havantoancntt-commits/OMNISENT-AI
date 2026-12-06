@@ -56,6 +56,7 @@ import {
   listAuthCredentials,
   openPositionAtomically,
   recordPnlSnapshot,
+  releaseRejectedIdempotencyKey,
   resetTradingSession,
   saveAuthCredential,
   saveAutoExecutionConfig,
@@ -86,6 +87,7 @@ import {
   isValidMarketInterval,
   marketFeed,
 } from './server/marketFeed.ts';
+import { whaleTransferCollector } from './server/whaleTransferCollector.ts';
 import {
   embedSetupSignatureWithGemini,
   generateMarketBriefingAudio,
@@ -177,6 +179,7 @@ import {
   benchmarkAllStrategies,
   optimizeStrategyWalkForward,
   runBacktest,
+  selectEmpiricalWinningBacktest,
 } from './src/engine/backtester.ts';
 import {
   computeAdaptiveConfluenceLiveSnapshot,
@@ -190,6 +193,11 @@ import {
   rankDeepOpportunities,
 } from './src/engine/marketScreener.ts';
 import { getExchangeSpec } from './src/engine/exchangeCatalog.ts';
+import { computeMarketWideCapitalFlow } from './src/engine/whaleCapitalFlow.ts';
+import {
+  evaluateStrategyHealthFromOutcomes,
+  type BacktestStrategyChoiceMeta,
+} from './src/engine/strategyPruner.ts';
 import { runMultiAgentDecisionPipeline } from './src/engine/multiAgentPipeline.ts';
 import {
   evaluateLivePositionLifecycle,
@@ -207,7 +215,9 @@ import type {
   BacktestStrategyId,
   Candle,
   ClosePositionReceipt,
+  DerivativeOiPoint,
   ExchangeEnvironment,
+  ExchangeTradePrint,
   FullMarketOpportunity,
   FullMarketScanResponse,
   MarketTicker,
@@ -217,6 +227,7 @@ import type {
   OrderSide,
   PnlHistoryPoint,
   Position,
+  RegimeAnalogSummary,
   RiskCheckResult,
   RiskConfig,
   ScannerAssetUniverse,
@@ -224,7 +235,37 @@ import type {
   SmartOpportunityCandidate,
   TradingMode,
   TradingSignal,
+  WhaleCapitalFlowSnapshot,
+  WhalePositioningRatioPoint,
 } from './src/engine/types.ts';
+
+function getLiveStrategyPruningReport() {
+  return evaluateStrategyHealthFromOutcomes(getClosedTradeOutcomes(200));
+}
+
+function computeLocalRegimeAnalogSummary(
+  symbol: string,
+  regime: string,
+): RegimeAnalogSummary | undefined {
+  const records = getRegimeMemories(120);
+  if (!records || records.length === 0) return undefined;
+  const matched = records
+    .map((rec) => {
+      const sameSym = rec.symbol.toUpperCase() === symbol.toUpperCase();
+      const sameReg = rec.regime === regime;
+      if (!sameSym && !sameReg) return null;
+      const similarity = sameSym && sameReg ? 0.85 : sameReg ? 0.72 : 0.62;
+      return {
+        ...rec,
+        similarity,
+        similarityPct: Math.round(similarity * 100),
+      };
+    })
+    .filter((m): m is NonNullable<typeof m> => Boolean(m))
+    .slice(0, 6);
+  if (matched.length === 0) return undefined;
+  return summarizeAnalogEdge(matched);
+}
 
 dotenv.config();
 initDatabase();
@@ -538,7 +579,7 @@ function syncPortfolioAndPositions(options?: {
         severity: 'INFO',
         actor: 'EXIT_STRATEGY',
         action: 'AUTO_BREAKEVEN_ARMED',
-        details: `Tự động khóa hòa vốn (+0.65R) ${pos.symbol} ${pos.side}: SL -> $${lifecycle.nextStopLoss} (Mark $${markPrice}).`,
+        details: `Tự động khóa hòa vốn (+0.95R -> +0.20R) ${pos.symbol} ${pos.side}: SL -> $${lifecycle.nextStopLoss} (Mark $${markPrice}).`,
       });
     } else if (
       lifecycle.trailingStage === 'STEP_LOCK_055R' ||
@@ -591,7 +632,7 @@ function syncPortfolioAndPositions(options?: {
       ? ((portfolio.peakEquityUsd - totalEquity) / portfolio.peakEquityUsd) * 100
       : 0;
   portfolio.currentDrawdownPct = Number(Math.max(0, dd).toFixed(2));
-  applyPortfolioPeriodBaselines(portfolio, nowCheckMs);
+  Object.assign(portfolio, applyPortfolioPeriodBaselines(portfolio, nowCheckMs));
 
   // Automatic Drawdown Circuit Breaker
   let circuitBreakerTripped = false;
@@ -629,6 +670,10 @@ function syncPortfolioAndPositions(options?: {
     portfolio.currentDrawdownPct !== initialPortfolio.currentDrawdownPct ||
     portfolio.dailyPnlPct !== initialPortfolio.dailyPnlPct ||
     portfolio.weeklyPnlPct !== initialPortfolio.weeklyPnlPct ||
+    portfolio.dailyBaselineDateUtc !== initialPortfolio.dailyBaselineDateUtc ||
+    portfolio.dailyBaselineEquityUsd !== initialPortfolio.dailyBaselineEquityUsd ||
+    portfolio.weeklyBaselineIsoWeek !== initialPortfolio.weeklyBaselineIsoWeek ||
+    portfolio.weeklyBaselineEquityUsd !== initialPortfolio.weeklyBaselineEquityUsd ||
     portfolio.mode !== initialPortfolio.mode;
 
   if (portfolioChanged) {
@@ -1172,6 +1217,179 @@ app.post('/api/market/select', async (req, res) => {
   });
 });
 
+const latestWhaleSignalsByPair = new Map<string, { snapshot: WhaleCapitalFlowSnapshot; updatedAtMs: number }>();
+
+function recordWhaleSignalObservation(
+  symbol: string,
+  marketType: MarketType,
+  exchange: string | undefined,
+  snapshot: WhaleCapitalFlowSnapshot | undefined,
+): void {
+  if (!snapshot || snapshot.phase === 'INSUFFICIENT_DATA') return;
+  const ex = (exchange || 'BINANCE').toUpperCase();
+  const key = `${symbol.toUpperCase()}|${marketType}|${ex}`;
+  if (latestWhaleSignalsByPair.has(key)) latestWhaleSignalsByPair.delete(key);
+  latestWhaleSignalsByPair.set(key, { snapshot, updatedAtMs: Date.now() });
+  while (latestWhaleSignalsByPair.size > 120) {
+    const oldest = latestWhaleSignalsByPair.keys().next().value;
+    if (oldest === undefined) break;
+    latestWhaleSignalsByPair.delete(oldest);
+  }
+}
+
+function getFreshWhaleSignalsMap(maxAgeMs = 15 * 60_000): Record<string, WhaleCapitalFlowSnapshot> {
+  const now = Date.now();
+  const out: Record<string, WhaleCapitalFlowSnapshot> = {};
+  for (const [k, v] of latestWhaleSignalsByPair.entries()) {
+    if (now - v.updatedAtMs <= maxAgeMs) {
+      out[k] = v.snapshot;
+    }
+  }
+  return out;
+}
+
+async function resolveSpotAndDerivativeContext(params: {
+  ticker?: MarketTicker | null;
+  symbol: string;
+  marketType: MarketType;
+  exchange?: string;
+  interval: string;
+  primaryCandles: Candle[];
+}): Promise<{
+  spotTicker: MarketTicker | null;
+  spotCandles: Candle[];
+  derivTicker: MarketTicker | null;
+  derivCandles: Candle[];
+  oiHistory: DerivativeOiPoint[];
+  recentTrades: ExchangeTradePrint[];
+  positioningHistory: WhalePositioningRatioPoint[];
+  orderBookHistory: OrderBookSnapshot[];
+}> {
+  const { ticker, symbol, marketType, exchange, interval, primaryCandles } = params;
+  const allTickers = marketFeed.getTickers();
+  const dir = marketFeed.getMarketDirectory();
+  const baseAsset = (ticker?.baseAsset || symbol.split('/')[0] || '').trim().toUpperCase();
+  const quotePref = (ticker?.quoteAsset || 'USDT').trim().toUpperCase();
+
+  const pickPeerTicker = (targetMarket: 'SPOT' | 'PERPETUAL'): MarketTicker | null => {
+    const liveMatches = allTickers.filter(
+      (t) =>
+        t.marketType === targetMarket &&
+        t.dataStatus === 'LIVE_EXCHANGE' &&
+        t.lastPrice > 0 &&
+        t.baseAsset.toUpperCase() === baseAsset &&
+        (t.quoteAsset === quotePref || t.quoteAsset === 'USDT' || t.quoteAsset === 'USD'),
+    );
+    if (liveMatches.length > 0) {
+      return [...liveMatches].sort((a, b) => {
+        const aExact = a.quoteAsset === quotePref ? 1 : 0;
+        const bExact = b.quoteAsset === quotePref ? 1 : 0;
+        if (aExact !== bExact) return bExact - aExact;
+        return b.volume24hUsd - a.volume24hUsd;
+      })[0];
+    }
+    const dirMatch = dir
+      .filter(
+        (d) =>
+          d.marketType === targetMarket &&
+          d.lastPrice > 0 &&
+          d.baseAsset.toUpperCase() === baseAsset &&
+          (d.quoteAsset === quotePref || d.quoteAsset === 'USDT' || d.quoteAsset === 'USD'),
+      )
+      .sort((a, b) => b.volume24hUsd - a.volume24hUsd)[0];
+    if (!dirMatch) return null;
+    return {
+      symbol: dirMatch.symbol,
+      baseAsset: dirMatch.baseAsset,
+      quoteAsset: dirMatch.quoteAsset,
+      exchange: dirMatch.exchange,
+      marketType: dirMatch.marketType,
+      lastPrice: dirMatch.lastPrice,
+      bidPrice: dirMatch.bidPrice || dirMatch.lastPrice,
+      askPrice: dirMatch.askPrice || dirMatch.lastPrice,
+      change24hPct: dirMatch.change24hPct,
+      high24h: dirMatch.high24h ?? dirMatch.lastPrice,
+      low24h: dirMatch.low24h ?? dirMatch.lastPrice,
+      volume24hUsd: dirMatch.volume24hUsd,
+      openInterestUsd: dirMatch.openInterestUsd ?? null,
+      fundingRatePct: dirMatch.fundingRatePct ?? null,
+      spreadBps: 0,
+      volatility24hPct: 0,
+      rsi14: null,
+      regime: 'UNKNOWN_REGIME',
+      liquidityScore: 60,
+      dataStatus: 'LIVE_EXCHANGE',
+      sourceLabel: `${dirMatch.exchange} Directory`,
+      timestampUtc: dirMatch.updatedAtMs ?? Date.now(),
+      latencyMs: dirMatch.latencyMs ?? 0,
+      tickSize: 0.01,
+      lotSize: 0.001,
+      minOrderUsd: 10,
+      maxLeverage: dirMatch.maxLeverage,
+      tradingStatus: 'TRADING',
+    };
+  };
+
+  const isSpotActive = marketType === 'SPOT';
+  const spotTicker = isSpotActive ? (ticker ?? null) : pickPeerTicker('SPOT');
+  const derivTicker = !isSpotActive ? (ticker ?? null) : pickPeerTicker('PERPETUAL');
+
+  const spotQuerySym = spotTicker?.symbol ?? `${baseAsset}/USDT`;
+  const derivQuerySym = derivTicker?.symbol ?? `${baseAsset}/USDT`;
+
+  const [spotCandlesRes, derivCandlesRes, oiHistory, whaleCtx] = await Promise.all([
+    isSpotActive
+      ? Promise.resolve({ candles: primaryCandles })
+      : marketFeed
+          .getCandles(spotQuerySym, 'SPOT', interval, spotTicker?.exchange)
+          .catch(() => ({ candles: [] as Candle[] })),
+    !isSpotActive
+      ? Promise.resolve({ candles: primaryCandles })
+      : derivTicker
+        ? marketFeed
+            .getCandles(derivQuerySym, 'PERPETUAL', interval, derivTicker.exchange)
+            .catch(() => ({ candles: [] as Candle[] }))
+        : Promise.resolve({ candles: [] as Candle[] }),
+    derivTicker || !isSpotActive
+      ? marketFeed
+          .getOpenInterestHistory(
+            derivTicker?.symbol ?? symbol,
+            derivTicker?.marketType ?? (isSpotActive ? 'PERPETUAL' : marketType),
+            interval,
+            derivTicker?.exchange ?? exchange,
+          )
+          .catch(() => [] as DerivativeOiPoint[])
+      : Promise.resolve([] as DerivativeOiPoint[]),
+    marketFeed
+      .getWhaleFlowContext(symbol, marketType, exchange)
+      .catch(() => ({
+        recentTrades: [] as ExchangeTradePrint[],
+        positioningHistory: [] as WhalePositioningRatioPoint[],
+        orderBookHistory: [] as OrderBookSnapshot[],
+      })),
+  ]);
+
+  const stitchedSpot =
+    !isSpotActive && spotCandlesRes.candles.length > 0 && spotTicker
+      ? getLiveStitchedCandles(spotCandlesRes.candles, spotTicker, interval)
+      : spotCandlesRes.candles;
+  const stitchedDeriv =
+    isSpotActive && derivCandlesRes.candles.length > 0 && derivTicker
+      ? getLiveStitchedCandles(derivCandlesRes.candles, derivTicker, interval)
+      : derivCandlesRes.candles;
+
+  return {
+    spotTicker,
+    spotCandles: stitchedSpot,
+    derivTicker,
+    derivCandles: stitchedDeriv,
+    oiHistory,
+    recentTrades: whaleCtx.recentTrades,
+    positioningHistory: whaleCtx.positioningHistory,
+    orderBookHistory: whaleCtx.orderBookHistory,
+  };
+}
+
 app.get('/api/market/candles', async (req, res) => {
   const symbol = String(req.query.symbol || 'BTC/USDT');
   const marketType = (String(req.query.marketType || 'PERPETUAL') as MarketType);
@@ -1206,10 +1424,20 @@ app.get('/api/market/candles', async (req, res) => {
   const riskConfig = getRiskConfig();
   const portfolio = getPortfolioSummary();
   const matchedSignal = ticker ? findMatchingSignal(getSignals(40), ticker) : undefined;
-  const htfCandles =
+  const [htfRes, spotOiCtx] = await Promise.all([
     interval === '1h'
-      ? (await marketFeed.getCandles(symbol, marketType, '4h', exchange).catch(() => ({ candles: [] }))).candles
-      : [];
+      ? marketFeed.getCandles(symbol, marketType, '4h', exchange).catch(() => ({ candles: [] }))
+      : Promise.resolve({ candles: [] as Candle[] }),
+    resolveSpotAndDerivativeContext({
+      ticker,
+      symbol,
+      marketType,
+      exchange,
+      interval,
+      primaryCandles: liveCandles,
+    }),
+  ]);
+  const htfCandles = htfRes.candles;
   const confluenceSnap = computeAdaptiveConfluenceLiveSnapshot({
     candles: liveCandles,
     htfCandles,
@@ -1243,14 +1471,23 @@ app.get('/api/market/candles', async (req, res) => {
   const quantIntel = computeQuantIntelligenceSnapshot({
     candles: liveCandles,
     orderBook: book,
+    orderBookHistory: spotOiCtx.orderBookHistory,
+    recentTrades: spotOiCtx.recentTrades,
+    positioningHistory: spotOiCtx.positioningHistory,
     ticker,
     allTickers: marketFeed.getTickers(),
+    spotCandles: spotOiCtx.spotCandles,
+    spotTicker: spotOiCtx.spotTicker,
+    derivCandles: spotOiCtx.derivCandles,
+    derivTicker: spotOiCtx.derivTicker,
+    oiHistory: spotOiCtx.oiHistory,
     closedOutcomes: getClosedTradeOutcomes(60),
     winProbability: derivedWinProb,
     riskReward: derivedRiskReward,
     riskConfig,
     accountEquityUsd: portfolio.totalEquityUsd,
   });
+  recordWhaleSignalObservation(symbol, marketType, ticker?.exchange ?? exchange, quantIntel.whaleFlow);
   res.json({
     symbol,
     marketType,
@@ -1262,6 +1499,34 @@ app.get('/api/market/candles', async (req, res) => {
     indicators,
     quantIntel,
   });
+});
+
+app.get('/api/market/capital-flow', (_req, res) => {
+  try {
+    const marketFlow = computeMarketWideCapitalFlow({
+      tickers: marketFeed.getTickers(),
+      directoryEntries: marketFeed.getMarketDirectory(),
+      whaleSignalsByPair: getFreshWhaleSignalsMap(),
+    });
+    res.json(marketFlow);
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message || 'Lỗi khi tổng hợp dòng tiền thị trường.' });
+  }
+});
+
+app.get('/api/market/whale-transfers', async (req, res) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store');
+    const forceRefresh = String(req.query.refresh || '') === '1';
+    const current = whaleTransferCollector.getSnapshot();
+    const snapshot =
+      forceRefresh || current.transfers.length === 0
+        ? await whaleTransferCollector.pollOnce()
+        : current;
+    res.json(snapshot);
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message || 'Lỗi khi quét chuyển khoản cá mập on-chain.' });
+  }
 });
 
 app.get('/api/market/orderbook', async (req, res) => {
@@ -1525,6 +1790,11 @@ async function runFullMarketAlphaScanUncached(params: {
   if (params.scanMode === 'FAST') {
     const filteredFast =
       direction === 'ALL' ? stage1 : stage1.filter((s) => s.direction === direction);
+    const fastMarketFlow = computeMarketWideCapitalFlow({
+      tickers: marketFeed.getTickers(),
+      directoryEntries: directory,
+      whaleSignalsByPair: getFreshWhaleSignalsMap(),
+    });
     return {
       response: {
         scanMode: 'FAST',
@@ -1544,6 +1814,7 @@ async function runFullMarketAlphaScanUncached(params: {
         durationMs: Math.max(1, Date.now() - t0),
         scannedAtUtc: new Date().toISOString(),
         opportunities: filteredFast.map((o, idx) => ({ ...o, rank: idx + 1 })),
+        marketFlow: fastMarketFlow,
       },
     };
   }
@@ -1678,11 +1949,66 @@ async function runFullMarketAlphaScanUncached(params: {
             timestampUtc: validL2Book ? Math.max(syncedBaseTicker.timestampUtc, orderBook.timestampUtc) : syncedBaseTicker.timestampUtc,
           };
 
+          let backtestRes = null;
+          let bestEmpiricalStrategy: { id: BacktestStrategyId; label: string } | undefined;
+          let empiricalBestResult: BacktestStrategyChoiceMeta | undefined;
+          if (candles.length >= 45) {
+            try {
+              const empirical = selectEmpiricalWinningBacktest(
+                candles,
+                {
+                  symbol: cand.symbol,
+                  timeframe: '1h',
+                  marketType: cand.marketType,
+                  initialCapitalUsd: 10_000,
+                  riskPerTradePct: riskConfig.riskPerTradePct,
+                  leverage: cand.marketType === 'SPOT' ? 1 : Math.min(riskConfig.defaultLeverage, cand.maxLeverage),
+                  feeRateBps: 5,
+                  slippageBps: 3,
+                  fundingRatePer8hPct: cand.marketType === 'PERPETUAL' ? 0.01 : 0,
+                  stopLossAtrMult: 1.65,
+                  takeProfitAtrMult: 2.75,
+                  monteCarloRuns: 15,
+                  useTrailingProfitLock: true,
+                },
+                `${cand.exchange} 1h Live`,
+              );
+              backtestRes = empirical.bestResult;
+              bestEmpiricalStrategy = {
+                id: empirical.bestStrategyId,
+                label: empirical.bestStrategyLabel,
+              };
+              empiricalBestResult = {
+                id: empirical.bestStrategyId,
+                winRatePct: empirical.bestResult.winRatePct,
+                profitFactor: empirical.bestResult.profitFactor,
+                netProfitUsd: empirical.bestResult.netProfitUsd,
+                totalTrades: empirical.bestResult.totalTrades,
+                allLosingRegime: empirical.allLosingRegime,
+              };
+            } catch {
+              backtestRes = null;
+            }
+          }
+
+          const spotOiCtx = await resolveSpotAndDerivativeContext({
+            ticker: liveTicker,
+            symbol: liveTicker.symbol,
+            marketType: liveTicker.marketType,
+            exchange: liveTicker.exchange,
+            interval: '1h',
+            primaryCandles: liveCandles,
+          });
+          const livePruningReport = getLiveStrategyPruningReport();
+
           const signal = runMultiAgentDecisionPipeline({
             ticker: liveTicker,
             candles: liveCandles,
             htfCandles: htfRes.candles,
             orderBook,
+            orderBookHistory: spotOiCtx.orderBookHistory,
+            recentTrades: spotOiCtx.recentTrades,
+            positioningHistory: spotOiCtx.positioningHistory,
             riskConfig,
             riskContext: {
               tradingMode: screenerRiskMode,
@@ -1696,42 +2022,31 @@ async function runFullMarketAlphaScanUncached(params: {
             },
             agents,
             allTickers: marketFeed.getTickers(),
+            spotCandles: spotOiCtx.spotCandles,
+            spotTicker: spotOiCtx.spotTicker,
+            derivCandles: spotOiCtx.derivCandles,
+            derivTicker: spotOiCtx.derivTicker,
+            oiHistory: spotOiCtx.oiHistory,
             closedOutcomes: getClosedTradeOutcomes(60),
+            analogMemorySummary: computeLocalRegimeAnalogSummary(liveTicker.symbol, liveTicker.regime),
+            bestEmpiricalStrategy,
+            strategyPruningReport: livePruningReport,
+            empiricalBestResult,
           });
-
-          let backtestRes = null;
-          if (candles.length >= 45) {
-            try {
-              backtestRes = runBacktest(
-                candles,
-                {
-                  symbol: cand.symbol,
-                  timeframe: '1h',
-                  strategyId: 'ADAPTIVE_CONFLUENCE_ALPHA',
-                  marketType: cand.marketType,
-                  initialCapitalUsd: 10_000,
-                  riskPerTradePct: riskConfig.riskPerTradePct,
-                  leverage: cand.marketType === 'SPOT' ? 1 : Math.min(riskConfig.defaultLeverage, cand.maxLeverage),
-                  feeRateBps: 5,
-                  slippageBps: 3,
-                  fundingRatePer8hPct: cand.marketType === 'PERPETUAL' ? 0.01 : 0,
-                  stopLossAtrMult: 1.65,
-                  takeProfitAtrMult: 2.75,
-                  monteCarloRuns: 20,
-                  useTrailingProfitLock: true,
-                },
-                `${cand.exchange} 1h Live`,
-              );
-            } catch {
-              backtestRes = null;
-            }
-          }
+          recordWhaleSignalObservation(
+            liveTicker.symbol,
+            liveTicker.marketType,
+            liveTicker.exchange,
+            signal.quantIntel?.whaleFlow,
+          );
 
           const opp = buildDeepVerifiedOpportunity({
             stage1: cand,
             signal,
             backtest: backtestRes,
             liveTicker,
+            winningStrategyId: bestEmpiricalStrategy?.id,
+            winningStrategyLabel: bestEmpiricalStrategy?.label,
           });
           return { cand, opp, ticker: liveTicker, signal, candles1h: liveCandles, orderBook };
         } catch {
@@ -1766,11 +2081,22 @@ async function runFullMarketAlphaScanUncached(params: {
           );
           if (res15m.candles.length < 30) return;
           const live15m = getLiveStitchedCandles(res15m.candles, item.ticker, '15m');
+          const spotOiCtx15m = await resolveSpotAndDerivativeContext({
+            ticker: item.ticker,
+            symbol: item.ticker.symbol,
+            marketType: item.ticker.marketType,
+            exchange: item.ticker.exchange,
+            interval: '15m',
+            primaryCandles: live15m,
+          });
           const sig15m = runMultiAgentDecisionPipeline({
             ticker: item.ticker,
             candles: live15m,
             htfCandles: item.candles1h,
             orderBook: item.orderBook,
+            orderBookHistory: spotOiCtx15m.orderBookHistory,
+            recentTrades: spotOiCtx15m.recentTrades,
+            positioningHistory: spotOiCtx15m.positioningHistory,
             riskConfig,
             riskContext: {
               tradingMode: screenerRiskMode,
@@ -1784,19 +2110,31 @@ async function runFullMarketAlphaScanUncached(params: {
             },
             agents,
             allTickers: marketFeed.getTickers(),
+            spotCandles: spotOiCtx15m.spotCandles,
+            spotTicker: spotOiCtx15m.spotTicker,
+            derivCandles: spotOiCtx15m.derivCandles,
+            derivTicker: spotOiCtx15m.derivTicker,
+            oiHistory: spotOiCtx15m.oiHistory,
             closedOutcomes: getClosedTradeOutcomes(60),
+            strategyPruningReport: getLiveStrategyPruningReport(),
           });
+          recordWhaleSignalObservation(
+            item.ticker.symbol,
+            item.ticker.marketType,
+            item.ticker.exchange,
+            sig15m.quantIntel?.whaleFlow,
+          );
 
           if (sig15m.state === 'APPROVED' && sig15m.direction !== 'NO_TRADE') {
             let bt15m = null;
+            let winStrat15m: { id: BacktestStrategyId; label: string } | undefined;
             if (res15m.candles.length >= 45) {
               try {
-                bt15m = runBacktest(
+                const emp15m = selectEmpiricalWinningBacktest(
                   live15m,
                   {
                     symbol: item.ticker.symbol,
                     timeframe: '15m',
-                    strategyId: 'ADAPTIVE_CONFLUENCE_ALPHA',
                     marketType: item.ticker.marketType,
                     initialCapitalUsd: 10_000,
                     riskPerTradePct: riskConfig.riskPerTradePct,
@@ -1809,11 +2147,13 @@ async function runFullMarketAlphaScanUncached(params: {
                     fundingRatePer8hPct: item.ticker.marketType === 'PERPETUAL' ? 0.01 : 0,
                     stopLossAtrMult: 1.55,
                     takeProfitAtrMult: 2.6,
-                    monteCarloRuns: 20,
+                    monteCarloRuns: 15,
                     useTrailingProfitLock: true,
                   },
                   `${item.ticker.exchange} 15m Live`,
                 );
+                bt15m = emp15m.bestResult;
+                winStrat15m = { id: emp15m.bestStrategyId, label: emp15m.bestStrategyLabel };
               } catch {
                 bt15m = null;
               }
@@ -1821,12 +2161,16 @@ async function runFullMarketAlphaScanUncached(params: {
             const tacticalSignal: TradingSignal = {
               ...sig15m,
               timeHorizon: '15m + 1H HTF',
+              bestEmpiricalStrategyId: winStrat15m?.id ?? sig15m.bestEmpiricalStrategyId,
+              bestEmpiricalStrategyLabel: winStrat15m?.label ?? sig15m.bestEmpiricalStrategyLabel,
             };
             const tacticalOpp = buildDeepVerifiedOpportunity({
               stage1: item.cand,
               signal: tacticalSignal,
               backtest: bt15m,
               liveTicker: item.ticker,
+              winningStrategyId: winStrat15m?.id,
+              winningStrategyLabel: winStrat15m?.label,
             });
             item.signal = tacticalSignal;
             item.opp = {
@@ -1875,6 +2219,12 @@ async function runFullMarketAlphaScanUncached(params: {
       orderBook: OrderBookSnapshot;
     } => Boolean(item));
 
+  const deepMarketFlow = computeMarketWideCapitalFlow({
+    tickers: marketFeed.getTickers(),
+    directoryEntries: directory,
+    whaleSignalsByPair: getFreshWhaleSignalsMap(),
+  });
+
   return {
     response: {
       scanMode: 'DEEP',
@@ -1894,6 +2244,7 @@ async function runFullMarketAlphaScanUncached(params: {
       durationMs: Math.max(1, Date.now() - t0),
       scannedAtUtc: new Date().toISOString(),
       opportunities: ranked,
+      marketFlow: deepMarketFlow,
     },
     bestRaw: topRaw ? { ticker: topRaw.ticker, signal: topRaw.signal } : undefined,
     rankedRaw: rankedRaw.map((r) => ({ opp: r.opp, ticker: r.ticker, signal: r.signal })),
@@ -2057,11 +2408,63 @@ app.post('/api/pipeline/run', async (req, res) => {
   const agents = getAgents();
   const liveCandles = getLiveStitchedCandles(candles, ticker, '1h');
 
+  let bestEmpiricalStrategy: { id: BacktestStrategyId; label: string } | undefined;
+  let empiricalBestResult: BacktestStrategyChoiceMeta | undefined;
+  if (liveCandles.length >= 45) {
+    try {
+      const empirical = selectEmpiricalWinningBacktest(
+        liveCandles,
+        {
+          symbol: ticker.symbol,
+          timeframe: '1h',
+          marketType: ticker.marketType,
+          initialCapitalUsd: 10_000,
+          riskPerTradePct: riskConfig.riskPerTradePct,
+          leverage: ticker.marketType === 'SPOT' ? 1 : Math.min(riskConfig.defaultLeverage, ticker.maxLeverage),
+          feeRateBps: 5,
+          slippageBps: 3,
+          fundingRatePer8hPct: ticker.marketType === 'PERPETUAL' ? 0.01 : 0,
+          stopLossAtrMult: 1.65,
+          takeProfitAtrMult: 2.75,
+          monteCarloRuns: 15,
+          useTrailingProfitLock: true,
+        },
+        `${ticker.exchange} 1h Live`,
+      );
+      bestEmpiricalStrategy = {
+        id: empirical.bestStrategyId,
+        label: empirical.bestStrategyLabel,
+      };
+      empiricalBestResult = {
+        id: empirical.bestStrategyId,
+        winRatePct: empirical.bestResult.winRatePct,
+        profitFactor: empirical.bestResult.profitFactor,
+        netProfitUsd: empirical.bestResult.netProfitUsd,
+        totalTrades: empirical.bestResult.totalTrades,
+        allLosingRegime: empirical.allLosingRegime,
+      };
+    } catch {
+      bestEmpiricalStrategy = undefined;
+    }
+  }
+
+  const spotOiCtx = await resolveSpotAndDerivativeContext({
+    ticker,
+    symbol: ticker.symbol,
+    marketType: ticker.marketType,
+    exchange: ticker.exchange,
+    interval: '1h',
+    primaryCandles: liveCandles,
+  });
+
   const signal = runMultiAgentDecisionPipeline({
     ticker,
     candles: liveCandles,
     htfCandles: htfRes.candles,
     orderBook,
+    orderBookHistory: spotOiCtx.orderBookHistory,
+    recentTrades: spotOiCtx.recentTrades,
+    positioningHistory: spotOiCtx.positioningHistory,
     riskConfig,
     riskContext: {
       tradingMode: getTradingMode(),
@@ -2075,8 +2478,18 @@ app.post('/api/pipeline/run', async (req, res) => {
     },
     agents,
     allTickers: marketFeed.getTickers(),
+    spotCandles: spotOiCtx.spotCandles,
+    spotTicker: spotOiCtx.spotTicker,
+    derivCandles: spotOiCtx.derivCandles,
+    derivTicker: spotOiCtx.derivTicker,
+    oiHistory: spotOiCtx.oiHistory,
     closedOutcomes: getClosedTradeOutcomes(60),
+    analogMemorySummary: computeLocalRegimeAnalogSummary(ticker.symbol, ticker.regime),
+    bestEmpiricalStrategy,
+    strategyPruningReport: getLiveStrategyPruningReport(),
+    empiricalBestResult,
   });
+  recordWhaleSignalObservation(ticker.symbol, ticker.marketType, ticker.exchange, signal.quantIntel?.whaleFlow);
 
   const elapsedMs = Math.max(1, Date.now() - t0);
   const nowIso = new Date().toISOString();
@@ -2138,11 +2551,23 @@ app.post('/api/ai/synthesize', async (req, res) => {
   const indicators = computeAllIndicators(liveCandles);
   const { portfolio, positions } = syncPortfolioAndPositions();
 
+  const spotOiCtxSynth = await resolveSpotAndDerivativeContext({
+    ticker,
+    symbol: ticker.symbol,
+    marketType: ticker.marketType,
+    exchange: ticker.exchange,
+    interval: '1h',
+    primaryCandles: liveCandles,
+  });
+
   const signal = runMultiAgentDecisionPipeline({
     ticker,
     candles: liveCandles,
     htfCandles: htfRes.candles,
     orderBook,
+    orderBookHistory: spotOiCtxSynth.orderBookHistory,
+    recentTrades: spotOiCtxSynth.recentTrades,
+    positioningHistory: spotOiCtxSynth.positioningHistory,
     riskConfig: getRiskConfig(),
     riskContext: {
       tradingMode: getTradingMode(),
@@ -2156,8 +2581,16 @@ app.post('/api/ai/synthesize', async (req, res) => {
     },
     agents: getAgents(),
     allTickers: marketFeed.getTickers(),
+    spotCandles: spotOiCtxSynth.spotCandles,
+    spotTicker: spotOiCtxSynth.spotTicker,
+    derivCandles: spotOiCtxSynth.derivCandles,
+    derivTicker: spotOiCtxSynth.derivTicker,
+    oiHistory: spotOiCtxSynth.oiHistory,
     closedOutcomes: getClosedTradeOutcomes(60),
+    analogMemorySummary: computeLocalRegimeAnalogSummary(ticker.symbol, ticker.regime),
+    strategyPruningReport: getLiveStrategyPruningReport(),
   });
+  recordWhaleSignalObservation(ticker.symbol, ticker.marketType, ticker.exchange, signal.quantIntel?.whaleFlow);
 
   const synthesis = await synthesizeWithGemini({
     ticker,
@@ -2260,13 +2693,32 @@ async function buildAiLiveTools(params: {
       : aiConfluence
         ? Math.max(0.25, Math.min(0.72, 0.36 + ((aiConfluence.confluenceScore - 50) / 100) * 0.34))
         : 0.45;
+  const aiSpotOiCtx =
+    liveCandles.length >= 15
+      ? await resolveSpotAndDerivativeContext({
+          ticker,
+          symbol: ticker.symbol,
+          marketType: ticker.marketType,
+          exchange: ticker.exchange,
+          interval: '1h',
+          primaryCandles: liveCandles,
+        })
+      : null;
   const quantIntel =
     liveCandles.length >= 15
       ? computeQuantIntelligenceSnapshot({
           candles: liveCandles,
           orderBook,
+          orderBookHistory: aiSpotOiCtx?.orderBookHistory,
+          recentTrades: aiSpotOiCtx?.recentTrades,
+          positioningHistory: aiSpotOiCtx?.positioningHistory,
           ticker,
           allTickers: marketFeed.getTickers(),
+          spotCandles: aiSpotOiCtx?.spotCandles,
+          spotTicker: aiSpotOiCtx?.spotTicker,
+          derivCandles: aiSpotOiCtx?.derivCandles,
+          derivTicker: aiSpotOiCtx?.derivTicker,
+          oiHistory: aiSpotOiCtx?.oiHistory,
           closedOutcomes: getClosedTradeOutcomes(60),
           winProbability: aiDerivedWinProb,
           riskReward: aiDerivedRr,
@@ -2737,6 +3189,13 @@ function executeRiskVerifiedPaperOrder(params: {
     recentIdempotencyKeys: getRecentIdempotencyKeys(200),
   };
 
+  const existingSameKey = getOrderByIdempotencyKeys([orderReq.idempotencyKey]);
+  if (existingSameKey && existingSameKey.status !== 'REJECTED') {
+    throw new Error(
+      `Idempotency key "${orderReq.idempotencyKey}" đã được thực thi trước đó (Order ${existingSameKey.id}).`,
+    );
+  }
+
   const fill = paperExecutionAdapter.executeOrder({
     orderRequest: {
       ...orderReq,
@@ -2749,6 +3208,7 @@ function executeRiskVerifiedPaperOrder(params: {
   });
 
   if (!fill.ok || !fill.position) {
+    releaseRejectedIdempotencyKey(fill.orderRecord.idempotencyKey);
     insertOrder(fill.orderRecord);
     for (const evt of fill.events) {
       appendOrderStateEvent(evt);
@@ -2762,6 +3222,7 @@ function executeRiskVerifiedPaperOrder(params: {
       Number.isFinite(markPrice) && markPrice > 0 ? markPrice : fill.executedPrice,
   };
 
+  releaseRejectedIdempotencyKey(fill.orderRecord.idempotencyKey);
   openPositionAtomically({
     order: fill.orderRecord,
     position: finalPosition,
@@ -2858,6 +3319,7 @@ function buildAutoExecutionStatus(): AutoExecutionEngineStatus {
     symbolCooldowns: activeCooldowns,
     recentActivity: autoExecRuntime.recentActivity,
     pendingProposals: getAutoProposals('PENDING', 15),
+    strategyPruning: getLiveStrategyPruningReport(),
   };
 }
 
@@ -2937,6 +3399,7 @@ async function runAutonomousExecutionCycle(
 
     const { portfolio, positions } = syncPortfolioAndPositions();
     const riskConfig = getRiskConfig();
+    const strategyPruningReport = getLiveStrategyPruningReport();
     const recentIdempKeys = getRecentIdempotencyKeys(200);
     const candlesBySymbol: Record<string, Candle[]> = {};
 
@@ -2956,9 +3419,19 @@ async function runAutonomousExecutionCycle(
       }),
     ]);
 
-    let actionable = candidateRaw.filter(
-      (item) => item.signal.direction !== 'NO_TRADE' && item.signal.state === 'APPROVED',
-    );
+    const survivalOrder = (status?: string) =>
+      status === 'ELITE' ? 2 : status === 'PRUNED_LOSING' ? 0 : 1;
+    let actionable = candidateRaw
+      .filter((item) => item.signal.direction !== 'NO_TRADE' && item.signal.state === 'APPROVED')
+      .sort((a, b) => {
+        const tierDiff =
+          survivalOrder(b.opp.backtestSurvivalStatus) - survivalOrder(a.opp.backtestSurvivalStatus);
+        if (tierDiff !== 0) return tierDiff;
+        if (b.opp.compositeAlphaScore !== a.opp.compositeAlphaScore) {
+          return b.opp.compositeAlphaScore - a.opp.compositeAlphaScore;
+        }
+        return (b.opp.backtestProfitFactor ?? 0) - (a.opp.backtestProfitFactor ?? 0);
+      });
 
     // Multi-Timeframe Tactical 15m + 1H Rescue Scout when 1H bar has 0 approved setups
     if (actionable.length === 0 && candidateRaw.length > 0) {
@@ -2973,11 +3446,22 @@ async function runAutonomousExecutionCycle(
             ]);
             if (res15m.candles.length < 30) return null;
             const candles1h = candlesBySymbol[item.ticker.symbol] ?? [];
+            const tacticalSpotOiCtx = await resolveSpotAndDerivativeContext({
+              ticker: item.ticker,
+              symbol: item.ticker.symbol,
+              marketType: item.ticker.marketType,
+              exchange: item.ticker.exchange,
+              interval: '15m',
+              primaryCandles: res15m.candles,
+            });
             const sig15m = runMultiAgentDecisionPipeline({
               ticker: item.ticker,
               candles: res15m.candles,
               htfCandles: candles1h,
               orderBook,
+              orderBookHistory: tacticalSpotOiCtx.orderBookHistory,
+              recentTrades: tacticalSpotOiCtx.recentTrades,
+              positioningHistory: tacticalSpotOiCtx.positioningHistory,
               riskConfig,
               riskContext: {
                 tradingMode: effectiveEvalMode,
@@ -2991,7 +3475,13 @@ async function runAutonomousExecutionCycle(
               },
               agents,
               allTickers: marketFeed.getTickers(),
+              spotCandles: tacticalSpotOiCtx.spotCandles,
+              spotTicker: tacticalSpotOiCtx.spotTicker,
+              derivCandles: tacticalSpotOiCtx.derivCandles,
+              derivTicker: tacticalSpotOiCtx.derivTicker,
+              oiHistory: tacticalSpotOiCtx.oiHistory,
               closedOutcomes: getClosedTradeOutcomes(60),
+              strategyPruningReport,
             });
             if (sig15m.direction === 'NO_TRADE' || sig15m.state !== 'APPROVED') return null;
             const tacticalSignal: TradingSignal = {
@@ -3050,6 +3540,7 @@ async function runAutonomousExecutionCycle(
         cooldownUntilMs: autoExecRuntime.symbolCooldowns[item.ticker.symbol] ?? 0,
         recentIdempotencyKeys: getRecentIdempotencyKeys(200),
         allowTacticalFallback,
+        strategyPruningReport,
         nowMs: Date.now(),
       });
 
@@ -3311,9 +3802,10 @@ async function runAutonomousExecutionCycle(
         if (outcome === 'EXECUTED') executedPairKeys.add(pairKey);
       }
 
-      // Pass 2: Precision Continuity Tier (only if maintainActivePositions is enabled & slots still below target)
+      // Pass 2: Precision Continuity Tier (paused automatically on 2+ consecutive losses)
       if (
         config.maintainActivePositions &&
+        strategyPruningReport.consecutivePortfolioLosses < 2 &&
         config.executionMode === 'FULL_AUTO' &&
         effectiveEvalMode === 'FULL_AUTO' &&
         tradingMode !== 'ANALYSIS_ONLY' &&
@@ -3841,11 +4333,22 @@ app.post('/api/run/smart', async (req, res) => {
       if (candles.length === 0) continue;
 
       const liveCandles = getLiveStitchedCandles(candles, candidate, '1h');
+      const smartSpotOiCtx = await resolveSpotAndDerivativeContext({
+        ticker: candidate,
+        symbol: candidate.symbol,
+        marketType: candidate.marketType,
+        exchange: candidate.exchange,
+        interval: '1h',
+        primaryCandles: liveCandles,
+      });
       const sig = runMultiAgentDecisionPipeline({
         ticker: candidate,
         candles: liveCandles,
         htfCandles: htfRes.candles,
         orderBook,
+        orderBookHistory: smartSpotOiCtx.orderBookHistory,
+        recentTrades: smartSpotOiCtx.recentTrades,
+        positioningHistory: smartSpotOiCtx.positioningHistory,
         riskConfig,
         riskContext: {
           tradingMode: effectiveMode,
@@ -3859,7 +4362,14 @@ app.post('/api/run/smart', async (req, res) => {
         },
         agents,
         allTickers: marketFeed.getTickers(),
+        spotCandles: smartSpotOiCtx.spotCandles,
+        spotTicker: smartSpotOiCtx.spotTicker,
+        derivCandles: smartSpotOiCtx.derivCandles,
+        derivTicker: smartSpotOiCtx.derivTicker,
+        oiHistory: smartSpotOiCtx.oiHistory,
         closedOutcomes: getClosedTradeOutcomes(60),
+        analogMemorySummary: computeLocalRegimeAnalogSummary(candidate.symbol, candidate.regime),
+        strategyPruningReport: getLiveStrategyPruningReport(),
       });
       const score = Number((sig.confidenceScore * 2 + (sig.expectedValueR ?? 0) * 40).toFixed(1));
       evaluated = [
@@ -3941,6 +4451,7 @@ app.post('/api/run/smart', async (req, res) => {
         marketType: chosenTicker.marketType,
         side: signal.direction,
         orderType: 'MARKET',
+        executionRoute: signal.executionRoutePlan?.routeMode ?? 'DIRECT',
         entryPrice: liveTicker?.lastPrice ?? chosenTicker.lastPrice,
         stopLoss: signal.stopLoss,
         takeProfit: signal.takeProfitLevels[1] ?? signal.takeProfitLevels[0],
@@ -4271,9 +4782,20 @@ app.post('/api/orders', async (req, res) => {
   const riskConfig = getRiskConfig();
   const actor = (req as AuthenticatedRequest).auth?.actor ?? 'EXECUTION_AGENT';
 
-  const idempotencyKey = String(
-    body.idempotencyKey || `ORD-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-  );
+  const rawIdemKey = String(body.idempotencyKey || '').trim();
+  const idempotencyKey =
+    rawIdemKey || `ORD-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+  const existingIdemOrder = getOrderByIdempotencyKeys([idempotencyKey]);
+  if (existingIdemOrder && existingIdemOrder.status !== 'REJECTED') {
+    res.status(409).json({
+      error: `Idempotency key "${idempotencyKey}" đã được thực thi trước đó (Order ${existingIdemOrder.id}). Từ chối để chống trùng lặp lệnh.`,
+      duplicateIdempotency: true,
+      orderId: existingIdemOrder.id,
+      order: existingIdemOrder,
+    });
+    return;
+  }
 
   const orderType = body.orderType === 'LIMIT' || body.orderType === 'STOP' ? body.orderType : 'MARKET';
   const rawEntry = Number(body.entryPrice);
@@ -4338,6 +4860,7 @@ app.post('/api/orders', async (req, res) => {
 
   if (!riskCheck.approved) {
     const rejOrderId = `ORD-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+    releaseRejectedIdempotencyKey(idempotencyKey);
     insertOrder({
       id: rejOrderId,
       idempotencyKey,
@@ -5578,6 +6101,7 @@ app.get('/api/analytics/verified-track-record', (_req, res) => {
     statisticalConfidence,
     sampleSize,
     performance,
+    strategyHealth: evaluateStrategyHealthFromOutcomes(closedOutcomes),
     regimeEdgeBreakdown,
     auditSeal: {
       chainValid: auditIntegrity.valid,
@@ -5590,6 +6114,14 @@ app.get('/api/analytics/verified-track-record', (_req, res) => {
       ? 'Số liệu tổng hợp trực tiếp từ sổ cái SQLite/PostgreSQL. Kết quả quá khứ không đảm bảo lợi nhuận tương lai.'
       : 'Số liệu trích xuất 100% từ các lệnh PAPER đã khớp theo giá thị trường thật (chế độ Live Execution đang khóa an toàn).',
     generatedAtUtc: new Date().toISOString(),
+  });
+});
+
+app.get('/api/analytics/strategy-health', (_req, res) => {
+  res.json({
+    strategyHealth: getLiveStrategyPruningReport(),
+    stateRevision: getStateRevision(),
+    ledgerEpoch: getLedgerEpoch(),
   });
 });
 
@@ -5684,6 +6216,10 @@ export function attachWebSocketServers(server: http.Server): {
   liveVoiceWss: WebSocketServer;
   broadcastTick: () => void;
   broadcastFastPriceTick: () => void;
+  broadcastWhaleTransfers: (
+    whaleTransferFeed: ReturnType<typeof whaleTransferCollector.getSnapshot>,
+    newAlerts: ReturnType<typeof whaleTransferCollector.getSnapshot>['alerts'],
+  ) => void;
 } {
   const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 });
   const liveVoiceWss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 });
@@ -5720,7 +6256,11 @@ export function attachWebSocketServers(server: http.Server): {
         positions: [],
         pnlPoint: null,
         ...(type === 'TELEMETRY_UPDATE'
-          ? { correlationGuard: null, autoExecutionStatus: null }
+          ? {
+              correlationGuard: null,
+              autoExecutionStatus: null,
+              whaleTransferFeed: whaleTransferCollector.getSnapshot(),
+            }
           : {}),
       });
     }
@@ -5735,6 +6275,7 @@ export function attachWebSocketServers(server: http.Server): {
         ? {
             correlationGuard: correlationGuard ?? null,
             autoExecutionStatus: buildAutoExecutionStatus(),
+            whaleTransferFeed: whaleTransferCollector.getSnapshot(),
           }
         : {}),
     });
@@ -6050,12 +6591,34 @@ export function attachWebSocketServers(server: http.Server): {
     }
   };
 
-  return { wss, liveVoiceWss, broadcastTick, broadcastFastPriceTick };
+  const broadcastWhaleTransfers = (
+    whaleTransferFeed: ReturnType<typeof whaleTransferCollector.getSnapshot>,
+    newAlerts: ReturnType<typeof whaleTransferCollector.getSnapshot>['alerts'],
+  ) => {
+    if (wss.clients.size === 0) return;
+    const payload = JSON.stringify({
+      type: 'WHALE_TRANSFER_ALERT',
+      whaleTransferFeed,
+      newAlerts,
+      serverUtc: new Date().toISOString(),
+    });
+    for (const client of wss.clients) {
+      if (client.readyState !== WebSocket.OPEN) continue;
+      try {
+        client.send(payload);
+      } catch {
+        // ignore closed client socket
+      }
+    }
+  };
+
+  return { wss, liveVoiceWss, broadcastTick, broadcastFastPriceTick, broadcastWhaleTransfers };
 }
 
 async function startServer() {
   const server = http.createServer(app);
-  const { broadcastTick, broadcastFastPriceTick } = attachWebSocketServers(server);
+  const { broadcastTick, broadcastFastPriceTick, broadcastWhaleTransfers } =
+    attachWebSocketServers(server);
 
   setInterval(broadcastFastPriceTick, 1000);
 
@@ -6138,6 +6701,7 @@ async function startServer() {
   const gracefulShutdown = () => {
     clearInterval(walCheckpointTimer);
     clearAutonomousReplenishmentTimer();
+    whaleTransferCollector.stop();
     void flushPgSyncQueue(1500);
     checkpointDatabase('TRUNCATE');
     try {
@@ -6159,6 +6723,9 @@ async function startServer() {
       }
       await verifyPostgresConnection(2500).catch(() => null);
       await marketFeed.refreshFeed();
+      whaleTransferCollector.start((whaleFeed, newAlerts) => {
+        broadcastWhaleTransfers(whaleFeed, newAlerts);
+      }, 14_000);
       await marketFeed.ensurePinnedPairsActivated(getOpenPositions());
       marketFeed.startRealtimeStreams();
       broadcastTick();

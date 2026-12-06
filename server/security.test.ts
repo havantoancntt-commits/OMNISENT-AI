@@ -964,3 +964,91 @@ test('Admin passphrase rotation and global revoke-all invalidate all prior sessi
   }
 });
 
+test('Strategy attribution & self-pruning API: closePositionAtomically persists strategyName and /api/analytics/strategy-health surfaces pruning metrics', async () => {
+  dbModule.resetTradingSession('PAPER');
+  const nowIso = new Date().toISOString();
+
+  // Open and close 5 losing trades on QUANT_LIQUIDITY_REVERSION
+  for (let i = 0; i < 5; i += 1) {
+    const posId = `POS-PRUNE-${i}`;
+    dbModule.openPositionAtomically({
+      order: {
+        id: `ORD-OPEN-${i}`,
+        idempotencyKey: `IDEMP-OPEN-${i}`,
+        symbol: 'DOGE/USDT',
+        exchange: 'Binance',
+        marketType: 'PERPETUAL',
+        side: 'LONG',
+        orderType: 'MARKET',
+        quantity: 1000,
+        price: 0.2,
+        stopLoss: 0.18,
+        takeProfit: 0.25,
+        leverage: 2,
+        feesUsd: 0.1,
+        slippageUsd: 0.05,
+        status: 'FILLED',
+        lifecycleState: 'FILLED',
+        mode: 'PAPER',
+        strategyName: 'AutoAlpha · Adaptive Confluence Alpha v6 (QUANT_LIQUIDITY_REVERSION)',
+        riskDecision: 'APPROVE',
+        createdAtUtc: nowIso,
+      },
+      position: {
+        id: posId,
+        symbol: 'DOGE/USDT',
+        exchange: 'Binance',
+        marketType: 'PERPETUAL',
+        side: 'LONG',
+        quantity: 1000,
+        entryPrice: 0.2,
+        markPrice: 0.185,
+        stopLoss: 0.18,
+        takeProfit: 0.25,
+        leverage: 2,
+        marginUsd: 100,
+        unrealizedPnlUsd: -15,
+        unrealizedPnlPct: -15,
+        openedAtUtc: nowIso,
+        liquidationPrice: 0.1,
+        fundingPaidUsd: 0,
+        mode: 'PAPER',
+        strategyName: 'AutoAlpha · Adaptive Confluence Alpha v6 (QUANT_LIQUIDITY_REVERSION)',
+      },
+      feeUsd: 0.1,
+      auditActor: 'AUTO_EXECUTION_ENGINE',
+      auditAction: 'AUTO_EXEC_ORDER_FILLED',
+      auditDetails: `Mở vị thế test DOGE/USDT ${posId}.`,
+    });
+    const closed = dbModule.closePositionAtomically({
+      positionId: posId,
+      resolveClosePrice: () => 0.185,
+      closeReason: 'STOP_LOSS',
+      idempotencyPrefix: 'CLOSE',
+      actor: 'EXIT_STRATEGY',
+      auditAction: 'AUTO_STOP_LOSS',
+    });
+    assert.equal(closed.closed, true);
+  }
+
+  const outcomes = dbModule.getClosedTradeOutcomes(20);
+  assert.equal(outcomes.length, 5);
+  assert.ok(outcomes.every((o) => o.strategyName?.includes('QUANT_LIQUIDITY_REVERSION')));
+
+  const healthRes = await fetch(`${baseUrl}/api/analytics/strategy-health`);
+  assert.equal(healthRes.status, 200);
+  const healthJson = (await healthRes.json()) as {
+    strategyHealth: {
+      totalClosedTrades: number;
+      prunedStrategyIds: string[];
+      prunedSymbols: string[];
+    };
+  };
+  assert.equal(healthJson.strategyHealth.totalClosedTrades, 5);
+  assert.ok(healthJson.strategyHealth.prunedStrategyIds.includes('QUANT_LIQUIDITY_REVERSION'));
+  assert.ok(healthJson.strategyHealth.prunedSymbols.includes('DOGE/USDT'));
+
+  dbModule.resetTradingSession('PAPER');
+});
+
+

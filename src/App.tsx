@@ -45,8 +45,10 @@ import type {
   Position,
   RiskConfig,
   SmartOpportunityCandidate,
+  SmartWhaleTransferAlert,
   TradingMode,
   TradingSignal,
+  WhaleTransferFeedSnapshot,
 } from './engine/types';
 import { appendPnlPoint } from './engine/pnlHistory';
 import {
@@ -246,6 +248,9 @@ export default function App() {
   const [lastRunSummary, setLastRunSummary] = useState<SmartRunSummary | null>(null);
   const [smartOpportunities, setSmartOpportunities] = useState<SmartOpportunityCandidate[]>([]);
   const [fullMarketScan, setFullMarketScan] = useState<FullMarketScanResponse | null>(null);
+  const [whaleTransferFeed, setWhaleTransferFeed] = useState<WhaleTransferFeedSnapshot | null>(null);
+  const [liveWhaleAlerts, setLiveWhaleAlerts] = useState<SmartWhaleTransferAlert[]>([]);
+  const [activeWhaleToast, setActiveWhaleToast] = useState<SmartWhaleTransferAlert | null>(null);
   const [emergencyConfirmOpen, setEmergencyConfirmOpen] = useState(false);
   const [unlockReasonInput, setUnlockReasonInput] = useState('');
   const [unlockErrorMsg, setUnlockErrorMsg] = useState<string | null>(null);
@@ -824,6 +829,22 @@ export default function App() {
     reportDataSync,
   ]);
 
+  const refreshWhaleTransfers = useCallback(async (forceRefresh = false) => {
+    try {
+      const res = await apiFetch(
+        forceRefresh ? '/api/market/whale-transfers?refresh=1' : '/api/market/whale-transfers',
+        { cache: 'no-store' },
+      );
+      if (!res.ok) return;
+      const data = (await res.json()) as WhaleTransferFeedSnapshot;
+      if (data && Array.isArray(data.transfers)) {
+        setWhaleTransferFeed(data);
+      }
+    } catch {
+      // non-fatal
+    }
+  }, []);
+
   const refreshAuthStatus = useCallback(async () => {
     try {
       const res = await apiFetch('/api/auth/status');
@@ -877,6 +898,7 @@ export default function App() {
   // Bootstrap initial state, WebSocket telemetry stream, serverless Direct OKX WS & PWA lifecycle resume sync
   useEffect(() => {
     void fetchFastBootstrap();
+    void refreshWhaleTransfers(false);
 
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${proto}//${window.location.host}/ws`;
@@ -1221,7 +1243,27 @@ export default function App() {
               }
               return;
             }
+            if (msg.type === 'WHALE_TRANSFER_ALERT') {
+              if (msg.whaleTransferFeed) {
+                setWhaleTransferFeed(msg.whaleTransferFeed as WhaleTransferFeedSnapshot);
+              }
+              if (Array.isArray(msg.newAlerts) && msg.newAlerts.length > 0) {
+                const incoming = msg.newAlerts as SmartWhaleTransferAlert[];
+                setLiveWhaleAlerts((prev) => {
+                  const seen = new Set(incoming.map((a) => a.id));
+                  return [...incoming, ...prev.filter((a) => !seen.has(a.id))].slice(0, 40);
+                });
+                const urgent = incoming.find((a) => a.severity === 'CRITICAL' || a.severity === 'HIGH') ?? incoming[0];
+                if (urgent) {
+                  setActiveWhaleToast(urgent);
+                }
+              }
+              return;
+            }
             if (msg.type === 'TELEMETRY_UPDATE') {
+              if (msg.whaleTransferFeed) {
+                setWhaleTransferFeed(msg.whaleTransferFeed as WhaleTransferFeedSnapshot);
+              }
               const incomingRev =
                 typeof msg.stateRevision === 'number' ? msg.stateRevision : null;
               const incomingEpoch =
@@ -1525,10 +1567,36 @@ export default function App() {
     marketType: MarketType,
     exchange?: string,
   ) => {
-    const matched = findMatchingTicker(tickers, { symbol, marketType, exchange });
-    const nextSym = matched?.symbol ?? symbol;
-    const nextMkt = matched?.marketType ?? marketType;
-    const nextEx = matched?.exchange ?? exchange ?? '';
+    const symUpper = symbol.trim().toUpperCase();
+    const exUpper = (exchange ?? '').trim().toUpperCase();
+    const exactMatch =
+      tickers.find(
+        (t) =>
+          t.symbol.toUpperCase() === symUpper &&
+          t.marketType === marketType &&
+          (!exUpper || t.exchange.toUpperCase() === exUpper),
+      ) ??
+      (!exUpper
+        ? tickers.find((t) => t.symbol.toUpperCase() === symUpper && t.marketType === marketType)
+        : undefined);
+
+    if (!exactMatch) {
+      const nextEx = exchange ?? '';
+      setSelectedSymbol(symbol);
+      setSelectedMarketType(marketType);
+      setSelectedExchange(nextEx);
+      selectedPairRef.current = { symbol, marketType, exchange: nextEx };
+      void handleSelectRemotePair(symbol, marketType, nextEx).catch((err) => {
+        setActionError(
+          err instanceof Error ? err.message : `Không thể kích hoạt cặp ${symbol}.`,
+        );
+      });
+      return;
+    }
+
+    const nextSym = exactMatch.symbol;
+    const nextMkt = exactMatch.marketType;
+    const nextEx = exactMatch.exchange;
     setSelectedSymbol(nextSym);
     setSelectedMarketType(nextMkt);
     setSelectedExchange(nextEx);
@@ -1556,10 +1624,14 @@ export default function App() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ symbol, marketType, exchange }),
     });
+    const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error('Failed to activate remote market pair');
+      throw new Error(
+        typeof data?.error === 'string' && data.error.trim()
+          ? data.error.trim()
+          : 'Failed to activate remote market pair',
+      );
     }
-    const data = await res.json();
     const chosenSym = data.ticker?.symbol ?? symbol;
     const chosenMkt = (data.ticker?.marketType ?? marketType) as MarketType;
     const chosenEx = (data.ticker?.exchange ?? exchange ?? '') as string;
@@ -2300,6 +2372,40 @@ export default function App() {
         {/* Active Main Content */}
         <main className="min-w-0 flex-1">
           <PWASmartBanner />
+          {activeWhaleToast && (
+            <div
+              role="status"
+              data-testid="live-whale-alert-banner"
+              className={`mb-4 flex items-center justify-between gap-3 rounded-xl border px-4 py-2.5 text-xs ${
+                activeWhaleToast.impact === 'BEARISH_SELL_PRESSURE' ||
+                activeWhaleToast.impact === 'BEARISH_LIQUIDITY_DRAIN'
+                  ? 'border-rose-500/40 bg-rose-500/10 text-rose-200'
+                  : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+              }`}
+            >
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <Radar className="h-4 w-4 shrink-0" />
+                <span className="font-semibold">{activeWhaleToast.headline}</span>
+                <span className="text-slate-300">{activeWhaleToast.rationale}</span>
+                <a
+                  href={activeWhaleToast.explorerUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="font-mono text-[11px] font-semibold text-cyan-300 underline"
+                >
+                  {t('whaleTx.verifyExplorer')}
+                </a>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveWhaleToast(null)}
+                aria-label={t('whaleTx.toastDismiss')}
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg hover:bg-slate-800/60"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          )}
           {actionError && (
             <div
               role="alert"
@@ -2339,6 +2445,10 @@ export default function App() {
               onRunPipeline={handleRunPipeline}
               onSmartScan={() => handleSmartRun('SMART_SCAN_BEST')}
               smartOpportunities={smartOpportunities}
+              externalMarketFlow={fullMarketScan?.marketFlow ?? null}
+              whaleTransferFeed={whaleTransferFeed}
+              liveWhaleAlerts={liveWhaleAlerts}
+              onRefreshWhaleTransfers={() => refreshWhaleTransfers(true)}
               onClosePosition={handleClosePosition}
               onUpdateSlTp={handleUpdatePositionSlTp}
               pipelineLoading={pipelineLoading}
@@ -2394,6 +2504,8 @@ export default function App() {
                 tradingMode={tradingMode}
                 latestSignal={selectedSignal}
                 externalScanResult={fullMarketScan}
+                whaleTransferFeed={whaleTransferFeed}
+                liveWhaleAlerts={liveWhaleAlerts}
                 onScanComplete={setFullMarketScan}
                 onSelectSymbol={handleSelectSymbol}
                 onSelectRemotePair={handleSelectRemotePair}

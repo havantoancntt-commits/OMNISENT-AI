@@ -11,6 +11,11 @@ import {
   resolveAxisLabelsNonOverlapping,
   type AxisLabelItem,
 } from '../engine/chartGeometry';
+import {
+  computeBollingerSeries,
+  computeRsiSeries,
+  formatBarCloseCountdown,
+} from '../engine/realtimeCharts';
 import type { Candle, TechnicalIndicators } from '../engine/types';
 import { useI18n } from '../i18n/I18nContext';
 
@@ -50,12 +55,20 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
 
   const [showEma, setShowEma] = useState<boolean>(true);
   const [showVwap, setShowVwap] = useState<boolean>(true);
+  const [showBollinger, setShowBollinger] = useState<boolean>(false);
+  const [showRsi, setShowRsi] = useState<boolean>(true);
   const [showVolume, setShowVolume] = useState<boolean>(true);
   const [showLiq, setShowLiq] = useState<boolean>(true);
   const [showLevels, setShowLevels] = useState<boolean>(true);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const dragRef = useRef<{ active: boolean; startX: number; startPan: number } | null>(null);
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -87,19 +100,38 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     [candles, startIndex, endIndex],
   );
 
-  // Compute EMA 9 / EMA 21 / VWAP across full candles then slice to visible for warmup accuracy
-  const { visibleEma9, visibleEma21, visibleVwap } = useMemo(() => {
+  // Compute EMA 9 / EMA 21 / VWAP / Bollinger(20,2) / RSI(14) across full candles then slice to visible for warmup accuracy
+  const {
+    visibleEma9,
+    visibleEma21,
+    visibleVwap,
+    visibleBbUpper,
+    visibleBbLower,
+    visibleRsi,
+  } = useMemo(() => {
     if (candles.length === 0) {
-      return { visibleEma9: [], visibleEma21: [], visibleVwap: [] };
+      return {
+        visibleEma9: [],
+        visibleEma21: [],
+        visibleVwap: [],
+        visibleBbUpper: [],
+        visibleBbLower: [],
+        visibleRsi: [],
+      };
     }
     const closes = candles.map((c) => c.close);
     const e9 = computeEmaSeries(closes, 9);
     const e21 = computeEmaSeries(closes, 21);
     const vw = computeCandleVwapSeries(candles);
+    const bb = computeBollingerSeries(closes, 20, 2);
+    const rsi = computeRsiSeries(closes, 14);
     return {
       visibleEma9: e9.slice(startIndex, endIndex),
       visibleEma21: e21.slice(startIndex, endIndex),
       visibleVwap: vw.slice(startIndex, endIndex),
+      visibleBbUpper: bb.upper.slice(startIndex, endIndex),
+      visibleBbLower: bb.lower.slice(startIndex, endIndex),
+      visibleRsi: rsi.slice(startIndex, endIndex),
     };
   }, [candles, startIndex, endIndex]);
 
@@ -155,7 +187,9 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   // Responsive pixel geometry matching actual rendered container width -> 1:1 sharp typography
   const svgWidth = Math.max(320, containerWidth);
   const isCompact = svgWidth < 540;
-  const svgHeight = isCompact ? (expanded ? 410 : 300) : expanded ? 480 : 365;
+  const baseH = isCompact ? (expanded ? 420 : 310) : expanded ? 500 : 380;
+  const rsiExtraH = showRsi ? (isCompact ? 56 : 64) : 0;
+  const svgHeight = baseH + rsiExtraH;
 
   const padLeft = 8;
   const padRight = isCompact ? 86 : 108;
@@ -165,12 +199,17 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   const plotRight = svgWidth - padRight;
   const chartW = Math.max(120, plotRight - plotLeft);
   const totalPlotH = svgHeight - padTop - padBottom;
-  const volPaneH = showVolume ? Math.max(36, Math.round(totalPlotH * 0.17)) : 0;
+  const rsiPaneH = showRsi ? (isCompact ? 48 : 56) : 0;
+  const rsiGap = showRsi ? 8 : 0;
+  const volPaneH = showVolume ? Math.max(34, Math.round(totalPlotH * 0.14)) : 0;
   const volGap = showVolume ? 8 : 0;
-  const priceH = Math.max(120, totalPlotH - volPaneH - volGap);
+  const priceH = Math.max(120, totalPlotH - volPaneH - volGap - rsiPaneH - rsiGap);
   const priceBottomY = padTop + priceH;
   const volTopY = priceBottomY + volGap;
   const volBottomY = volTopY + volPaneH;
+  const rsiTopY = (showVolume ? volBottomY : priceBottomY) + rsiGap;
+  const rsiBottomY = rsiTopY + rsiPaneH;
+  const gridBottomY = showRsi ? rsiBottomY : showVolume ? volBottomY : priceBottomY;
 
   const toY = (p: number) =>
     padTop + ((domain.yMax - p) / Math.max(1e-12, domain.yMax - domain.yMin)) * priceH;
@@ -202,6 +241,10 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   const activeEma9 = visibleEma9[activeIdx] ?? inspectedCandle.close;
   const activeEma21 = visibleEma21[activeIdx] ?? inspectedCandle.close;
   const activeVwap = visibleVwap[activeIdx] ?? indicators?.vwap ?? inspectedCandle.close;
+  const activeBbUpper = visibleBbUpper[activeIdx] ?? inspectedCandle.high;
+  const activeBbLower = visibleBbLower[activeIdx] ?? inspectedCandle.low;
+  const activeRsi = visibleRsi[activeIdx] ?? indicators?.rsi14 ?? 50;
+  const closeCountdown = formatBarCloseCountdown(nowMs, interval);
 
   const buildPolyline = (series: number[]) =>
     series
@@ -522,6 +565,30 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
             </button>
             <button
               type="button"
+              onClick={() => setShowBollinger((v) => !v)}
+              aria-pressed={showBollinger}
+              className={`min-h-[28px] rounded-md px-2 py-0.5 text-[11px] font-mono whitespace-nowrap transition-colors ${
+                showBollinger
+                  ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                  : 'bg-slate-900/80 text-slate-400 border border-slate-800 hover:text-slate-200'
+              }`}
+            >
+              {t('scanner.chart.toggleBb')}
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowRsi((v) => !v)}
+              aria-pressed={showRsi}
+              className={`min-h-[28px] rounded-md px-2 py-0.5 text-[11px] font-mono whitespace-nowrap transition-colors ${
+                showRsi
+                  ? 'bg-indigo-500/20 text-indigo-300 border border-indigo-500/40'
+                  : 'bg-slate-900/80 text-slate-400 border border-slate-800 hover:text-slate-200'
+              }`}
+            >
+              {t('scanner.chart.toggleRsi')}
+            </button>
+            <button
+              type="button"
               onClick={() => setShowVolume((v) => !v)}
               aria-pressed={showVolume}
               className={`min-h-[28px] rounded-md px-2 py-0.5 text-[11px] font-mono whitespace-nowrap transition-colors ${
@@ -561,6 +628,9 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           </div>
 
           <div className="flex items-center gap-1">
+            <span className="mr-1.5 font-mono text-[10px] tabular-nums text-cyan-300 whitespace-nowrap">
+              {t('scanner.chart.closeIn')} {closeCountdown}
+            </span>
             <span className="mr-1 font-mono text-[10px] tabular-nums text-slate-400 whitespace-nowrap">
               {t('scanner.chart.candlesCount', { count: visible.length })}
             </span>
@@ -660,6 +730,14 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           setZoomIdx(2);
           setPanRightBars(0);
         }}
+        onWheel={(e) => {
+          if (Math.abs(e.deltaY) < 4) return;
+          if (e.deltaY < 0) {
+            setZoomIdx((i) => Math.max(0, i - 1));
+          } else {
+            setZoomIdx((i) => Math.min(ZOOM_STEPS.length - 1, i + 1));
+          }
+        }}
       >
         {/* Plot Area Background Grid & Vertical Time Hairlines */}
         {xTickIndices.map((idx, tickIdx) => {
@@ -674,7 +752,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
                 x1={cx}
                 y1={padTop}
                 x2={cx}
-                y2={showVolume ? volBottomY : priceBottomY}
+                y2={gridBottomY}
                 stroke="#111927"
                 strokeWidth="1"
               />
@@ -730,7 +808,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           x1={plotRight}
           y1={padTop}
           x2={plotRight}
-          y2={showVolume ? volBottomY : priceBottomY}
+          y2={gridBottomY}
           stroke="#1E293B"
           strokeWidth="1"
         />
@@ -802,6 +880,28 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           </g>
         )}
 
+        {/* Bollinger Bands (20, 2) Envelope */}
+        {showBollinger && visibleBbUpper.length > 1 && visibleBbLower.length > 1 && (
+          <g>
+            <polyline
+              fill="none"
+              stroke="#fbbf24"
+              strokeWidth="1.05"
+              strokeDasharray="3 3"
+              opacity="0.6"
+              points={buildPolyline(visibleBbUpper)}
+            />
+            <polyline
+              fill="none"
+              stroke="#fbbf24"
+              strokeWidth="1.05"
+              strokeDasharray="3 3"
+              opacity="0.6"
+              points={buildPolyline(visibleBbLower)}
+            />
+          </g>
+        )}
+
         {/* VWAP & EMA 9 / EMA 21 Curves */}
         {showVwap && visibleVwap.length > 1 && (
           <polyline
@@ -832,13 +932,64 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           />
         )}
 
+        {/* Wilder RSI(14) Sub-Oscillator Pane */}
+        {showRsi && visibleRsi.length > 1 && (() => {
+          const toRsiY = (val: number) =>
+            rsiTopY + ((100 - Math.max(0, Math.min(100, val))) / 100) * rsiPaneH;
+          const rsiPts = visibleRsi
+            .map((val, i) => {
+              const x = plotLeft + i * stepX + stepX / 2;
+              return `${x.toFixed(1)},${toRsiY(val).toFixed(1)}`;
+            })
+            .join(' ');
+          const y70 = toRsiY(70);
+          const y30 = toRsiY(30);
+          return (
+            <g>
+              <line
+                x1={plotLeft}
+                y1={rsiTopY - 4}
+                x2={plotRight}
+                y2={rsiTopY - 4}
+                stroke="#172235"
+                strokeWidth="1"
+              />
+              <rect
+                x={plotLeft}
+                y={y70}
+                width={chartW}
+                height={Math.max(1, y30 - y70)}
+                fill="#6366f1"
+                opacity="0.06"
+              />
+              <line x1={plotLeft} y1={y70} x2={plotRight} y2={y70} stroke="#4f46e5" strokeDasharray="3 3" strokeWidth="0.9" opacity="0.55" />
+              <line x1={plotLeft} y1={y30} x2={plotRight} y2={y30} stroke="#4f46e5" strokeDasharray="3 3" strokeWidth="0.9" opacity="0.55" />
+              <polyline
+                fill="none"
+                stroke="#818cf8"
+                strokeWidth="1.45"
+                points={rsiPts}
+              />
+              <text x={plotRight + 8} y={y70 + 3} fill="#64748b" fontSize="9" fontFamily="JetBrains Mono, monospace">
+                70
+              </text>
+              <text x={plotRight + 8} y={y30 + 3} fill="#64748b" fontSize="9" fontFamily="JetBrains Mono, monospace">
+                30
+              </text>
+              <text x={plotRight + 8} y={rsiTopY + rsiPaneH * 0.54} fill="#a5b4fc" fontSize="9.5" fontWeight="600" fontFamily="JetBrains Mono, monospace">
+                RSI {activeRsi.toFixed(0)}
+              </text>
+            </g>
+          );
+        })()}
+
         {/* Active Crosshair Candle Column Highlight */}
         {hoverIdx !== null && (
           <rect
             x={plotLeft + activeIdx * stepX}
             y={padTop}
             width={stepX}
-            height={(showVolume ? volBottomY : priceBottomY) - padTop}
+            height={gridBottomY - padTop}
             fill="#38bdf8"
             opacity="0.06"
           />
@@ -1093,7 +1244,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
                 x1={cx}
                 y1={padTop}
                 x2={cx}
-                y2={showVolume ? volBottomY : priceBottomY}
+                y2={gridBottomY}
                 stroke="#94a3b8"
                 strokeWidth="1"
                 strokeDasharray="3 3"
@@ -1188,6 +1339,22 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
             <span>
               <span className="text-violet-400">VWAP</span>{' '}
               <span className="text-slate-200">{formatChartPrice(activeVwap, domain.decimals)}</span>
+            </span>
+          )}
+          {showBollinger && (
+            <span>
+              <span className="text-amber-300">BB</span>{' '}
+              <span className="text-slate-200">
+                {formatChartPrice(activeBbUpper, domain.decimals)}/{formatChartPrice(activeBbLower, domain.decimals)}
+              </span>
+            </span>
+          )}
+          {showRsi && (
+            <span>
+              <span className="text-indigo-300">RSI14</span>{' '}
+              <span className={activeRsi >= 70 ? 'text-rose-300' : activeRsi <= 30 ? 'text-emerald-300' : 'text-slate-200'}>
+                {activeRsi.toFixed(1)}
+              </span>
             </span>
           )}
           <span>

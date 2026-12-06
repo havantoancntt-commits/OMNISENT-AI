@@ -21,15 +21,21 @@ import type {
   ClosePositionResponse,
   HtfAlignment,
   MarketTicker,
+  MarketWideCapitalFlowSnapshot,
   OrderBookSnapshot,
   PortfolioSummary,
   Position,
   SmartOpportunityCandidate,
+  SmartWhaleTransferAlert,
   TradingMode,
   TradingSignal,
+  WhaleTransferFeedSnapshot,
 } from '../engine/types';
 import { ActivePositionsPanel } from './ActivePositionsPanel';
 import { CompanyProfileBoard } from './CompanyProfileBoard';
+import { MarketCapitalFlowPanel } from './MarketCapitalFlowPanel';
+import { LiveSparkline } from './RealtimeCharts';
+import { WhaleTransferPanel } from './WhaleTransferPanel';
 import { useI18n } from '../i18n/I18nContext';
 
 const Workspace3D = React.lazy(() =>
@@ -70,6 +76,10 @@ interface CommandCenterProps {
   onRunPipeline: (symbol: string, marketType: MarketTicker['marketType'], exchange?: string) => void;
   onSmartScan?: () => void;
   smartOpportunities?: SmartOpportunityCandidate[];
+  externalMarketFlow?: MarketWideCapitalFlowSnapshot | null;
+  whaleTransferFeed?: WhaleTransferFeedSnapshot | null;
+  liveWhaleAlerts?: SmartWhaleTransferAlert[];
+  onRefreshWhaleTransfers?: () => Promise<void> | void;
   onClosePosition: (id: string) => Promise<ClosePositionResponse | void> | void;
   onUpdateSlTp: (id: string, stopLoss: number, takeProfit: number) => Promise<{ ok: boolean; error?: string }>;
   pipelineLoading: boolean;
@@ -93,6 +103,10 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
   onRunPipeline,
   onSmartScan,
   smartOpportunities = [],
+  externalMarketFlow = null,
+  whaleTransferFeed = null,
+  liveWhaleAlerts = [],
+  onRefreshWhaleTransfers,
   onClosePosition,
   onUpdateSlTp,
   pipelineLoading,
@@ -143,25 +157,46 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
 
   const feedHealth = useMemo(() => computeFeedHealthMetrics(tickers), [tickers]);
   const prevPricesRef = useRef<Record<string, number>>({});
+  const priceSeriesRef = useRef<Record<string, number[]>>({});
   const [tickDirs, setTickDirs] = useState<Record<string, 'UP' | 'DOWN' | 'FLAT'>>({});
+  const [priceSeriesMap, setPriceSeriesMap] = useState<Record<string, number[]>>({});
 
   useEffect(() => {
     const nextDirs: Record<string, 'UP' | 'DOWN' | 'FLAT'> = {};
-    let changed = false;
+    let dirChanged = false;
+    let seriesChanged = false;
     for (const tk of tickers) {
       if (!(tk.lastPrice > 0)) continue;
       const key = `${tk.symbol}|${tk.marketType}|${tk.exchange}`;
       const prev = prevPricesRef.current[key];
       if (prev !== undefined && prev !== tk.lastPrice) {
         nextDirs[key] = tk.lastPrice > prev ? 'UP' : 'DOWN';
-        changed = true;
+        dirChanged = true;
       } else {
         nextDirs[key] = 'FLAT';
       }
       prevPricesRef.current[key] = tk.lastPrice;
+
+      const existing = priceSeriesRef.current[key];
+      if (!existing) {
+        // Seed deterministic 24h anchor -> current price so first paint displays meaningful trajectory immediately
+        const openApprox =
+          Math.abs(tk.change24hPct) < 95
+            ? tk.lastPrice / (1 + tk.change24hPct / 100)
+            : tk.lastPrice;
+        priceSeriesRef.current[key] = [openApprox, tk.lastPrice];
+        seriesChanged = true;
+      } else if (existing[existing.length - 1] !== tk.lastPrice) {
+        const appended = [...existing, tk.lastPrice];
+        priceSeriesRef.current[key] = appended.length > 36 ? appended.slice(appended.length - 36) : appended;
+        seriesChanged = true;
+      }
     }
-    if (changed) {
+    if (dirChanged) {
       setTickDirs(nextDirs);
+    }
+    if (seriesChanged) {
+      setPriceSeriesMap({ ...priceSeriesRef.current });
     }
   }, [tickers]);
 
@@ -445,19 +480,34 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
                           </span>
                         </p>
                       </div>
-                      <div className="shrink-0 pl-2 text-right">
-                        <p className="font-mono text-sm font-semibold tabular-nums text-slate-100">
-                          {formatAssetPrice(opp.lastPrice)}
-                        </p>
-                        <p
-                          className={`flex items-center justify-end gap-0.5 font-mono text-xs tabular-nums ${
-                            up ? 'text-emerald-400' : 'text-rose-400'
-                          }`}
-                        >
-                          {up ? <TrendingUp className="h-3 w-3" /> : <TrendingDown className="h-3 w-3" />}
-                          {up ? '+' : ''}
-                          {opp.change24hPct.toFixed(2)}%
-                        </p>
+                      <div className="flex shrink-0 items-center gap-2.5 pl-2">
+                        <LiveSparkline
+                          values={
+                            priceSeriesMap[`${opp.symbol}|${opp.marketType}|${opp.exchange}`] ?? [
+                              opp.lastPrice / Math.max(0.1, 1 + opp.change24hPct / 100),
+                              opp.lastPrice,
+                            ]
+                          }
+                          width={58}
+                          height={22}
+                          tone={up ? 'emerald' : 'rose'}
+                          pulseLive
+                          ariaLabel={`${opp.symbol} realtime trajectory`}
+                        />
+                        <div className="text-right">
+                          <p className="font-mono text-sm font-semibold tabular-nums text-slate-100">
+                            {formatAssetPrice(opp.lastPrice)}
+                          </p>
+                          <p
+                            className={`flex items-center justify-end gap-0.5 font-mono text-xs tabular-nums ${
+                              up ? 'text-emerald-400' : 'text-rose-400'
+                            }`}
+                          >
+                            {up ? <TrendingUp className="h-3 w-3" /> : <TrendingDown className="h-3 w-3" />}
+                            {up ? '+' : ''}
+                            {opp.change24hPct.toFixed(2)}%
+                          </p>
+                        </div>
                       </div>
                     </button>
                   );
@@ -499,27 +549,37 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
                           {item.sourceLabel.includes('WS') ? ' · WS' : ''}
                         </p>
                       </div>
-                      <div className="text-right">
-                        <p
-                          className={`font-mono text-sm font-semibold tabular-nums transition-colors duration-200 ${
-                            tDir === 'UP'
-                              ? 'text-emerald-300'
-                              : tDir === 'DOWN'
-                                ? 'text-rose-300'
-                                : 'text-slate-100'
-                          }`}
-                        >
-                          {formatAssetPrice(item.lastPrice)}
-                        </p>
-                        <p
-                          className={`flex items-center justify-end gap-0.5 font-mono text-xs tabular-nums ${
-                            up ? 'text-emerald-400' : 'text-rose-400'
-                          }`}
-                        >
-                          {up ? <TrendingUp className="h-3 w-3" /> : <TrendingDown className="h-3 w-3" />}
-                          {up ? '+' : ''}
-                          {item.change24hPct.toFixed(2)}%
-                        </p>
+                      <div className="flex shrink-0 items-center gap-2.5 pl-2">
+                        <LiveSparkline
+                          values={priceSeriesMap[pairKey] ?? [item.lastPrice]}
+                          width={64}
+                          height={24}
+                          tone={up ? 'emerald' : 'rose'}
+                          pulseLive={item.sourceLabel.includes('WS')}
+                          ariaLabel={`${item.symbol} realtime trajectory`}
+                        />
+                        <div className="text-right">
+                          <p
+                            className={`font-mono text-sm font-semibold tabular-nums transition-colors duration-200 ${
+                              tDir === 'UP'
+                                ? 'text-emerald-300'
+                                : tDir === 'DOWN'
+                                  ? 'text-rose-300'
+                                  : 'text-slate-100'
+                            }`}
+                          >
+                            {formatAssetPrice(item.lastPrice)}
+                          </p>
+                          <p
+                            className={`flex items-center justify-end gap-0.5 font-mono text-xs tabular-nums ${
+                              up ? 'text-emerald-400' : 'text-rose-400'
+                            }`}
+                          >
+                            {up ? <TrendingUp className="h-3 w-3" /> : <TrendingDown className="h-3 w-3" />}
+                            {up ? '+' : ''}
+                            {item.change24hPct.toFixed(2)}%
+                          </p>
+                        </div>
                       </div>
                     </button>
                   );
@@ -615,12 +675,34 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
                   </span>
                 </div>
                 {activeSignal.quantAlpha && (
-                  <div className="rounded-lg border border-cyan-500/25 bg-cyan-500/5 px-2.5 py-1.5 font-mono text-[11px] tabular-nums text-cyan-200">
-                    Adaptive Alpha v5 · {activeSignal.quantAlpha.regimeMode} ·{' '}
-                    {activeSignal.quantAlpha.confluenceScore}/100 (
-                    {activeSignal.quantAlpha.passedFactors}/{activeSignal.quantAlpha.totalFactors}{' '}
-                    {t('cmd.ai.factorsUnit')} · {t('cmd.ai.riskLabel')}{' '}
-                    {(activeSignal.recommendedRiskPct ?? 0.5).toFixed(2)}%)
+                  <div className="space-y-1 rounded-lg border border-cyan-500/25 bg-cyan-500/5 px-2.5 py-1.5 font-mono text-[11px] tabular-nums text-cyan-200">
+                    <div>
+                      Adaptive Alpha v6 · {activeSignal.quantAlpha.activeSleeve ?? activeSignal.quantAlpha.regimeMode} ·{' '}
+                      {activeSignal.quantAlpha.confluenceScore}/100 (
+                      {activeSignal.quantAlpha.passedFactors}/{activeSignal.quantAlpha.totalFactors}{' '}
+                      {t('cmd.ai.factorsUnit')} · {t('cmd.ai.riskLabel')}{' '}
+                      {(activeSignal.recommendedRiskPct ?? 0.5).toFixed(2)}%)
+                    </div>
+                    {activeSignal.quantAlpha.alphaTelemetry && (
+                      <div className="border-t border-cyan-500/15 pt-1 text-[10px] text-slate-300">
+                        {t('alphaV6.cmdLine', {
+                          sleeve: t(`alphaV6.sleeve.${activeSignal.quantAlpha.alphaTelemetry.activeSleeve}`),
+                          bayes: activeSignal.quantAlpha.alphaTelemetry.bayesianWinProbPct.toFixed(1),
+                          div:
+                            activeSignal.quantAlpha.alphaTelemetry.divergenceSignal === 'NONE'
+                              ? '--'
+                              : activeSignal.quantAlpha.alphaTelemetry.divergenceSignal,
+                          sweep:
+                            activeSignal.quantAlpha.alphaTelemetry.sweepSignal === 'NONE'
+                              ? '--'
+                              : activeSignal.quantAlpha.alphaTelemetry.sweepSignal,
+                          route: activeSignal.executionRoutePlan?.routeMode ?? 'DIRECT',
+                        })}
+                        {activeSignal.bestEmpiricalStrategyLabel
+                          ? ` · ${activeSignal.bestEmpiricalStrategyLabel}`
+                          : ''}
+                      </div>
+                    )}
                   </div>
                 )}
                 {activeSignal.quantIntel && (
@@ -676,6 +758,64 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
                             activeSignal.quantIntel.crossExchangeRadar?.spotPerpBasisBps !== null &&
                             activeSignal.quantIntel.crossExchangeRadar?.spotPerpBasisBps !== undefined
                               ? `${activeSignal.quantIntel.crossExchangeRadar.spotPerpBasisBps >= 0 ? '+' : ''}${activeSignal.quantIntel.crossExchangeRadar.spotPerpBasisBps.toFixed(1)} bps`
+                              : 'N/A',
+                        })}
+                      </div>
+                    )}
+                    {activeSignal.quantIntel.spotOiDivergence && (
+                      <div
+                        className={`border-t border-slate-800/80 pt-1 text-[10px] ${
+                          activeSignal.quantIntel.spotOiDivergence.regime === 'LEVERAGED_PUMP_TRAP'
+                            ? 'text-rose-300'
+                            : activeSignal.quantIntel.spotOiDivergence.regime === 'ORGANIC_SPOT_BREAKOUT' ||
+                                activeSignal.quantIntel.spotOiDivergence.regime === 'SHORT_SQUEEZE_FUEL'
+                              ? 'text-emerald-300'
+                              : 'text-cyan-200'
+                        }`}
+                      >
+                        {t('spotOi.cmdLine', {
+                          regime: t(`spotOi.regime.${activeSignal.quantIntel.spotOiDivergence.regime}`),
+                          auth: activeSignal.quantIntel.spotOiDivergence.authenticityScore,
+                          spot:
+                            activeSignal.quantIntel.spotOiDivergence.spotCvdDeltaPct !== null
+                              ? `${activeSignal.quantIntel.spotOiDivergence.spotCvdDeltaPct >= 0 ? '+' : ''}${activeSignal.quantIntel.spotOiDivergence.spotCvdDeltaPct.toFixed(1)}%`
+                              : 'N/A',
+                          perp:
+                            activeSignal.quantIntel.spotOiDivergence.perpCvdDeltaPct !== null
+                              ? `${activeSignal.quantIntel.spotOiDivergence.perpCvdDeltaPct >= 0 ? '+' : ''}${activeSignal.quantIntel.spotOiDivergence.perpCvdDeltaPct.toFixed(1)}%`
+                              : 'N/A',
+                          oi:
+                            activeSignal.quantIntel.spotOiDivergence.oiChangePct !== null
+                              ? `${activeSignal.quantIntel.spotOiDivergence.oiChangePct >= 0 ? '+' : ''}${activeSignal.quantIntel.spotOiDivergence.oiChangePct.toFixed(1)}%`
+                              : 'N/A',
+                        })}
+                      </div>
+                    )}
+                    {activeSignal.quantIntel.whaleFlow && (
+                      <div
+                        className={`border-t border-slate-800/80 pt-1 text-[10px] ${
+                          activeSignal.quantIntel.whaleFlow.phase === 'SPOOF_PUMP_TRAP' ||
+                          activeSignal.quantIntel.whaleFlow.phase === 'COORDINATED_DUMP'
+                            ? 'text-rose-300'
+                            : activeSignal.quantIntel.whaleFlow.phase === 'EARLY_IGNITION_PUMP' ||
+                                activeSignal.quantIntel.whaleFlow.phase === 'SHARK_ACCUMULATION'
+                              ? 'text-emerald-300'
+                              : 'text-cyan-200'
+                        }`}
+                      >
+                        {t('whaleFlow.cmdLine', {
+                          phase: t(`whaleFlow.phase.${activeSignal.quantIntel.whaleFlow.phase}`),
+                          smart: activeSignal.quantIntel.whaleFlow.smartMoneyScore,
+                          risk: activeSignal.quantIntel.whaleFlow.manipulationRiskScore,
+                          net:
+                            activeSignal.quantIntel.whaleFlow.whaleNetFlowUsd !== null
+                              ? `${activeSignal.quantIntel.whaleFlow.whaleNetFlowUsd >= 0 ? '+' : '-'}$${Math.abs(
+                                  Math.round(activeSignal.quantIntel.whaleFlow.whaleNetFlowUsd / 1000),
+                                )}K`
+                              : 'N/A',
+                          taker:
+                            activeSignal.quantIntel.whaleFlow.takerBuyPct !== null
+                              ? `${activeSignal.quantIntel.whaleFlow.takerBuyPct.toFixed(0)}%`
                               : 'N/A',
                         })}
                       </div>
@@ -820,6 +960,27 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
           </div>
         </section>
       )}
+
+      {/* Market-Wide Capital Flow & Early Whale Anomalies */}
+      <MarketCapitalFlowPanel
+        compact
+        externalMarketFlow={externalMarketFlow}
+        onSelectPair={(sym, mkt, ex) => {
+          onSelectSymbol(sym, mkt, ex);
+          onNavigate('scanner');
+        }}
+      />
+
+      {/* Real-Time On-Chain Whale Exchange Transfers, Charts & Smart Alerts */}
+      <WhaleTransferPanel
+        feed={whaleTransferFeed}
+        liveAlerts={liveWhaleAlerts}
+        onRefresh={onRefreshWhaleTransfers}
+        onSelectPair={(sym, mkt, ex) => {
+          onSelectSymbol(sym, mkt, ex);
+          onNavigate('scanner');
+        }}
+      />
 
       {/* Active Positions & Risk Guardrail Strip */}
       <section className="grid grid-cols-1 gap-6 lg:grid-cols-12">

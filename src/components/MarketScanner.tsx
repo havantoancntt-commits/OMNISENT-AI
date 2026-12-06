@@ -23,6 +23,7 @@ import {
   computeCrossVenueBasisBps,
   mergeLiveTickIntoCandles,
 } from '../engine/priceFeedGuard';
+import { computeAdaptiveConfluenceLiveSnapshot } from '../engine/adaptiveConfluence';
 import { computeSmartExecutionRoutePlan } from '../engine/institutionalAlphaV3';
 import { apiFetch } from '../lib/apiClient';
 import type {
@@ -45,14 +46,20 @@ import type {
   RiskConfig,
   SmartExecutionRoutePlan,
   SmartOrderRouteMode,
+  SmartWhaleTransferAlert,
   TechnicalIndicators,
   TradingMode,
   TradingSignal,
+  WhaleTransferFeedSnapshot,
 } from '../engine/types';
 import { ActivePositionsPanel } from './ActivePositionsPanel';
 import { CandlestickChart } from './CandlestickChart';
 import { FullMarketRadar } from './FullMarketRadar';
 import { LiquidationRadarPanel } from './LiquidationRadarPanel';
+import { MarketCapitalFlowPanel } from './MarketCapitalFlowPanel';
+import { OrderBookDepthChart } from './RealtimeCharts';
+import { WhaleFlowPanel } from './WhaleFlowPanel';
+import { WhaleTransferPanel } from './WhaleTransferPanel';
 import { useI18n } from '../i18n/I18nContext';
 
 interface MarketScannerProps {
@@ -64,6 +71,8 @@ interface MarketScannerProps {
   tradingMode: TradingMode;
   latestSignal?: TradingSignal | null;
   externalScanResult?: FullMarketScanResponse | null;
+  whaleTransferFeed?: WhaleTransferFeedSnapshot | null;
+  liveWhaleAlerts?: SmartWhaleTransferAlert[];
   onScanComplete?: (scan: FullMarketScanResponse) => void;
   onSelectSymbol: (symbol: string, marketType: MarketType, exchange?: string) => void;
   onSelectRemotePair?: (
@@ -97,6 +106,8 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
   tradingMode,
   latestSignal = null,
   externalScanResult = null,
+  whaleTransferFeed = null,
+  liveWhaleAlerts = [],
   onScanComplete,
   onSelectSymbol,
   onSelectRemotePair,
@@ -115,6 +126,7 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
     () => externalScanResult,
   );
   const [interval, setIntervalState] = useState<string>('1h');
+  const [orderBookView, setOrderBookView] = useState<'TABLE' | 'DEPTH'>('TABLE');
 
   const [candles, setCandles] = useState<Candle[]>([]);
   const [indicators, setIndicators] = useState<TechnicalIndicators | null>(null);
@@ -204,6 +216,18 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
     active && latestSignal && isSameTickerSelection(active, latestSignal)
       ? latestSignal
       : null;
+  const liveAlphaSnapshot = useMemo(() => {
+    if (matchedSignal?.quantAlpha) return matchedSignal.quantAlpha;
+    if (!active || !indicators || liveCandles.length < 25) return null;
+    return computeAdaptiveConfluenceLiveSnapshot({
+      candles: liveCandles,
+      indicators,
+      regime: active.regime,
+      marketType: active.marketType,
+      orderBook: orderBook ?? undefined,
+    });
+  }, [matchedSignal?.quantAlpha, active, indicators, liveCandles, orderBook]);
+  const liveAlphaTelemetry = liveAlphaSnapshot?.alphaTelemetry ?? null;
   const activeSymbolPosition = active
     ? positions.find((p) => isSameTickerSelection(active, p)) ??
       positions.find((p) => p.symbol === active.symbol && p.marketType === active.marketType) ??
@@ -585,6 +609,17 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
           onScanComplete?.(scan);
         }}
         onInspectOpportunity={handleInspectOpportunity}
+      />
+
+      <MarketCapitalFlowPanel
+        externalMarketFlow={syncedScan?.marketFlow ?? null}
+        onSelectPair={(sym, mkt, ex) => {
+          if (onSelectRemotePair) {
+            void onSelectRemotePair(sym, mkt, ex);
+          } else {
+            onSelectSymbol(sym, mkt, ex);
+          }
+        }}
       />
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
@@ -1227,7 +1262,228 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
                   )}
                 </div>
               )}
+
+              {liveAlphaTelemetry && (
+                <div
+                  data-testid="alpha-v6-strip"
+                  className="mt-3 grid grid-cols-2 gap-3 border-t border-slate-800/70 pt-3 text-xs sm:grid-cols-4"
+                >
+                  <div>
+                    <p className="text-slate-400">{t('alphaV6.sleeveLabel')}</p>
+                    <p
+                      className={`font-mono font-semibold tabular-nums ${
+                        liveAlphaTelemetry.activeSleeve === 'SQUEEZE_BREAKOUT' ||
+                        liveAlphaTelemetry.activeSleeve === 'ENSEMBLE_CONSENSUS'
+                          ? 'text-emerald-400'
+                          : liveAlphaTelemetry.activeSleeve === 'SWEEP_REVERSION'
+                            ? 'text-cyan-300'
+                            : 'text-slate-200'
+                      }`}
+                    >
+                      {t(`alphaV6.sleeve.${liveAlphaTelemetry.activeSleeve}`)}
+                    </p>
+                    <p className="mt-0.5 font-mono text-[10px] tabular-nums text-slate-400">
+                      {t('alphaV6.bayesProb', {
+                        prob: liveAlphaTelemetry.bayesianWinProbPct.toFixed(1),
+                      })}{' '}
+                      · Conf {liveAlphaSnapshot?.confluenceScore ?? 50}/100
+                    </p>
+                  </div>
+
+                  <div>
+                    <p className="text-slate-400">{t('alphaV6.divLabel')}</p>
+                    <p
+                      className={`font-mono font-semibold tabular-nums ${
+                        liveAlphaTelemetry.divergenceSignal === 'BULLISH_DIV'
+                          ? 'text-emerald-400'
+                          : liveAlphaTelemetry.divergenceSignal === 'BEARISH_DIV'
+                            ? 'text-rose-400'
+                            : 'text-slate-200'
+                      }`}
+                    >
+                      {t(`alphaV6.div.${liveAlphaTelemetry.divergenceSignal}`)}
+                    </p>
+                    <p className="mt-0.5 font-mono text-[10px] tabular-nums text-slate-400">
+                      {liveAlphaTelemetry.smartAbsorption !== 'NONE'
+                        ? liveAlphaTelemetry.smartAbsorption.replace('_', ' ')
+                        : `Signed Δ ${liveAlphaTelemetry.signedVolumeDeltaPct >= 0 ? '+' : ''}${liveAlphaTelemetry.signedVolumeDeltaPct.toFixed(0)}%`}
+                    </p>
+                  </div>
+
+                  <div>
+                    <p className="text-slate-400">{t('alphaV6.sweepFvgLabel')}</p>
+                    <p
+                      className={`font-mono font-semibold tabular-nums ${
+                        liveAlphaTelemetry.sweepSignal === 'LOW_SWEEP_RECLAIM'
+                          ? 'text-emerald-400'
+                          : liveAlphaTelemetry.sweepSignal === 'HIGH_SWEEP_RECLAIM'
+                            ? 'text-rose-400'
+                            : 'text-slate-200'
+                      }`}
+                    >
+                      {t(`alphaV6.sweep.${liveAlphaTelemetry.sweepSignal}`)}
+                    </p>
+                    <p className="mt-0.5 font-mono text-[10px] tabular-nums text-slate-400">
+                      FVG {liveAlphaTelemetry.fvgSignal === 'NONE' ? '--' : liveAlphaTelemetry.fvgSignal.replace('_', ' ')} · Sq {liveAlphaTelemetry.squeezeCompressionRatio.toFixed(2)}x
+                    </p>
+                  </div>
+
+                  <div>
+                    <p className="text-slate-400">{t('alphaV6.routeWinnerLabel')}</p>
+                    <p className="font-mono font-semibold tabular-nums text-cyan-300">
+                      {matchedSignal?.executionRoutePlan?.routeMode ?? liveRoutePlanPreview?.routeMode ?? 'DIRECT'}
+                      {liveRoutePlanPreview && liveRoutePlanPreview.estimatedSavingsBps > 0
+                        ? ` (-${liveRoutePlanPreview.estimatedSavingsBps.toFixed(1)} bps)`
+                        : ''}
+                    </p>
+                    <p className="mt-0.5 truncate font-mono text-[10px] tabular-nums text-slate-400">
+                      {matchedSignal?.bestEmpiricalStrategyLabel ??
+                        (liveAlphaTelemetry.fundingCrowdFuel && liveAlphaTelemetry.fundingCrowdFuel !== 'NEUTRAL'
+                          ? liveAlphaTelemetry.fundingCrowdFuel.replaceAll('_', ' ')
+                          : liveAlphaTelemetry.gkVolRegime)}
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {quantIntel?.spotOiDivergence && (
+                <div
+                  data-testid="spot-oi-strip"
+                  title={quantIntel.spotOiDivergence.rationale}
+                  className="mt-3 grid grid-cols-2 gap-3 border-t border-slate-800/70 pt-3 text-xs sm:grid-cols-4"
+                >
+                  <div>
+                    <p className="text-slate-400">{t('spotOi.verdictLabel')}</p>
+                    <p
+                      className={`font-mono font-semibold tabular-nums ${
+                        quantIntel.spotOiDivergence.regime === 'ORGANIC_SPOT_BREAKOUT' ||
+                        quantIntel.spotOiDivergence.regime === 'SHORT_SQUEEZE_FUEL' ||
+                        quantIntel.spotOiDivergence.regime === 'SPOT_ABSORPTION' ||
+                        quantIntel.spotOiDivergence.regime === 'LONG_LIQUIDATION_FLUSH'
+                          ? 'text-emerald-400'
+                          : quantIntel.spotOiDivergence.regime === 'LEVERAGED_PUMP_TRAP' ||
+                              quantIntel.spotOiDivergence.regime === 'ORGANIC_SPOT_SELLOFF'
+                            ? 'text-rose-400'
+                            : 'text-slate-200'
+                      }`}
+                    >
+                      {t(`spotOi.regime.${quantIntel.spotOiDivergence.regime}`)}
+                    </p>
+                    <p className="mt-0.5 font-mono text-[10px] tabular-nums text-slate-400">
+                      {t('spotOi.authScore', {
+                        score: quantIntel.spotOiDivergence.authenticityScore,
+                      })}{' '}
+                      · Δ {quantIntel.spotOiDivergence.priceReturnWindowPct >= 0 ? '+' : ''}
+                      {quantIntel.spotOiDivergence.priceReturnWindowPct.toFixed(2)}%
+                    </p>
+                  </div>
+
+                  <div>
+                    <p className="text-slate-400">{t('spotOi.cvdLabel')}</p>
+                    <p className="font-mono font-semibold tabular-nums text-slate-100">
+                      Spot{' '}
+                      <span
+                        className={
+                          (quantIntel.spotOiDivergence.spotCvdDeltaPct ?? 0) >= 0
+                            ? 'text-emerald-400'
+                            : 'text-rose-400'
+                        }
+                      >
+                        {quantIntel.spotOiDivergence.spotCvdDeltaPct !== null
+                          ? `${quantIntel.spotOiDivergence.spotCvdDeltaPct >= 0 ? '+' : ''}${quantIntel.spotOiDivergence.spotCvdDeltaPct.toFixed(1)}%`
+                          : 'N/A'}
+                      </span>
+                      {' / '}
+                      Perp{' '}
+                      <span
+                        className={
+                          (quantIntel.spotOiDivergence.perpCvdDeltaPct ?? 0) >= 0
+                            ? 'text-cyan-300'
+                            : 'text-amber-300'
+                        }
+                      >
+                        {quantIntel.spotOiDivergence.perpCvdDeltaPct !== null
+                          ? `${quantIntel.spotOiDivergence.perpCvdDeltaPct >= 0 ? '+' : ''}${quantIntel.spotOiDivergence.perpCvdDeltaPct.toFixed(1)}%`
+                          : 'N/A'}
+                      </span>
+                    </p>
+                    <p className="mt-0.5 truncate font-mono text-[10px] tabular-nums text-slate-400">
+                      {quantIntel.spotOiDivergence.spotVsPerpLeadPct !== null
+                        ? `Lead ${quantIntel.spotOiDivergence.spotVsPerpLeadPct >= 0 ? '+' : ''}${quantIntel.spotOiDivergence.spotVsPerpLeadPct.toFixed(1)}%`
+                        : quantIntel.spotOiDivergence.spotVenueLabel ?? 'Spot CVD'}
+                    </p>
+                  </div>
+
+                  <div>
+                    <p className="text-slate-400">{t('spotOi.oiFundingLabel')}</p>
+                    <p className="font-mono font-semibold tabular-nums text-slate-100">
+                      {quantIntel.spotOiDivergence.openInterestUsdM !== null
+                        ? `OI $${quantIntel.spotOiDivergence.openInterestUsdM.toFixed(1)}M`
+                        : 'OI N/A'}
+                      {quantIntel.spotOiDivergence.oiChangePct !== null
+                        ? ` (${quantIntel.spotOiDivergence.oiChangePct >= 0 ? '+' : ''}${quantIntel.spotOiDivergence.oiChangePct.toFixed(1)}%)`
+                        : ''}
+                    </p>
+                    <p className="mt-0.5 truncate font-mono text-[10px] tabular-nums text-slate-400">
+                      {quantIntel.spotOiDivergence.fundingRatePct !== null
+                        ? `FR ${quantIntel.spotOiDivergence.fundingRatePct.toFixed(4)}%${
+                            quantIntel.spotOiDivergence.spotPerpBasisBps !== null
+                              ? ` · Basis ${quantIntel.spotOiDivergence.spotPerpBasisBps >= 0 ? '+' : ''}${quantIntel.spotOiDivergence.spotPerpBasisBps.toFixed(1)} bps`
+                              : ''
+                          }`
+                        : t('spotOi.spotOnlyNote')}
+                    </p>
+                  </div>
+
+                  <div>
+                    <p className="text-slate-400">{t('spotOi.guardLabel')}</p>
+                    <p
+                      className={`font-mono font-semibold tabular-nums ${
+                        quantIntel.spotOiDivergence.leverageCapMultiplier < 1
+                          ? 'text-amber-300'
+                          : quantIntel.spotOiDivergence.confidenceAdjustment > 0
+                            ? 'text-emerald-400'
+                            : 'text-cyan-300'
+                      }`}
+                    >
+                      {t('spotOi.levCap', {
+                        mult: quantIntel.spotOiDivergence.leverageCapMultiplier.toFixed(2),
+                      })}{' '}
+                      · Edge {quantIntel.spotOiDivergence.confidenceAdjustment >= 0 ? '+' : ''}
+                      {quantIntel.spotOiDivergence.confidenceAdjustment}
+                    </p>
+                    <p className="mt-0.5 truncate font-mono text-[10px] tabular-nums text-slate-400">
+                      {quantIntel.spotOiDivergence.spotVenueLabel ?? '--'} ↔{' '}
+                      {quantIntel.spotOiDivergence.derivativesVenueLabel ?? 'Spot Only'}
+                    </p>
+                  </div>
+                </div>
+              )}
             </div>
+
+            {(matchedSignal?.quantIntel?.whaleFlow ?? quantIntel?.whaleFlow) && (
+              <WhaleFlowPanel
+                whaleFlow={(matchedSignal?.quantIntel?.whaleFlow ?? quantIntel?.whaleFlow)!}
+                symbol={active.symbol}
+                exchange={active.exchange}
+              />
+            )}
+
+            {whaleTransferFeed && (
+              <WhaleTransferPanel
+                compact
+                feed={whaleTransferFeed}
+                liveAlerts={liveWhaleAlerts}
+                activeSymbol={active.symbol}
+                onSelectPair={(sym, mkt, ex) => {
+                  if (onSelectRemotePair) {
+                    void onSelectRemotePair(sym, mkt, ex ?? '');
+                  } else {
+                    onSelectSymbol(sym, mkt, ex);
+                  }
+                }}
+              />
+            )}
 
             {quantIntel?.liquidationRadar && (
               <LiquidationRadarPanel
@@ -1574,28 +1830,72 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
                 </button>
               </form>
 
-              {/* Interactive L2 Order Book Depth with Heat-Bars & Click-to-Fill Limit */}
+              {/* Interactive L2 Order Book Depth with Heat-Bars, Depth Curve & Click-to-Fill Limit */}
               <div className="rounded-xl border border-slate-800/90 bg-[#0E1522] p-4 md:col-span-5">
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h3 className="font-display text-sm font-semibold text-slate-100">
                       Order Book Depth
                     </h3>
                     <p className="text-[10px] text-slate-400">{t('scanner.ob.clickHint')}</p>
                   </div>
-                  <span className="font-mono text-[11px] tabular-nums text-slate-300">
-                    Imbalance {orderBook ? `${(orderBook.imbalanceRatio * 100).toFixed(1)}%` : '--'}
-                  </span>
+                  <div className="flex items-center gap-2">
+                    <div
+                      role="group"
+                      aria-label="Order Book view"
+                      className="inline-flex rounded-lg border border-slate-800 bg-[#070B12] p-0.5 text-[11px]"
+                    >
+                      <button
+                        type="button"
+                        aria-pressed={orderBookView === 'TABLE'}
+                        onClick={() => setOrderBookView('TABLE')}
+                        className={`rounded-md px-2 py-1 font-medium transition-colors ${
+                          orderBookView === 'TABLE'
+                            ? 'bg-cyan-500/20 text-cyan-300'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {t('scanner.ob.tabTable')}
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={orderBookView === 'DEPTH'}
+                        onClick={() => setOrderBookView('DEPTH')}
+                        className={`rounded-md px-2 py-1 font-medium transition-colors ${
+                          orderBookView === 'DEPTH'
+                            ? 'bg-cyan-500/20 text-cyan-300'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {t('scanner.ob.tabChart')}
+                      </button>
+                    </div>
+                    <span className="font-mono text-[11px] tabular-nums text-slate-300">
+                      Imbalance {orderBook ? `${(orderBook.imbalanceRatio * 100).toFixed(1)}%` : '--'}
+                    </span>
+                  </div>
                 </div>
 
-                {orderBook && orderBook.bids.length > 0 && orderBook.asks.length > 0 ? (() => {
-                  const depthData = computeOrderBookDepthLevels(
-                    orderBook.asks,
-                    orderBook.bids,
-                    6,
-                  );
-                  return (
-                    <div className="mt-3 space-y-2 font-mono text-xs tabular-nums">
+                {orderBook && orderBook.bids.length > 0 && orderBook.asks.length > 0 ? (
+                  orderBookView === 'DEPTH' ? (
+                    <div className="mt-3">
+                      <OrderBookDepthChart
+                        asks={orderBook.asks}
+                        bids={orderBook.bids}
+                        onSelectPrice={(pxStr) => {
+                          setOrderType('LIMIT');
+                          setEntryPrice(pxStr);
+                        }}
+                      />
+                    </div>
+                  ) : (() => {
+                    const depthData = computeOrderBookDepthLevels(
+                      orderBook.asks,
+                      orderBook.bids,
+                      6,
+                    );
+                    return (
+                      <div className="mt-3 space-y-2 font-mono text-xs tabular-nums">
                       <div className="grid grid-cols-3 text-[11px] text-slate-500 px-1">
                         <span>{t('scanner.ob.price')}</span>
                         <span className="text-right">{t('scanner.ob.qty')}</span>
@@ -1671,9 +1971,10 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
                           );
                         })}
                       </div>
-                    </div>
-                  );
-                })() : (
+                      </div>
+                    );
+                  })()
+                ) : (
                   <p className="mt-6 text-xs text-slate-400">
                     {orderBook?.dataStatus === 'UNAVAILABLE'
                       ? t('scanner.ob.unavailable', { exchange: active.exchange })
