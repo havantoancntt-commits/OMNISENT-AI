@@ -1,29 +1,42 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Bell,
   CheckCircle2,
+  CloudCog,
   Database,
+  Download,
   Eye,
   EyeOff,
   KeyRound,
   Lock,
+  Play,
   RefreshCw,
   Search,
+  Send,
   ShieldAlert,
   ShieldCheck,
+  Smartphone,
   TestTube2,
   Unplug,
+  Upload,
+  Zap,
 } from 'lucide-react';
 import { getLocalizedExchangeSpec } from '../engine/exchangeCatalog';
 import type {
+  AlwaysOnCloudStatusResponse,
   AuditChainVerifyResponse,
   AuditLogEntry,
   ExchangeEnvironment,
   ExchangeInfo,
   ExchangeVerificationStatus,
+  LiveExecutionArmStatus,
+  NotificationChannelConfig,
+  NotificationDeliveryReceipt,
+  NotificationPriority,
   SystemHealthDiagnosticsResponse,
 } from '../engine/types';
 import { useI18n } from '../i18n/I18nContext';
-import { apiFetch, clearAuthSession, setAuthSession } from '../lib/apiClient';
+import { apiFetch, clearAuthSession, getAuthToken, setAuthSession } from '../lib/apiClient';
 
 interface ExchangeSecurityHubProps {
   exchanges: ExchangeInfo[];
@@ -65,6 +78,17 @@ function getVerificationLabel(
     default:
       return { label: t('sec.status.vaultStored'), colorClass: 'text-slate-300' };
   }
+}
+
+function urlBase64ToUint8Array(base64String: string): ArrayBuffer {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = window.atob(base64);
+  const outputArray = new Uint8Array(rawData.length);
+  for (let i = 0; i < rawData.length; i += 1) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray.buffer;
 }
 
 export const ExchangeSecurityHub: React.FC<ExchangeSecurityHubProps> = ({
@@ -114,19 +138,89 @@ export const ExchangeSecurityHub: React.FC<ExchangeSecurityHubProps> = ({
   const [rotateBusy, setRotateBusy] = useState(false);
   const [rotateFeedback, setRotateFeedback] = useState<{ tone: 'success' | 'warning' | 'error'; text: string } | null>(null);
 
+  // Multi-Channel Smart Alert Console state
+  const [notifConfig, setNotifConfig] = useState<NotificationChannelConfig | null>(null);
+  const [notifReceipts, setNotifReceipts] = useState<NotificationDeliveryReceipt[]>([]);
+  const [telegramEnabled, setTelegramEnabled] = useState(false);
+  const [discordEnabled, setDiscordEnabled] = useState(false);
+  const [webPushEnabled, setWebPushEnabled] = useState(false);
+  const [notifPriority, setNotifPriority] = useState<NotificationPriority>('HIGH_ONLY');
+  const [notifCooldownSec, setNotifCooldownSec] = useState(45);
+  const [notifEvents, setNotifEvents] = useState({
+    whaleTransfers: true,
+    highEvSignals: true,
+    orderFills: true,
+    riskEmergency: true,
+  });
+  const [telegramBotTokenInput, setTelegramBotTokenInput] = useState('');
+  const [telegramChatIdInput, setTelegramChatIdInput] = useState('');
+  const [discordWebhookInput, setDiscordWebhookInput] = useState('');
+  const [notifSaving, setNotifSaving] = useState(false);
+  const [notifTesting, setNotifTesting] = useState(false);
+  const [notifFeedback, setNotifFeedback] = useState<{ tone: 'success' | 'warning' | 'error'; text: string } | null>(null);
+  const [pushPermission, setPushPermission] = useState<string>(() =>
+    typeof Notification !== 'undefined' ? Notification.permission : 'unsupported',
+  );
+  const [pushSubscribedEndpoint, setPushSubscribedEndpoint] = useState<string | null>(null);
+  const [pushSubscribing, setPushSubscribing] = useState(false);
+
+  // Always-On Cloud Engine & Free-First Quota state
+  const [cloudStatus, setCloudStatus] = useState<AlwaysOnCloudStatusResponse | null>(null);
+  const [cloudRunning, setCloudRunning] = useState(false);
+
+  // Live Exchange 2-Step Arming Gate state
+  const [liveArmStatus, setLiveArmStatus] = useState<LiveExecutionArmStatus | null>(null);
+  const [liveArmRemainingSec, setLiveArmRemainingSec] = useState(0);
+  const [armExchangeId, setArmExchangeId] = useState('binance');
+  const [armTtlMinutes, setArmTtlMinutes] = useState(30);
+  const [armPassphrase, setArmPassphrase] = useState('');
+  const [armBusy, setArmBusy] = useState<'arm' | 'disarm' | null>(null);
+  const [armFeedback, setArmFeedback] = useState<{ tone: 'success' | 'warning' | 'error'; text: string } | null>(null);
+
+  // Multi-Device Workspace Sync Snapshot import ref
+  const snapshotInputRef = useRef<HTMLInputElement | null>(null);
+
+  const applyNotifConfigState = useCallback((cfg: NotificationChannelConfig) => {
+    setNotifConfig(cfg);
+    setTelegramEnabled(cfg.telegramEnabled);
+    setDiscordEnabled(cfg.discordEnabled);
+    setWebPushEnabled(cfg.webPushEnabled);
+    setNotifPriority(cfg.minPriority);
+    setNotifCooldownSec(cfg.cooldownSec);
+    setNotifEvents({ ...cfg.events });
+    window.dispatchEvent(new CustomEvent('omnisent:notif-config-updated', { detail: cfg }));
+  }, []);
+
   const loadInfraHealth = useCallback(async (probePg = false) => {
     setInfraLoading(true);
     try {
-      const [healthRes, authRes] = await Promise.all([
+      const [healthRes, authRes, cloudRes] = await Promise.all([
         apiFetch(probePg ? '/api/health?probe=1' : '/api/health'),
         apiFetch('/api/auth/status'),
+        apiFetch('/api/cloud/status'),
       ]);
       if (healthRes.ok) {
         const data = (await healthRes.json()) as SystemHealthDiagnosticsResponse;
         setInfraHealth(data);
+        if (data.liveArmStatus) {
+          setLiveArmStatus(data.liveArmStatus);
+          setLiveArmRemainingSec(data.liveArmStatus.remainingSeconds ?? 0);
+        }
       }
+      if (cloudRes.ok) {
+        const cData = (await cloudRes.json()) as AlwaysOnCloudStatusResponse;
+        setCloudStatus(cData);
+      }
+      if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+        navigator.serviceWorker.ready
+          .then((reg) => reg.pushManager?.getSubscription())
+          .then((sub) => setPushSubscribedEndpoint(sub?.endpoint ?? null))
+          .catch(() => null);
+      }
+      let canQueryProtected = true;
       if (authRes.ok) {
         const authData = (await authRes.json()) as {
+          authEnforced?: boolean;
           hasClaimedCredential?: boolean;
           activeSessionsCount?: number | null;
           authenticated?: boolean;
@@ -137,17 +231,48 @@ export const ExchangeSecurityHub: React.FC<ExchangeSecurityHubProps> = ({
             typeof authData.activeSessionsCount === 'number' ? authData.activeSessionsCount : null,
           authenticated: Boolean(authData.authenticated),
         });
+        canQueryProtected = !authData.authEnforced || Boolean(authData.authenticated);
+      }
+      if (canQueryProtected) {
+        const headers: Record<string, string> = {};
+        const tok = getAuthToken();
+        if (tok) headers.Authorization = `Bearer ${tok}`;
+        const [notifRes, armRes] = await Promise.all([
+          fetch('/api/notifications/config', { cache: 'no-store', headers }),
+          fetch('/api/execution/live-status', { cache: 'no-store', headers }),
+        ]);
+        if (notifRes.ok) {
+          const nData = (await notifRes.json()) as {
+            config?: NotificationChannelConfig;
+            receipts?: NotificationDeliveryReceipt[];
+          };
+          if (nData.config) applyNotifConfigState(nData.config);
+          if (Array.isArray(nData.receipts)) setNotifReceipts(nData.receipts);
+        }
+        if (armRes.ok) {
+          const aData = (await armRes.json()) as LiveExecutionArmStatus;
+          setLiveArmStatus(aData);
+          setLiveArmRemainingSec(aData.remainingSeconds ?? 0);
+        }
       }
     } catch {
       // ignore network error cleanly
     } finally {
       setInfraLoading(false);
     }
-  }, []);
+  }, [applyNotifConfigState]);
 
   useEffect(() => {
     void loadInfraHealth(false);
   }, [loadInfraHealth]);
+
+  useEffect(() => {
+    if (!liveArmStatus?.armed || liveArmRemainingSec <= 0) return;
+    const timer = window.setInterval(() => {
+      setLiveArmRemainingSec((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [liveArmStatus?.armed, liveArmRemainingSec]);
 
   const handleVerifyAuditChain = async () => {
     setAuditVerifying(true);
@@ -259,6 +384,345 @@ export const ExchangeSecurityHub: React.FC<ExchangeSecurityHubProps> = ({
       setRotateFeedback({ tone: 'error', text: 'Network error communicating with backend.' });
     } finally {
       setRotateBusy(false);
+    }
+  };
+
+  const handleRequestBrowserPush = async () => {
+    if (typeof Notification === 'undefined') {
+      setPushPermission('unsupported');
+      return;
+    }
+    setPushSubscribing(true);
+    try {
+      const perm = await Notification.requestPermission();
+      setPushPermission(perm);
+      if (perm !== 'granted') return;
+
+      setWebPushEnabled(true);
+      if (!('serviceWorker' in navigator)) return;
+
+      const reg = await navigator.serviceWorker.ready;
+      if (!reg.pushManager) return;
+
+      const vapidRes = await apiFetch('/api/notifications/push/vapid-key');
+      if (!vapidRes.ok) return;
+      const vapidData = (await vapidRes.json()) as { publicKey?: string };
+      if (!vapidData.publicKey) return;
+
+      let sub = await reg.pushManager.getSubscription();
+      if (!sub) {
+        sub = await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(vapidData.publicKey),
+        });
+      }
+      const subJson = sub.toJSON();
+      const saveRes = await apiFetch('/api/notifications/push/subscribe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          subscription: subJson,
+          platform: navigator.userAgent.includes('Android') ? 'android' : 'web',
+        }),
+      });
+      if (saveRes.ok) {
+        const saved = (await saveRes.json()) as { config?: NotificationChannelConfig };
+        if (saved.config) applyNotifConfigState(saved.config);
+        setPushSubscribedEndpoint(sub.endpoint);
+        setNotifFeedback({ tone: 'success', text: t('sec.alerts.webPushSubOk') });
+        await loadInfraHealth(false);
+      } else {
+        setNotifFeedback({ tone: 'warning', text: t('sec.alerts.webPushSubErr') });
+      }
+    } catch {
+      setNotifFeedback({ tone: 'warning', text: t('sec.alerts.webPushSubErr') });
+    } finally {
+      setPushSubscribing(false);
+    }
+  };
+
+  const handleUnsubscribeBrowserPush = async () => {
+    if (!('serviceWorker' in navigator)) return;
+    setPushSubscribing(true);
+    try {
+      const reg = await navigator.serviceWorker.ready;
+      const sub = await reg.pushManager?.getSubscription();
+      const endpoint = sub?.endpoint ?? pushSubscribedEndpoint;
+      if (sub) await sub.unsubscribe().catch(() => false);
+      if (endpoint) {
+        await apiFetch('/api/notifications/push/unsubscribe', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ endpoint }),
+        });
+      }
+      setPushSubscribedEndpoint(null);
+      await loadInfraHealth(false);
+    } finally {
+      setPushSubscribing(false);
+    }
+  };
+
+  const handleRunCloudCycleNow = async (forceTaskId?: string) => {
+    setCloudRunning(true);
+    setInfraFeedback(null);
+    try {
+      const res = forceTaskId
+        ? await apiFetch('/api/cloud/tasks', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ taskId: forceTaskId, runNow: true }),
+          })
+        : await apiFetch('/api/cloud/cron', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ maxBatch: 4 }),
+          });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        cloudStatus?: AlwaysOnCloudStatusResponse;
+        status?: AlwaysOnCloudStatusResponse;
+        cycleResult?: { processedCount: number; succeededCount: number };
+        triggerSummary?: { processedCount: number; succeededCount: number };
+      };
+      if (!res.ok) {
+        setInfraFeedback({ tone: 'error', text: data.error || `HTTP ${res.status}` });
+        return;
+      }
+      if (data.cloudStatus) setCloudStatus(data.cloudStatus);
+      else if (data.status) setCloudStatus(data.status);
+      const summary = data.cycleResult ?? data.triggerSummary;
+      if (summary) {
+        setInfraFeedback({
+          tone: 'success',
+          text: t('sec.cloud.cronDoneOk', {
+            processed: summary.processedCount,
+            ok: summary.succeededCount,
+          }),
+        });
+      }
+    } catch {
+      setInfraFeedback({ tone: 'error', text: 'Network error triggering Cloud Engine.' });
+    } finally {
+      setCloudRunning(false);
+    }
+  };
+
+  const handleToggleCloudTask = async (taskId: string, enabled: boolean) => {
+    try {
+      const res = await apiFetch('/api/cloud/tasks', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ taskId, enabled }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { status?: AlwaysOnCloudStatusResponse };
+        if (data.status) setCloudStatus(data.status);
+      }
+    } catch {
+      // ignore toggle network failure cleanly
+    }
+  };
+
+  const handleSaveNotifConfig = async (
+    e?: React.FormEvent,
+    overrides?: { clearTelegram?: boolean; clearDiscord?: boolean },
+  ) => {
+    if (e) e.preventDefault();
+    setNotifSaving(true);
+    setNotifFeedback(null);
+    try {
+      const res = await apiFetch('/api/notifications/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          telegramEnabled: overrides?.clearTelegram ? false : telegramEnabled,
+          discordEnabled: overrides?.clearDiscord ? false : discordEnabled,
+          webPushEnabled,
+          minPriority: notifPriority,
+          cooldownSec: notifCooldownSec,
+          events: notifEvents,
+          telegramBotToken: telegramBotTokenInput.trim() || undefined,
+          telegramChatId: telegramChatIdInput.trim() || undefined,
+          discordWebhookUrl: discordWebhookInput.trim() || undefined,
+          clearTelegram: overrides?.clearTelegram,
+          clearDiscord: overrides?.clearDiscord,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        config?: NotificationChannelConfig;
+        receipts?: NotificationDeliveryReceipt[];
+      };
+      if (!res.ok) {
+        setNotifFeedback({ tone: 'error', text: data.error || `HTTP ${res.status}` });
+        return;
+      }
+      if (data.config) applyNotifConfigState(data.config);
+      if (Array.isArray(data.receipts)) setNotifReceipts(data.receipts);
+      setTelegramBotTokenInput('');
+      setTelegramChatIdInput('');
+      setDiscordWebhookInput('');
+      setNotifFeedback({ tone: 'success', text: t('sec.alerts.savedOk') });
+    } catch {
+      setNotifFeedback({ tone: 'error', text: t('sec.msg.vaultNetworkErr') });
+    } finally {
+      setNotifSaving(false);
+    }
+  };
+
+  const handleSendTestAlert = async () => {
+    setNotifTesting(true);
+    setNotifFeedback(null);
+    try {
+      const res = await apiFetch('/api/notifications/test', { method: 'POST' });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        receipts?: NotificationDeliveryReceipt[];
+        error?: string;
+      };
+      if (Array.isArray(data.receipts)) setNotifReceipts(data.receipts);
+      if (!res.ok) {
+        setNotifFeedback({ tone: 'error', text: data.error || `HTTP ${res.status}` });
+        return;
+      }
+      if (webPushEnabled && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+        try {
+          new Notification('OMNISENT AI · Test Alert', {
+            body: t('sec.alerts.testSentOk'),
+          });
+        } catch {
+          // ignore
+        }
+      }
+      setNotifFeedback({
+        tone: data.ok ? 'success' : 'warning',
+        text: data.ok ? t('sec.alerts.testSentOk') : t('sec.alerts.testNoChannel'),
+      });
+    } catch {
+      setNotifFeedback({ tone: 'error', text: t('sec.msg.vaultNetworkErr') });
+    } finally {
+      setNotifTesting(false);
+    }
+  };
+
+  const handleArmLiveGate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setArmBusy('arm');
+    setArmFeedback(null);
+    try {
+      const res = await apiFetch('/api/execution/live-arm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          exchangeId: armExchangeId,
+          passphrase: armPassphrase,
+          ttlMinutes: armTtlMinutes,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        status?: LiveExecutionArmStatus;
+      };
+      if (!res.ok || !data.status) {
+        setArmFeedback({ tone: 'error', text: data.error || `HTTP ${res.status}` });
+        return;
+      }
+      setLiveArmStatus(data.status);
+      setLiveArmRemainingSec(data.status.remainingSeconds ?? 0);
+      setArmPassphrase('');
+      setArmFeedback({
+        tone: 'success',
+        text: t('sec.liveGate.armedOk', {
+          exchange: (data.status.armedExchangeId ?? armExchangeId).toUpperCase(),
+          env: data.status.armedEnvironment ?? 'TESTNET',
+        }),
+      });
+      onRefreshExchanges();
+    } catch {
+      setArmFeedback({ tone: 'error', text: t('sec.msg.vaultNetworkErr') });
+    } finally {
+      setArmBusy(null);
+    }
+  };
+
+  const handleDisarmLiveGate = async () => {
+    setArmBusy('disarm');
+    setArmFeedback(null);
+    try {
+      const res = await apiFetch('/api/execution/live-disarm', { method: 'POST' });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        status?: LiveExecutionArmStatus;
+      };
+      if (!res.ok) {
+        setArmFeedback({ tone: 'error', text: data.error || `HTTP ${res.status}` });
+        return;
+      }
+      if (data.status) {
+        setLiveArmStatus(data.status);
+        setLiveArmRemainingSec(0);
+      }
+      setArmFeedback({ tone: 'warning', text: t('sec.liveGate.disarmedOk') });
+      onRefreshExchanges();
+    } catch {
+      setArmFeedback({ tone: 'error', text: t('sec.msg.vaultNetworkErr') });
+    } finally {
+      setArmBusy(null);
+    }
+  };
+
+  const handleExportWorkspace = async () => {
+    setInfraFeedback(null);
+    try {
+      const res = await apiFetch('/api/sync/workspace-export');
+      if (!res.ok) {
+        setInfraFeedback({ tone: 'error', text: `HTTP ${res.status}` });
+        return;
+      }
+      const data = await res.json();
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `omnisent-workspace-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      setInfraFeedback({ tone: 'success', text: t('sec.infra.exportOk') });
+    } catch {
+      setInfraFeedback({ tone: 'error', text: t('sec.infra.importErr') });
+    }
+  };
+
+  const handleImportWorkspaceFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setInfraFeedback(null);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as Record<string, unknown>;
+      const res = await apiFetch('/api/sync/workspace-import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(parsed),
+      });
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        setInfraFeedback({ tone: 'error', text: errData.error || t('sec.infra.importErr') });
+        return;
+      }
+      setInfraFeedback({ tone: 'success', text: t('sec.infra.importOk') });
+      window.dispatchEvent(new CustomEvent('omnisent:force-refresh-all'));
+      onRefreshExchanges();
+    } catch {
+      setInfraFeedback({ tone: 'error', text: t('sec.infra.importErr') });
     }
   };
 
@@ -1051,6 +1515,478 @@ export const ExchangeSecurityHub: React.FC<ExchangeSecurityHubProps> = ({
         </form>
       </section>
 
+      {/* Multi-Channel Smart Alert Console & Live 2-Step Arming Gate */}
+      <section className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+        {/* Multi-Channel Smart Alert Console */}
+        <form
+          onSubmit={(e) => void handleSaveNotifConfig(e)}
+          data-testid="notification-hub-panel"
+          className="rounded-xl border border-slate-800/90 bg-[#0E1522] p-4 lg:col-span-7"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-800/80 pb-3">
+            <div className="flex items-center gap-2">
+              <Bell className="h-4 w-4 shrink-0 text-cyan-400" />
+              <div>
+                <h2 className="font-display text-base font-semibold text-slate-100">
+                  {t('sec.alerts.title')}
+                </h2>
+                <p className="text-xs text-slate-400">{t('sec.alerts.subtitle')}</p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-testid="request-web-push-btn"
+                disabled={pushSubscribing}
+                onClick={() => void handleRequestBrowserPush()}
+                className={`flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-medium disabled:opacity-60 ${
+                  pushSubscribedEndpoint
+                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                    : pushPermission === 'granted'
+                      ? 'border-cyan-500/40 bg-cyan-500/10 text-cyan-200'
+                      : pushPermission === 'denied'
+                        ? 'border-rose-500/40 bg-rose-500/10 text-rose-300'
+                        : 'border-slate-700 bg-[#070B12] text-slate-200 hover:border-cyan-500/50'
+                }`}
+              >
+                <Smartphone className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {pushSubscribedEndpoint
+                    ? t('sec.alerts.webPushSubscribed', {
+                        count: cloudStatus?.pushSubscriptionsActive ?? 1,
+                      })
+                    : pushPermission === 'granted'
+                      ? t('sec.alerts.webPushGranted')
+                      : pushPermission === 'denied'
+                        ? t('sec.alerts.webPushDenied')
+                        : pushPermission === 'unsupported'
+                          ? t('sec.alerts.webPushUnsupported')
+                          : t('sec.alerts.webPushRequest')}
+                </span>
+              </button>
+              {pushSubscribedEndpoint && (
+                <button
+                  type="button"
+                  disabled={pushSubscribing}
+                  onClick={() => void handleUnsubscribeBrowserPush()}
+                  className="min-h-[34px] rounded-lg border border-slate-700 bg-[#070B12] px-2.5 text-[11px] font-medium text-slate-300 hover:border-rose-500/40 hover:text-rose-300"
+                >
+                  {t('sec.alerts.webPushUnsubscribe')}
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3 text-xs">
+            <label className="flex min-h-[40px] cursor-pointer items-center justify-between rounded-lg border border-slate-800 bg-[#070B12] px-3">
+              <span className="font-medium text-slate-200">{t('sec.alerts.telegramToggle')}</span>
+              <input
+                type="checkbox"
+                checked={telegramEnabled}
+                onChange={(e) => setTelegramEnabled(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-700 bg-slate-900 text-cyan-500"
+              />
+            </label>
+            <label className="flex min-h-[40px] cursor-pointer items-center justify-between rounded-lg border border-slate-800 bg-[#070B12] px-3">
+              <span className="font-medium text-slate-200">{t('sec.alerts.discordToggle')}</span>
+              <input
+                type="checkbox"
+                checked={discordEnabled}
+                onChange={(e) => setDiscordEnabled(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-700 bg-slate-900 text-cyan-500"
+              />
+            </label>
+            <label className="flex min-h-[40px] cursor-pointer items-center justify-between rounded-lg border border-slate-800 bg-[#070B12] px-3">
+              <span className="font-medium text-slate-200">{t('sec.alerts.webPushToggle')}</span>
+              <input
+                type="checkbox"
+                checked={webPushEnabled}
+                onChange={(e) => setWebPushEnabled(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-700 bg-slate-900 text-cyan-500"
+              />
+            </label>
+          </div>
+
+          <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 text-xs">
+            <div>
+              <div className="mb-1 flex items-center justify-between gap-2">
+                <label className="text-slate-400" htmlFor="notif-tg-token">
+                  {t('sec.alerts.botTokenLabel')}
+                </label>
+                {notifConfig?.hasTelegramToken && (
+                  <span className="font-mono text-[10px] text-emerald-400">SET</span>
+                )}
+              </div>
+              <input
+                id="notif-tg-token"
+                type="password"
+                value={telegramBotTokenInput}
+                onChange={(e) => setTelegramBotTokenInput(e.target.value)}
+                placeholder={t('sec.alerts.botTokenPlaceholder')}
+                className="min-h-[38px] w-full rounded-lg border border-slate-800 bg-[#070B12] px-3 font-mono text-xs text-slate-100 focus:border-cyan-500/60 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <div className="mb-1 flex items-center justify-between gap-2">
+                <label className="text-slate-400" htmlFor="notif-tg-chat">
+                  {t('sec.alerts.chatIdLabel')}
+                </label>
+                {notifConfig?.telegramChatIdMasked && (
+                  <span className="font-mono text-[10px] text-cyan-400">
+                    {t('sec.alerts.configuredMask', { mask: notifConfig.telegramChatIdMasked })}
+                  </span>
+                )}
+              </div>
+              <input
+                id="notif-tg-chat"
+                type="text"
+                value={telegramChatIdInput}
+                onChange={(e) => setTelegramChatIdInput(e.target.value)}
+                placeholder={t('sec.alerts.chatIdPlaceholder')}
+                className="min-h-[38px] w-full rounded-lg border border-slate-800 bg-[#070B12] px-3 font-mono text-xs text-slate-100 focus:border-cyan-500/60 focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <div className="mt-3 text-xs">
+            <div className="mb-1 flex items-center justify-between gap-2">
+              <label className="text-slate-400" htmlFor="notif-discord-url">
+                {t('sec.alerts.discordUrlLabel')}
+              </label>
+              {notifConfig?.discordWebhookMasked && (
+                <span className="font-mono text-[10px] text-cyan-400">
+                  {t('sec.alerts.configuredMask', { mask: notifConfig.discordWebhookMasked })}
+                </span>
+              )}
+            </div>
+            <input
+              id="notif-discord-url"
+              type="password"
+              value={discordWebhookInput}
+              onChange={(e) => setDiscordWebhookInput(e.target.value)}
+              placeholder={t('sec.alerts.discordUrlPlaceholder')}
+              className="min-h-[38px] w-full rounded-lg border border-slate-800 bg-[#070B12] px-3 font-mono text-xs text-slate-100 focus:border-cyan-500/60 focus:outline-none"
+            />
+          </div>
+
+          <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 text-xs">
+            <div>
+              <label className="mb-1 block text-slate-400" htmlFor="notif-priority">
+                {t('sec.alerts.minPriorityLabel')}
+              </label>
+              <select
+                id="notif-priority"
+                value={notifPriority}
+                onChange={(e) => setNotifPriority(e.target.value as NotificationPriority)}
+                className="min-h-[38px] w-full rounded-lg border border-slate-800 bg-[#070B12] px-3 text-xs text-slate-100"
+              >
+                <option value="ALL">{t('sec.alerts.priority.ALL')}</option>
+                <option value="HIGH_ONLY">{t('sec.alerts.priority.HIGH_ONLY')}</option>
+                <option value="CRITICAL_ONLY">{t('sec.alerts.priority.CRITICAL_ONLY')}</option>
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-slate-400" htmlFor="notif-cooldown">
+                {t('sec.alerts.cooldownLabel')}
+              </label>
+              <input
+                id="notif-cooldown"
+                type="number"
+                min={5}
+                max={3600}
+                value={notifCooldownSec}
+                onChange={(e) => setNotifCooldownSec(Number(e.target.value))}
+                className="min-h-[38px] w-full rounded-lg border border-slate-800 bg-[#070B12] px-3 font-mono text-xs tabular-nums text-slate-100"
+              />
+            </div>
+          </div>
+
+          <div className="mt-3 text-xs">
+            <p className="mb-1.5 text-slate-400">{t('sec.alerts.eventsLabel')}</p>
+            <div className="grid grid-cols-2 gap-2">
+              <label className="flex cursor-pointer items-center gap-2 rounded border border-slate-800 bg-[#070B12] px-2.5 py-1.5 text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={notifEvents.whaleTransfers}
+                  onChange={(e) => setNotifEvents((p) => ({ ...p, whaleTransfers: e.target.checked }))}
+                  className="h-3.5 w-3.5 rounded border-slate-700 bg-slate-900 text-cyan-500"
+                />
+                <span>{t('sec.alerts.evWhale')}</span>
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 rounded border border-slate-800 bg-[#070B12] px-2.5 py-1.5 text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={notifEvents.highEvSignals}
+                  onChange={(e) => setNotifEvents((p) => ({ ...p, highEvSignals: e.target.checked }))}
+                  className="h-3.5 w-3.5 rounded border-slate-700 bg-slate-900 text-cyan-500"
+                />
+                <span>{t('sec.alerts.evSignal')}</span>
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 rounded border border-slate-800 bg-[#070B12] px-2.5 py-1.5 text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={notifEvents.orderFills}
+                  onChange={(e) => setNotifEvents((p) => ({ ...p, orderFills: e.target.checked }))}
+                  className="h-3.5 w-3.5 rounded border-slate-700 bg-slate-900 text-cyan-500"
+                />
+                <span>{t('sec.alerts.evOrder')}</span>
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 rounded border border-slate-800 bg-[#070B12] px-2.5 py-1.5 text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={notifEvents.riskEmergency}
+                  onChange={(e) => setNotifEvents((p) => ({ ...p, riskEmergency: e.target.checked }))}
+                  className="h-3.5 w-3.5 rounded border-slate-700 bg-slate-900 text-cyan-500"
+                />
+                <span>{t('sec.alerts.evRisk')}</span>
+              </label>
+            </div>
+          </div>
+
+          {notifFeedback && (
+            <p
+              className={`mt-3 rounded-lg border px-3 py-2 text-xs ${
+                notifFeedback.tone === 'success'
+                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                  : notifFeedback.tone === 'warning'
+                    ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+                    : 'border-rose-500/40 bg-rose-500/10 text-rose-300'
+              }`}
+            >
+              {notifFeedback.text}
+            </p>
+          )}
+
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <button
+              type="submit"
+              data-testid="save-notif-config-btn"
+              disabled={notifSaving || notifTesting}
+              className="flex min-h-[38px] items-center gap-1.5 rounded-lg bg-cyan-600 px-3.5 text-xs font-semibold text-white hover:bg-cyan-500 disabled:opacity-50"
+            >
+              <CheckCircle2 className="h-3.5 w-3.5" />
+              <span>{notifSaving ? t('sec.alerts.savingBtn') : t('sec.alerts.saveBtn')}</span>
+            </button>
+            <button
+              type="button"
+              data-testid="test-notif-btn"
+              disabled={notifSaving || notifTesting}
+              onClick={() => void handleSendTestAlert()}
+              className="flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-700 bg-[#070B12] px-3.5 text-xs font-semibold text-slate-200 hover:border-cyan-500/50 hover:text-cyan-300 disabled:opacity-50"
+            >
+              <Send className="h-3.5 w-3.5" />
+              <span>{notifTesting ? t('sec.alerts.testingBtn') : t('sec.alerts.testBtn')}</span>
+            </button>
+            {notifConfig?.hasTelegramToken && (
+              <button
+                type="button"
+                disabled={notifSaving}
+                onClick={() => void handleSaveNotifConfig(undefined, { clearTelegram: true })}
+                className="min-h-[38px] rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 text-[11px] font-medium text-rose-300 hover:bg-rose-500/20"
+              >
+                {t('sec.alerts.clearTelegramBtn')}
+              </button>
+            )}
+            {notifConfig?.hasDiscordWebhook && (
+              <button
+                type="button"
+                disabled={notifSaving}
+                onClick={() => void handleSaveNotifConfig(undefined, { clearDiscord: true })}
+                className="min-h-[38px] rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 text-[11px] font-medium text-rose-300 hover:bg-rose-500/20"
+              >
+                {t('sec.alerts.clearDiscordBtn')}
+              </button>
+            )}
+          </div>
+
+          <div className="mt-4 rounded-lg border border-slate-800 bg-[#070B12] p-3">
+            <p className="text-[11px] font-semibold text-slate-300">
+              {t('sec.alerts.receiptsTitle', { count: notifReceipts.length })}
+            </p>
+            {notifReceipts.length === 0 ? (
+              <p className="mt-1 text-[11px] text-slate-500">{t('sec.alerts.receiptsEmpty')}</p>
+            ) : (
+              <div className="mt-2 max-h-36 overflow-y-auto">
+                <table className="w-full text-left font-mono text-[11px] tabular-nums">
+                  <tbody className="divide-y divide-slate-800/70">
+                    {notifReceipts.slice(0, 10).map((r) => (
+                      <tr key={r.id}>
+                        <td className="py-1 pr-2 text-slate-500">{r.timestampUtc.slice(11, 19)}</td>
+                        <td className="py-1 pr-2 text-cyan-300">{r.channel}</td>
+                        <td className="py-1 pr-2 font-sans text-slate-300 truncate max-w-[180px]">
+                          {r.title}
+                        </td>
+                        <td
+                          className={`py-1 text-right font-semibold ${
+                            r.status === 'DELIVERED'
+                              ? 'text-emerald-400'
+                              : r.status === 'SKIPPED_THROTTLED'
+                                ? 'text-amber-300'
+                                : 'text-rose-400'
+                          }`}
+                        >
+                          {r.status}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </form>
+
+        {/* Live Exchange 2-Step Arming Gate */}
+        <div
+          data-testid="live-execution-gate-panel"
+          className="rounded-xl border border-slate-800/90 bg-[#0E1522] p-4 lg:col-span-5"
+        >
+          <div className="flex items-start justify-between gap-2 border-b border-slate-800/80 pb-3">
+            <div className="flex items-center gap-2">
+              <Zap className="h-4 w-4 shrink-0 text-amber-400" />
+              <div>
+                <h2 className="font-display text-base font-semibold text-slate-100">
+                  {t('sec.liveGate.title')}
+                </h2>
+                <p className="text-xs text-slate-400">{t('sec.liveGate.subtitle')}</p>
+              </div>
+            </div>
+          </div>
+
+          <div
+            className={`mt-3 rounded-lg border px-3 py-2 font-mono text-xs font-semibold tabular-nums ${
+              liveArmStatus?.armed
+                ? 'border-amber-500/45 bg-amber-500/10 text-amber-300'
+                : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
+            }`}
+          >
+            {liveArmStatus?.armed
+              ? t('sec.liveGate.badgeArmed', {
+                  exchange: (liveArmStatus.armedExchangeId ?? armExchangeId).toUpperCase(),
+                  env: liveArmStatus.armedEnvironment ?? 'TESTNET',
+                  remaining: `${Math.floor(liveArmRemainingSec / 60)}m ${liveArmRemainingSec % 60}s`,
+                })
+              : t('sec.liveGate.badgeLocked')}
+          </div>
+
+          {liveArmStatus && (
+            <div className="mt-3 space-y-1.5 rounded-lg border border-slate-800 bg-[#070B12] p-3 text-xs">
+              {(
+                [
+                  ['checkEnv', liveArmStatus.readyChecks.envMainnetEnabled],
+                  ['checkVault', liveArmStatus.readyChecks.vaultHasVerifiedExchange],
+                  ['checkWithdraw', liveArmStatus.readyChecks.zeroWithdrawalVerified],
+                  ['checkAuth', liveArmStatus.readyChecks.authEnforcedOrOperatorConfirmed],
+                ] as const
+              ).map(([key, ok]) => (
+                <div key={key} className="flex items-center justify-between gap-3">
+                  <span className="min-w-0 text-slate-300">{t(`sec.liveGate.${key}`)}</span>
+                  <span
+                    className={`shrink-0 whitespace-nowrap font-mono text-[11px] font-semibold ${
+                      ok ? 'text-emerald-400' : 'text-amber-300'
+                    }`}
+                  >
+                    {ok ? t('sec.liveGate.pass') : t('sec.liveGate.fail')}
+                  </span>
+                </div>
+              ))}
+              <p className="pt-1 text-[11px] text-slate-500">{t('sec.liveGate.testnetNote')}</p>
+            </div>
+          )}
+
+          {armFeedback && (
+            <p
+              className={`mt-3 rounded-lg border px-3 py-2 text-xs ${
+                armFeedback.tone === 'success'
+                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                  : armFeedback.tone === 'warning'
+                    ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+                    : 'border-rose-500/40 bg-rose-500/10 text-rose-300'
+              }`}
+            >
+              {armFeedback.text}
+            </p>
+          )}
+
+          {liveArmStatus?.armed ? (
+            <button
+              type="button"
+              data-testid="live-gate-disarm-btn"
+              disabled={armBusy !== null}
+              onClick={() => void handleDisarmLiveGate()}
+              className="mt-4 flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg border border-rose-500/50 bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
+            >
+              <Lock className="h-4 w-4" />
+              <span>{armBusy === 'disarm' ? t('sec.liveGate.disarmingBtn') : t('sec.liveGate.disarmBtn')}</span>
+            </button>
+          ) : (
+            <form onSubmit={(e) => void handleArmLiveGate(e)} className="mt-3 space-y-3 text-xs">
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="mb-1 block text-slate-400" htmlFor="arm-exchange-select">
+                    {t('sec.liveGate.exchangeLabel')}
+                  </label>
+                  <select
+                    id="arm-exchange-select"
+                    value={armExchangeId}
+                    onChange={(e) => setArmExchangeId(e.target.value)}
+                    className="min-h-[38px] w-full rounded-lg border border-slate-800 bg-[#070B12] px-2.5 text-xs text-slate-100 uppercase"
+                  >
+                    {(liveArmStatus?.supportedExchanges ?? ['binance', 'bybit', 'okx', 'bitget']).map((ex) => (
+                      <option key={ex} value={ex}>
+                        {ex.toUpperCase()}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-slate-400" htmlFor="arm-ttl-select">
+                    {t('sec.liveGate.ttlLabel')}
+                  </label>
+                  <select
+                    id="arm-ttl-select"
+                    value={armTtlMinutes}
+                    onChange={(e) => setArmTtlMinutes(Number(e.target.value))}
+                    className="min-h-[38px] w-full rounded-lg border border-slate-800 bg-[#070B12] px-2.5 font-mono text-xs text-slate-100"
+                  >
+                    {[15, 30, 60, 120].map((m) => (
+                      <option key={m} value={m}>
+                        {t('sec.liveGate.ttlMin', { min: m })}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-slate-400" htmlFor="arm-passphrase-input">
+                  {t('sec.liveGate.passphraseLabel')}
+                </label>
+                <input
+                  id="arm-passphrase-input"
+                  type="password"
+                  value={armPassphrase}
+                  onChange={(e) => setArmPassphrase(e.target.value)}
+                  placeholder={t('sec.liveGate.passphrasePlaceholder')}
+                  className="min-h-[38px] w-full rounded-lg border border-slate-800 bg-[#070B12] px-3 font-mono text-xs text-slate-100 focus:border-amber-500/60 focus:outline-none"
+                />
+              </div>
+
+              <button
+                type="submit"
+                data-testid="live-gate-arm-btn"
+                disabled={armBusy !== null || !armPassphrase.trim()}
+                className="flex min-h-[42px] w-full items-center justify-center gap-2 rounded-lg border border-amber-500/50 bg-amber-600/90 px-4 py-2 text-xs font-semibold text-white hover:bg-amber-500 disabled:opacity-45"
+              >
+                <KeyRound className="h-4 w-4" />
+                <span>{armBusy === 'arm' ? t('sec.liveGate.armingBtn') : t('sec.liveGate.armBtn')}</span>
+              </button>
+            </form>
+          )}
+        </div>
+      </section>
+
       {/* Infrastructure, Database & Session Security Diagnostics */}
       <section
         data-testid="infra-diagnostics-panel"
@@ -1080,7 +2016,7 @@ export const ExchangeSecurityHub: React.FC<ExchangeSecurityHubProps> = ({
         </div>
 
         {infraHealth && (
-          <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5 font-mono tabular-nums text-xs">
+          <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6 font-mono tabular-nums text-xs">
             <div className="rounded-lg border border-slate-800 bg-[#070B12] px-3 py-2.5">
               <p className="font-sans text-[11px] text-slate-400">{t('sec.infra.dbEngine')}</p>
               <p className="mt-1 font-semibold text-slate-100">
@@ -1111,9 +2047,9 @@ export const ExchangeSecurityHub: React.FC<ExchangeSecurityHubProps> = ({
                     : t('sec.infra.notConfigured')}
               </p>
             </div>
-            <div className="rounded-lg border border-slate-800 bg-[#070B12] px-3 py-2.5">
+            <div className="min-w-0 rounded-lg border border-slate-800 bg-[#070B12] px-3 py-2.5">
               <p className="font-sans text-[11px] text-slate-400">{t('sec.infra.rateLimit')}</p>
-              <p className="mt-1 font-semibold text-slate-200">
+              <p className="mt-1 break-all font-semibold text-[11px] text-slate-200">
                 {infraHealth.rateLimitBackend}
               </p>
             </div>
@@ -1127,6 +2063,12 @@ export const ExchangeSecurityHub: React.FC<ExchangeSecurityHubProps> = ({
                 {infraHealth.vaultPersistentKeyConfigured
                   ? t('sec.infra.configured')
                   : t('sec.infra.ephemeral')}
+              </p>
+            </div>
+            <div className="rounded-lg border border-slate-800 bg-[#070B12] px-3 py-2.5">
+              <p className="font-sans text-[11px] text-slate-400">{t('sec.infra.connectedDevices')}</p>
+              <p data-testid="connected-devices-count" className="mt-1 font-semibold text-emerald-400">
+                {infraHealth.connectedDevicesCount ?? 1} WS
               </p>
             </div>
           </div>
@@ -1180,6 +2122,31 @@ export const ExchangeSecurityHub: React.FC<ExchangeSecurityHubProps> = ({
           </button>
           <button
             type="button"
+            data-testid="export-workspace-snapshot-btn"
+            onClick={() => void handleExportWorkspace()}
+            className="flex min-h-[36px] items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20"
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>{t('sec.infra.exportSnapshotBtn')}</span>
+          </button>
+          <button
+            type="button"
+            data-testid="import-workspace-snapshot-btn"
+            onClick={() => snapshotInputRef.current?.click()}
+            className="flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-700 bg-[#070B12] px-3 text-xs font-medium text-slate-200 hover:border-cyan-500/50 hover:text-cyan-300"
+          >
+            <Upload className="h-3.5 w-3.5" />
+            <span>{t('sec.infra.importSnapshotBtn')}</span>
+          </button>
+          <input
+            ref={snapshotInputRef}
+            type="file"
+            accept=".json,application/json"
+            onChange={(e) => void handleImportWorkspaceFile(e)}
+            className="hidden"
+          />
+          <button
+            type="button"
             data-testid="admin-revoke-sessions-btn"
             disabled={infraActionBusy !== null}
             onClick={() => void handleAdminInfraAction('revoke')}
@@ -1200,6 +2167,162 @@ export const ExchangeSecurityHub: React.FC<ExchangeSecurityHubProps> = ({
             {t('sec.rotate.toggleBtn')}
           </button>
         </div>
+
+        {cloudStatus && (
+          <div
+            data-testid="always-on-cloud-panel"
+            className="mt-4 rounded-xl border border-slate-800/90 bg-[#070B12] p-3.5 text-xs"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-2.5">
+              <div className="flex items-center gap-2">
+                <CloudCog className="h-4 w-4 shrink-0 text-cyan-400" />
+                <div>
+                  <h3 className="font-display text-sm font-semibold text-slate-100">
+                    {t('sec.cloud.title')}
+                  </h3>
+                  <p className="text-[11px] text-slate-400">{t('sec.cloud.subtitle')}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                data-testid="run-cloud-cycle-btn"
+                disabled={cloudRunning}
+                onClick={() => void handleRunCloudCycleNow()}
+                className="flex min-h-[34px] items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-3 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-60"
+              >
+                <Play className={`h-3.5 w-3.5 ${cloudRunning ? 'animate-pulse' : ''}`} />
+                <span>{cloudRunning ? t('sec.cloud.runningBtn') : t('sec.cloud.runNowBtn')}</span>
+              </button>
+            </div>
+
+            <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4 font-mono tabular-nums">
+              <div className="min-w-0 rounded-lg border border-slate-800/80 bg-[#0E1522] px-3 py-2">
+                <p className="font-sans text-[11px] text-slate-400">{t('sec.cloud.runtimeLabel')}</p>
+                <p className="mt-0.5 break-all text-xs font-semibold text-cyan-300">{cloudStatus.runtimeMode}</p>
+              </div>
+              <div className="min-w-0 rounded-lg border border-slate-800/80 bg-[#0E1522] px-3 py-2">
+                <p className="font-sans text-[11px] text-slate-400">{t('sec.cloud.queueLabel')}</p>
+                <p className="mt-0.5 font-semibold text-slate-100">
+                  {cloudStatus.queueSummary.pending}P · {cloudStatus.queueSummary.retry}R ·{' '}
+                  <span className={cloudStatus.queueSummary.deadLetter > 0 ? 'text-rose-400' : 'text-emerald-400'}>
+                    {cloudStatus.queueSummary.deadLetter} DLQ
+                  </span>
+                </p>
+              </div>
+              <div className="min-w-0 rounded-lg border border-slate-800/80 bg-[#0E1522] px-3 py-2">
+                <p className="font-sans text-[11px] text-slate-400">{t('sec.cloud.aiQuotaLabel')}</p>
+                <p className="mt-0.5 font-semibold text-emerald-400">
+                  {cloudStatus.quota.aiCallsUsed}/{cloudStatus.quota.aiCallsDailyLimit}
+                </p>
+                <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                  <div
+                    className={`h-full ${
+                      cloudStatus.quota.quotaPressurePct >= 85 ? 'bg-amber-400' : 'bg-emerald-400'
+                    }`}
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        Math.round(
+                          (cloudStatus.quota.aiCallsUsed / Math.max(1, cloudStatus.quota.aiCallsDailyLimit)) * 100,
+                        ),
+                      )}%`,
+                    }}
+                  />
+                </div>
+              </div>
+              <div className="min-w-0 rounded-lg border border-slate-800/80 bg-[#0E1522] px-3 py-2">
+                <p className="font-sans text-[11px] text-slate-400">{t('sec.cloud.pushDevicesLabel')}</p>
+                <p className="mt-0.5 font-semibold text-slate-100">
+                  {cloudStatus.pushSubscriptionsActive} VAPID ·{' '}
+                  <span className="text-slate-400">
+                    {cloudStatus.quota.pushSentUsed}/{cloudStatus.quota.pushDailyLimit}
+                  </span>
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-3 overflow-x-auto rounded-lg border border-slate-800/80">
+              <table className="w-full text-left text-[11px]">
+                <thead className="bg-[#0E1522] text-slate-400">
+                  <tr>
+                    <th className="px-2.5 py-2 font-medium sm:px-3">{t('sec.cloud.taskCol')}</th>
+                    <th className="hidden px-3 py-2 font-medium sm:table-cell">{t('sec.cloud.cadenceCol')}</th>
+                    <th className="px-2.5 py-2 font-medium sm:px-3">{t('sec.cloud.statusCol')}</th>
+                    <th className="px-2.5 py-2 text-right font-medium sm:px-3">{t('sec.cloud.runTaskBtn')}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70 font-mono">
+                  {cloudStatus.tasks.map((task) => (
+                    <tr key={task.id} className="hover:bg-slate-900/40">
+                      <td className="px-2.5 py-2 text-slate-200 sm:px-3">
+                        <label className="flex cursor-pointer items-start gap-2 sm:items-center">
+                          <input
+                            type="checkbox"
+                            checked={task.enabled}
+                            onChange={(e) => void handleToggleCloudTask(task.id, e.target.checked)}
+                            className="mt-0.5 h-3.5 w-3.5 shrink-0 rounded border-slate-700 bg-slate-900 text-cyan-500 sm:mt-0"
+                          />
+                          <div className="min-w-0">
+                            <span className="block break-all text-[10px] font-semibold sm:text-[11px]">{task.taskType}</span>
+                            <span className="mt-0.5 block text-[10px] text-slate-400 sm:hidden">
+                              {task.scheduleCron} ({task.intervalSec}s)
+                            </span>
+                          </div>
+                        </label>
+                      </td>
+                      <td className="hidden px-3 py-2 text-slate-400 sm:table-cell">
+                        {task.scheduleCron} ({task.intervalSec}s)
+                      </td>
+                      <td className="px-2.5 py-2 sm:px-3">
+                        <span
+                          className={
+                            task.lastStatus === 'SUCCESS'
+                              ? 'text-emerald-400'
+                              : task.lastStatus === 'DEAD_LETTER'
+                                ? 'text-rose-400'
+                                : 'text-slate-300'
+                          }
+                        >
+                          {task.lastStatus}
+                        </span>
+                      </td>
+                      <td className="px-2.5 py-2 text-right sm:px-3">
+                        <button
+                          type="button"
+                          disabled={cloudRunning}
+                          onClick={() => void handleRunCloudCycleNow(task.id)}
+                          className="min-h-[30px] whitespace-nowrap rounded border border-slate-700 bg-[#0E1522] px-2 py-1 text-[10px] font-medium text-cyan-300 hover:border-cyan-500/50 disabled:opacity-50"
+                        >
+                          {t('sec.cloud.runTaskBtn')}
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {cloudStatus.recentResults.length > 0 && (
+              <div className="mt-2.5 space-y-1">
+                <p className="text-[11px] font-medium text-slate-400">
+                  {t('sec.cloud.lastResultsTitle', { count: cloudStatus.recentResults.length })}
+                </p>
+                {cloudStatus.recentResults.slice(0, 3).map((res) => (
+                  <div
+                    key={res.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-800/70 bg-[#0E1522] px-2.5 py-1.5 text-[11px]"
+                  >
+                    <span className="font-mono font-semibold text-cyan-300">{res.taskType}</span>
+                    <span className="min-w-0 flex-1 truncate text-slate-300">{res.summaryText}</span>
+                    <span className="font-mono text-[10px] text-slate-500">
+                      {new Date(res.createdAtUtc).toLocaleTimeString()}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
 
         {rotateOpen && (
           <form

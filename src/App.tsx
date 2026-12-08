@@ -10,6 +10,7 @@ import {
   Menu,
   OctagonAlert,
   Radar,
+  Search,
   ShieldCheck,
   Wallet,
   X,
@@ -20,6 +21,7 @@ import {
   buildAuthenticatedWsUrl,
   buildWsAuthFrame,
   clearAuthSession,
+  getAuthToken,
   setAuthSession,
   subscribeAuthRequired,
   subscribeAuthSession,
@@ -56,6 +58,7 @@ import {
   findMatchingTicker,
 } from './engine/pairSelection';
 import { CommandCenter } from './components/CommandCenter';
+import { CommandPalette } from './components/CommandPalette';
 import { usePWA } from './pwa/PWAContext';
 import {
   PWA_DATA_SNAPSHOT_STORAGE_KEY,
@@ -173,6 +176,18 @@ export default function App() {
     return param && valid.includes(param as NavTab) ? (param as NavTab) : 'command';
   });
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+
+  useEffect(() => {
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandPaletteOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onGlobalKeyDown);
+    return () => window.removeEventListener('keydown', onGlobalKeyDown);
+  }, []);
 
   const navItems = NAV_ITEM_DEFS.map((item) => ({
     id: item.id,
@@ -280,6 +295,7 @@ export default function App() {
         : null,
   );
   const [actionError, setActionError] = useState<string | null>(null);
+  const webPushEnabledRef = useRef<boolean>(false);
   const wsSyncTimerRef = useRef<number | null>(null);
   const activeWsRef = useRef<WebSocket | null>(null);
   const fullRetryTimerRef = useRef<number | null>(null);
@@ -890,9 +906,43 @@ export default function App() {
     };
   }, [refreshAuthStatus]);
 
-  // Register unified PWA Sync Now handler
+  // Register unified PWA Sync Now handler & cross-panel sync events
   useEffect(() => {
-    return registerDataSyncHandler(fetchAllState);
+    const syncPushPref = async () => {
+      try {
+        const headers: Record<string, string> = {};
+        const tok = getAuthToken();
+        if (tok) headers.Authorization = `Bearer ${tok}`;
+        const res = await fetch('/api/notifications/config', { cache: 'no-store', headers });
+        if (res.ok) {
+          const data = (await res.json()) as { config?: { webPushEnabled?: boolean } };
+          if (typeof data?.config?.webPushEnabled === 'boolean') {
+            webPushEnabledRef.current = data.config.webPushEnabled;
+          }
+        }
+      } catch {
+        // non-fatal
+      }
+    };
+    void syncPushPref();
+
+    const onNotifUpdated = (ev: Event) => {
+      const custom = ev as CustomEvent<{ webPushEnabled?: boolean }>;
+      if (typeof custom.detail?.webPushEnabled === 'boolean') {
+        webPushEnabledRef.current = custom.detail.webPushEnabled;
+      }
+    };
+    const onForceRefreshAll = () => {
+      void fetchAllState({ forceAuthoritative: true });
+    };
+    window.addEventListener('omnisent:notif-config-updated', onNotifUpdated);
+    window.addEventListener('omnisent:force-refresh-all', onForceRefreshAll);
+    const unregisterSync = registerDataSyncHandler(fetchAllState);
+    return () => {
+      window.removeEventListener('omnisent:notif-config-updated', onNotifUpdated);
+      window.removeEventListener('omnisent:force-refresh-all', onForceRefreshAll);
+      unregisterSync();
+    };
   }, [registerDataSyncHandler, fetchAllState]);
 
   // Bootstrap initial state, WebSocket telemetry stream, serverless Direct OKX WS & PWA lifecycle resume sync
@@ -1162,6 +1212,14 @@ export default function App() {
             if (msg.type === 'AUTH_ACK') {
               return;
             }
+            if (msg.type === 'STATE_REVISION_SYNC') {
+              const incomingRev = typeof msg.stateRevision === 'number' ? msg.stateRevision : null;
+              const currentKnownRev = syncTrackerRef.current.lastKnownRevision ?? 0;
+              if (incomingRev !== null && incomingRev > currentKnownRev) {
+                scheduleFullRefresh(true);
+              }
+              return;
+            }
             if (msg.type === 'PRICE_TICK_UPDATE') {
               const incomingRev =
                 typeof msg.stateRevision === 'number' ? msg.stateRevision : null;
@@ -1256,6 +1314,38 @@ export default function App() {
                 const urgent = incoming.find((a) => a.severity === 'CRITICAL' || a.severity === 'HIGH') ?? incoming[0];
                 if (urgent) {
                   setActiveWhaleToast(urgent);
+                  if (
+                    (urgent.severity === 'CRITICAL' || urgent.severity === 'HIGH') &&
+                    webPushEnabledRef.current &&
+                    typeof Notification !== 'undefined' &&
+                    Notification.permission === 'granted'
+                  ) {
+                    const notifTitle = `OMNISENT Whale Alert · ${urgent.asset} (${urgent.venue ?? urgent.chain})`;
+                    const notifBody = urgent.headline || `${urgent.direction}: $${Math.round(urgent.amountUsd).toLocaleString('en-US')}`;
+                    if ('serviceWorker' in navigator) {
+                      navigator.serviceWorker.ready
+                        .then((reg) =>
+                          reg.showNotification(notifTitle, {
+                            body: notifBody,
+                            tag: urgent.id,
+                            icon: '/pwa-192x192.png',
+                          }),
+                        )
+                        .catch(() => {
+                          try {
+                            new Notification(notifTitle, { body: notifBody, tag: urgent.id });
+                          } catch {
+                            // ignore notification fallback errors
+                          }
+                        });
+                    } else {
+                      try {
+                        new Notification(notifTitle, { body: notifBody, tag: urgent.id });
+                      } catch {
+                        // ignore
+                      }
+                    }
+                  }
                 }
               }
               return;
@@ -2153,8 +2243,8 @@ export default function App() {
   return (
     <div className="min-h-screen bg-[#070B12] text-slate-100">
       {/* Top Bar Contract: [Brand] — [5 single-line nav links] — [1 Primary CTA] */}
-      <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-[#070B12]/95 pt-safe">
-        <div className="mx-auto flex h-12 max-w-[1440px] items-center justify-between gap-1.5 px-2.5 sm:h-14 sm:gap-4 sm:px-6 lg:gap-8">
+      <header className="sticky top-0 z-30 border-b border-slate-800/75 bg-[#070B12]/90 backdrop-blur-md pt-safe">
+        <div className="mx-auto flex h-12 max-w-[1440px] items-center justify-between gap-2 px-3 sm:h-14 sm:gap-4 sm:px-6 lg:gap-8">
           {/* Zone 1: Single text element wordmark */}
           <button
             type="button"
@@ -2243,42 +2333,95 @@ export default function App() {
       </header>
 
       {/* Main Layout: Desktop Left Sidebar + Content Viewport */}
-      <div className="mx-auto flex max-w-[1440px] gap-6 px-4 pt-5 pb-24 sm:px-6 lg:pb-10">
+      <div className="mx-auto flex max-w-[1440px] gap-6 px-3.5 pt-5 pb-24 sm:px-6 lg:pb-10">
         {/* Desktop Sidebar */}
         <aside
           aria-label={t('app.nav.sidebarAria')}
-          className="hidden w-52 shrink-0 flex-col gap-1 lg:flex"
+          className="hidden w-60 shrink-0 flex-col lg:flex"
         >
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const active = activeTab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setActiveTab(item.id)}
-                className={`flex min-h-[42px] items-center gap-3 rounded-lg px-3 py-2 text-left text-sm font-medium transition-colors ${
-                  active
-                    ? 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/30'
-                    : 'text-slate-400 hover:bg-slate-900 hover:text-slate-100 border border-transparent'
-                }`}
-              >
-                <Icon className="h-4 w-4 shrink-0" />
-                <span className="whitespace-nowrap">{item.label}</span>
-              </button>
-            );
-          })}
+          {/* Global Command Search Launcher (Cmd/Ctrl+K) */}
+          <button
+            type="button"
+            onClick={() => setCommandPaletteOpen(true)}
+            aria-label={t('app.sidebar.quickSearchAria')}
+            data-testid="sidebar-quick-search-btn"
+            className="mb-4 flex min-h-[38px] items-center justify-between gap-2 rounded-lg border border-slate-800/90 bg-[#0B111C] px-3 text-xs text-slate-400 transition-colors hover:border-cyan-500/40 hover:text-slate-200"
+          >
+            <span className="flex items-center gap-2 truncate">
+              <Search className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
+              <span className="truncate">{t('app.sidebar.quickSearchBtn')}</span>
+            </span>
+            <kbd className="rounded border border-slate-700/80 bg-[#070B12] px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+              ⌘K
+            </kbd>
+          </button>
 
-          {/* Compact System Summary & Language Selector in Sidebar */}
-          <div className="mt-4 rounded-xl border border-slate-800/80 bg-[#0E1522] p-3 text-xs">
-            <p className="text-slate-400">{t('app.sidebar.modeCurrent')}</p>
-            <p className="mt-1 font-mono font-semibold text-cyan-400">{tradingMode}</p>
-            <p className="mt-2 text-slate-400">{t('app.sidebar.marketFeed')}</p>
-            <p className={`mt-0.5 font-mono text-[11px] ${liveFeedActive ? 'text-emerald-400' : 'text-amber-400'}`}>
-              {liveFeedActive ? t('app.sidebar.feedLive') : t('app.sidebar.feedOffline')}
+          {/* Trading Workspace Links */}
+          <div className="space-y-1">
+            <p className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+              {t('app.sidebar.sectionTrading')}
             </p>
+            {navItems.slice(0, 5).map((item) => {
+              const Icon = item.icon;
+              const active = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveTab(item.id)}
+                  className={`flex min-h-[40px] w-full items-center gap-3 rounded-lg px-3 py-2 text-left text-sm font-medium transition-colors ${
+                    active
+                      ? 'bg-cyan-500/12 text-cyan-300 border border-cyan-500/30'
+                      : 'text-slate-400 hover:bg-slate-900/80 hover:text-slate-100 border border-transparent'
+                  }`}
+                >
+                  <Icon className="h-4 w-4 shrink-0" />
+                  <span className="whitespace-nowrap">{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
 
-            <div className="mt-3 border-t border-slate-800/80 pt-3">
+          {/* System & Governance Links */}
+          <div className="mt-4 space-y-1 border-t border-slate-800/70 pt-3">
+            <p className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+              {t('app.sidebar.sectionSystem')}
+            </p>
+            {navItems.slice(5).map((item) => {
+              const Icon = item.icon;
+              const active = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveTab(item.id)}
+                  className={`flex min-h-[40px] w-full items-center gap-3 rounded-lg px-3 py-2 text-left text-sm font-medium transition-colors ${
+                    active
+                      ? 'bg-cyan-500/12 text-cyan-300 border border-cyan-500/30'
+                      : 'text-slate-400 hover:bg-slate-900/80 hover:text-slate-100 border border-transparent'
+                  }`}
+                >
+                  <Icon className="h-4 w-4 shrink-0" />
+                  <span className="whitespace-nowrap">{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Unified System Summary, Language, Session & PWA Rail */}
+          <div className="mt-4 rounded-xl border border-slate-800/75 bg-[#0B111C] p-3.5 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] text-slate-400">{t('app.sidebar.modeCurrent')}</span>
+              <span className="font-mono text-[11px] font-semibold text-cyan-400">{tradingMode}</span>
+            </div>
+            <div className="mt-2 flex items-center justify-between gap-2">
+              <span className="text-[11px] text-slate-400">{t('app.sidebar.marketFeed')}</span>
+              <span className={`font-mono text-[11px] font-medium ${liveFeedActive ? 'text-emerald-400' : 'text-amber-400'}`}>
+                {liveFeedActive ? t('app.sidebar.feedLive') : t('app.sidebar.feedOffline')}
+              </span>
+            </div>
+
+            <div className="mt-3 border-t border-slate-800/75 pt-3">
               <div className="mb-1.5 flex items-center gap-1.5 text-[11px] text-slate-400">
                 <Globe className="h-3.5 w-3.5 text-cyan-400 shrink-0" />
                 <span>{t('app.sidebar.languageLabel')}</span>
@@ -2318,7 +2461,7 @@ export default function App() {
               </div>
             </div>
 
-            <div className="mt-3 border-t border-slate-800/80 pt-3">
+            <div className="mt-3 border-t border-slate-800/75 pt-3">
               <p className="text-[11px] text-slate-400">{t('app.sidebar.authLabel')}</p>
               <p
                 className={`mt-0.5 font-mono text-[11px] ${
@@ -2337,13 +2480,13 @@ export default function App() {
                     ? t('app.sidebar.authRequired')
                     : t('app.sidebar.authPublicDev')}
               </p>
-              <div className="mt-1.5 flex gap-1.5">
+              <div className="mt-2 flex gap-1.5">
                 {authSession.token ? (
                   <button
                     type="button"
                     onClick={handleAuthLogout}
                     data-testid="auth-logout-btn"
-                    className="flex min-h-[30px] flex-1 items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-[#070B12] px-2 text-[11px] font-medium text-slate-300 hover:border-slate-500"
+                    className="flex min-h-[32px] flex-1 items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-[#070B12] px-2 text-[11px] font-medium text-slate-300 hover:border-slate-500"
                   >
                     <LogOut className="h-3 w-3" />
                     <span>{t('app.sidebar.authBtnLogout')}</span>
@@ -2356,7 +2499,7 @@ export default function App() {
                       setAuthModalOpen(true);
                     }}
                     data-testid="auth-open-btn"
-                    className="flex min-h-[30px] flex-1 items-center justify-center gap-1.5 rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-2 text-[11px] font-medium text-cyan-300 hover:bg-cyan-500/20"
+                    className="flex min-h-[32px] flex-1 items-center justify-center gap-1.5 rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-2 text-[11px] font-medium text-cyan-300 hover:bg-cyan-500/20"
                   >
                     <KeyRound className="h-3 w-3" />
                     <span>{t('app.sidebar.authBtnLogin')}</span>
@@ -2364,9 +2507,9 @@ export default function App() {
                 )}
               </div>
             </div>
-          </div>
 
-          <PWAInstallControl variant="sidebar" />
+            <PWAInstallControl variant="sidebar" />
+          </div>
         </aside>
 
         {/* Active Main Content */}
@@ -2672,6 +2815,20 @@ export default function App() {
               </button>
             </div>
             <div className="space-y-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  setCommandPaletteOpen(true);
+                }}
+                className="flex min-h-[44px] w-full items-center justify-between gap-3 rounded-xl border border-cyan-500/30 bg-[#070B12] px-4 text-sm font-medium text-cyan-300"
+              >
+                <span className="flex items-center gap-3">
+                  <Search className="h-4 w-4 text-cyan-400" />
+                  <span>{t('app.sidebar.quickSearchBtn')}</span>
+                </span>
+                <kbd className="font-mono text-[10px] text-slate-400">⌘K</kbd>
+              </button>
               {navItems.slice(4).map((item) => {
                 const Icon = item.icon;
                 return (
@@ -2916,6 +3073,32 @@ export default function App() {
         </div>
       )}
 
+      <CommandPalette
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        views={navItems}
+        activeView={activeTab}
+        tickers={tickers}
+        selectedTicker={selectedTicker}
+        onSelectView={(id) => setActiveTab(id as NavTab)}
+        onSelectMarket={(symbol, marketType, exchange) => {
+          handleSelectSymbol(symbol, marketType, exchange);
+          setActiveTab('scanner');
+        }}
+        onSmartScan={() => void handleSmartRun('SMART_SCAN_BEST')}
+        onRunPipeline={() => {
+          if (selectedTicker) {
+            void handleRunPipeline(
+              selectedTicker.symbol,
+              selectedTicker.marketType,
+              selectedTicker.exchange,
+            );
+          }
+        }}
+        onToggleLocale={() => setLocale(locale === 'vi' ? 'en' : 'vi')}
+        onResetSession={() => void handleResetSession()}
+        onOpenEmergency={() => setEmergencyConfirmOpen(true)}
+      />
       <PWAInstallModal />
       <OfflineIndicator />
     </div>

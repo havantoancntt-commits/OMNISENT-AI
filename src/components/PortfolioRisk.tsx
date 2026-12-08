@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Award, GitBranch, OctagonAlert, RefreshCw, Save, ShieldCheck } from 'lucide-react';
+import { Activity, Award, GitBranch, OctagonAlert, RefreshCw, Save, ShieldCheck } from 'lucide-react';
 import type {
   AutoExecutionConfig,
   AutoExecutionEngineStatus,
   Candle,
   ClosePositionResponse,
+  LiveCalibrationProfile,
   MarketType,
   OrderRecord,
   PnlHistoryPoint,
@@ -76,6 +77,7 @@ export const PortfolioRisk: React.FC<PortfolioRiskProps> = ({
   );
   const [workerComputing, setWorkerComputing] = useState(false);
   const [trackRecord, setTrackRecord] = useState<VerifiedTrackRecordResponse | null>(null);
+  const [liveCalibrationFallback, setLiveCalibrationFallback] = useState<LiveCalibrationProfile | null>(null);
   const [trackLoading, setTrackLoading] = useState(false);
   const [trackError, setTrackError] = useState<string | null>(null);
   const candlesCacheRef = useRef<Record<string, Candle[]>>({});
@@ -95,6 +97,15 @@ export const PortfolioRisk: React.FC<PortfolioRiskProps> = ({
       }
       const data = (await res.json()) as VerifiedTrackRecordResponse;
       setTrackRecord(data);
+      if (data.liveCalibration) {
+        setLiveCalibrationFallback(data.liveCalibration);
+      } else {
+        const calRes = await apiFetch('/api/analytics/calibration');
+        if (calRes.ok) {
+          const calJson = (await calRes.json()) as { calibration?: LiveCalibrationProfile };
+          if (calJson.calibration) setLiveCalibrationFallback(calJson.calibration);
+        }
+      }
     } catch {
       setTrackError(t('track.loadError'));
     } finally {
@@ -185,6 +196,7 @@ export const PortfolioRisk: React.FC<PortfolioRiskProps> = ({
   ]);
 
   const activeTailRisk = workerTailRisk ?? correlationGuard?.tailRisk ?? null;
+  const liveCalibration = trackRecord?.liveCalibration ?? liveCalibrationFallback;
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -522,6 +534,196 @@ export const PortfolioRisk: React.FC<PortfolioRiskProps> = ({
           </div>
         )}
       </section>
+
+      {/* Live Trading Journal & Self-Calibrating Bayesian Edge Matrix */}
+      {liveCalibration && (
+        <section
+          data-testid="live-calibration-panel"
+          className="rounded-xl border border-slate-800/90 bg-[#0E1522] p-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-3">
+            <div className="flex items-center gap-2">
+              <Activity className="h-4 w-4 shrink-0 text-emerald-400" />
+              <div>
+                <h2 className="font-display text-base font-semibold text-slate-100">
+                  {t('port.calib.title')}
+                </h2>
+                <p className="text-xs text-slate-400">{t('port.calib.subtitle')}</p>
+              </div>
+            </div>
+            <span
+              className={`font-mono text-[11px] font-semibold ${
+                liveCalibration.status === 'CONVERGED'
+                  ? 'text-emerald-400'
+                  : liveCalibration.status === 'CALIBRATING'
+                    ? 'text-cyan-300'
+                    : 'text-amber-300'
+              }`}
+            >
+              {t(`port.calib.status.${liveCalibration.status}`)} · {liveCalibration.sampleTradesCount} trades
+            </span>
+          </div>
+
+          <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4 font-mono tabular-nums">
+            <div className="rounded-lg border border-slate-800 bg-[#070B12] px-3 py-2.5">
+              <p className="font-sans text-[11px] text-slate-400">{t('port.calib.winRate')}</p>
+              <p className="mt-1 text-base font-semibold text-cyan-300">
+                {liveCalibration.overallBayesianWinRatePct.toFixed(1)}%
+              </p>
+            </div>
+            <div className="rounded-lg border border-slate-800 bg-[#070B12] px-3 py-2.5">
+              <p className="font-sans text-[11px] text-slate-400">{t('port.calib.riskMult')}</p>
+              <p
+                className={`mt-1 text-base font-semibold ${
+                  liveCalibration.adaptiveRiskMultiplier >= 1
+                    ? 'text-emerald-400'
+                    : liveCalibration.adaptiveRiskMultiplier < 0.85
+                      ? 'text-amber-300'
+                      : 'text-slate-100'
+                }`}
+              >
+                {liveCalibration.adaptiveRiskMultiplier.toFixed(2)}x
+              </p>
+            </div>
+            <div className="rounded-lg border border-slate-800 bg-[#070B12] px-3 py-2.5">
+              <p className="font-sans text-[11px] text-slate-400">{t('port.calib.confOffset')}</p>
+              <p
+                className={`mt-1 text-base font-semibold ${
+                  liveCalibration.confidenceOffset > 0
+                    ? 'text-emerald-400'
+                    : liveCalibration.confidenceOffset < 0
+                      ? 'text-rose-400'
+                      : 'text-slate-200'
+                }`}
+              >
+                {liveCalibration.confidenceOffset >= 0 ? '+' : ''}
+                {liveCalibration.confidenceOffset} pts
+              </p>
+            </div>
+            <div className="rounded-lg border border-slate-800 bg-[#070B12] px-3 py-2.5">
+              <p className="font-sans text-[11px] text-slate-400">{t('port.calib.blockedSessions')}</p>
+              <p
+                className={`mt-1 font-sans text-xs font-semibold ${
+                  liveCalibration.blockedUtcSessions.length > 0 ? 'text-rose-400' : 'text-emerald-400'
+                }`}
+              >
+                {liveCalibration.blockedUtcSessions.length > 0
+                  ? liveCalibration.blockedUtcSessions.join(', ')
+                  : t('port.calib.noneBlocked')}
+              </p>
+            </div>
+          </div>
+
+          <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-2">
+            <div className="rounded-lg border border-slate-800 bg-[#070B12] p-3 overflow-x-auto">
+              <p className="mb-2 text-xs font-semibold text-slate-200">
+                {t('port.calib.sessionsTitle', { session: liveCalibration.currentSessionUtc })}
+              </p>
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b border-slate-800 text-slate-400">
+                    <th className="py-1.5 pr-2 font-medium">{t('port.calib.thBucket')}</th>
+                    <th className="py-1.5 pr-2 text-right font-medium">{t('port.calib.thTrades')}</th>
+                    <th className="py-1.5 pr-2 text-right font-medium">{t('port.calib.thBayesWin')}</th>
+                    <th className="py-1.5 pr-2 text-right font-medium">{t('port.calib.thAvgR')}</th>
+                    <th className="py-1.5 text-right font-medium">{t('port.calib.thVerdict')}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60 font-mono tabular-nums">
+                  {liveCalibration.sessions.map((b) => (
+                    <tr
+                      key={b.key}
+                      className={b.key === liveCalibration.currentSessionUtc ? 'bg-cyan-500/8' : ''}
+                    >
+                      <td className="py-1.5 pr-2 font-sans text-slate-200">{b.label}</td>
+                      <td className="py-1.5 pr-2 text-right text-slate-300">{b.tradesCount}</td>
+                      <td className="py-1.5 pr-2 text-right text-cyan-300">
+                        {b.bayesianWinRatePct.toFixed(1)}%
+                      </td>
+                      <td className="py-1.5 pr-2 text-right text-slate-200">
+                        {b.avgRMultiple >= 0 ? '+' : ''}
+                        {b.avgRMultiple.toFixed(2)}R
+                      </td>
+                      <td
+                        className={`py-1.5 text-right font-sans text-[11px] font-semibold ${
+                          b.edgeVerdict === 'STRONG_EDGE'
+                            ? 'text-emerald-400'
+                            : b.edgeVerdict === 'NEGATIVE_DRAG'
+                              ? 'text-rose-400'
+                              : 'text-slate-400'
+                        }`}
+                      >
+                        {t(`port.calib.verdict.${b.edgeVerdict}`)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="rounded-lg border border-slate-800 bg-[#070B12] p-3 overflow-x-auto">
+              <p className="mb-2 text-xs font-semibold text-slate-200">
+                {t('port.calib.directionTitle')}
+              </p>
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b border-slate-800 text-slate-400">
+                    <th className="py-1.5 pr-2 font-medium">{t('port.calib.thBucket')}</th>
+                    <th className="py-1.5 pr-2 text-right font-medium">{t('port.calib.thTrades')}</th>
+                    <th className="py-1.5 pr-2 text-right font-medium">{t('port.calib.thBayesWin')}</th>
+                    <th className="py-1.5 pr-2 text-right font-medium">{t('port.calib.thNetPnl')}</th>
+                    <th className="py-1.5 text-right font-medium">{t('port.calib.thVerdict')}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60 font-mono tabular-nums">
+                  {[...liveCalibration.directions, ...liveCalibration.topSymbols.slice(0, 4)].map((b) => (
+                    <tr key={`${b.key}-${b.label}`}>
+                      <td className="py-1.5 pr-2 font-sans font-medium text-slate-200">{b.label}</td>
+                      <td className="py-1.5 pr-2 text-right text-slate-300">{b.tradesCount}</td>
+                      <td className="py-1.5 pr-2 text-right text-cyan-300">
+                        {b.bayesianWinRatePct.toFixed(1)}%
+                      </td>
+                      <td
+                        className={`py-1.5 pr-2 text-right ${
+                          b.netPnlUsd >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                        }`}
+                      >
+                        {formatSignedUsd(b.netPnlUsd)}
+                      </td>
+                      <td
+                        className={`py-1.5 text-right font-sans text-[11px] font-semibold ${
+                          b.edgeVerdict === 'STRONG_EDGE'
+                            ? 'text-emerald-400'
+                            : b.edgeVerdict === 'NEGATIVE_DRAG'
+                              ? 'text-rose-400'
+                              : 'text-slate-400'
+                        }`}
+                      >
+                        {t(`port.calib.verdict.${b.edgeVerdict}`)}
+                      </td>
+                    </tr>
+                  ))}
+                  {liveCalibration.topSymbols.length === 0 && (
+                    <tr>
+                      <td colSpan={5} className="pt-2 font-sans text-[11px] text-slate-500">
+                        {t('port.calib.emptySymbols')}
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {liveCalibration.calibrationNotes.length > 0 && (
+            <ul className="mt-3 space-y-1 text-[11px] text-slate-400">
+              {liveCalibration.calibrationNotes.map((note, idx) => (
+                <li key={idx}>• {note}</li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
 
       {/* Cross-Asset Pearson Correlation Matrix & Concentration Guard */}
       <section className="rounded-xl border border-slate-800/90 bg-[#0E1522] p-4">

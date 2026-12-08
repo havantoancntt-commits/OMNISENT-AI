@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Maximize2, Minimize2, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react';
 import {
+  computeCandleVwapBands,
   computeCandleVwapSeries,
   computeChartPriceDomain,
   computeEmaSeries,
@@ -55,6 +56,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
 
   const [showEma, setShowEma] = useState<boolean>(true);
   const [showVwap, setShowVwap] = useState<boolean>(true);
+  const [showVwapBand, setShowVwapBand] = useState<boolean>(false);
   const [showBollinger, setShowBollinger] = useState<boolean>(false);
   const [showRsi, setShowRsi] = useState<boolean>(true);
   const [showVolume, setShowVolume] = useState<boolean>(true);
@@ -105,6 +107,8 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     visibleEma9,
     visibleEma21,
     visibleVwap,
+    visibleVwapBandUpper,
+    visibleVwapBandLower,
     visibleBbUpper,
     visibleBbLower,
     visibleRsi,
@@ -114,6 +118,8 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         visibleEma9: [],
         visibleEma21: [],
         visibleVwap: [],
+        visibleVwapBandUpper: [],
+        visibleVwapBandLower: [],
         visibleBbUpper: [],
         visibleBbLower: [],
         visibleRsi: [],
@@ -122,13 +128,15 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     const closes = candles.map((c) => c.close);
     const e9 = computeEmaSeries(closes, 9);
     const e21 = computeEmaSeries(closes, 21);
-    const vw = computeCandleVwapSeries(candles);
+    const vwBands = computeCandleVwapBands(candles, 20, 1.5);
     const bb = computeBollingerSeries(closes, 20, 2);
     const rsi = computeRsiSeries(closes, 14);
     return {
       visibleEma9: e9.slice(startIndex, endIndex),
       visibleEma21: e21.slice(startIndex, endIndex),
-      visibleVwap: vw.slice(startIndex, endIndex),
+      visibleVwap: vwBands.vwap.slice(startIndex, endIndex),
+      visibleVwapBandUpper: vwBands.upper.slice(startIndex, endIndex),
+      visibleVwapBandLower: vwBands.lower.slice(startIndex, endIndex),
       visibleBbUpper: bb.upper.slice(startIndex, endIndex),
       visibleBbLower: bb.lower.slice(startIndex, endIndex),
       visibleRsi: rsi.slice(startIndex, endIndex),
@@ -565,6 +573,19 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
             </button>
             <button
               type="button"
+              data-testid="toggle-vwap-band"
+              onClick={() => setShowVwapBand((v) => !v)}
+              aria-pressed={showVwapBand}
+              className={`min-h-[28px] rounded-md px-2 py-0.5 text-[11px] font-mono whitespace-nowrap transition-colors ${
+                showVwapBand
+                  ? 'bg-fuchsia-500/20 text-fuchsia-300 border border-fuchsia-500/40'
+                  : 'bg-slate-900/80 text-slate-400 border border-slate-800 hover:text-slate-200'
+              }`}
+            >
+              {t('scanner.chart.toggleVwapBand')}
+            </button>
+            <button
+              type="button"
               onClick={() => setShowBollinger((v) => !v)}
               aria-pressed={showBollinger}
               className={`min-h-[28px] rounded-md px-2 py-0.5 text-[11px] font-mono whitespace-nowrap transition-colors ${
@@ -902,6 +923,47 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
           </g>
         )}
 
+        {/* Institutional VWAP +/- 1.5 sigma Value Area Band */}
+        {showVwapBand && visibleVwapBandUpper.length > 1 && visibleVwapBandLower.length > 1 && (() => {
+          const upperPts = visibleVwapBandUpper.map((val, i) => {
+            const x = plotLeft + i * stepX + stepX / 2;
+            const y = Math.max(padTop, Math.min(priceBottomY, toY(val)));
+            return `${x.toFixed(1)},${y.toFixed(1)}`;
+          });
+          const lowerPts = visibleVwapBandLower
+            .map((val, i) => {
+              const x = plotLeft + i * stepX + stepX / 2;
+              const y = Math.max(padTop, Math.min(priceBottomY, toY(val)));
+              return `${x.toFixed(1)},${y.toFixed(1)}`;
+            })
+            .reverse();
+          return (
+            <g data-testid="vwap-band-overlay">
+              <polygon
+                points={[...upperPts, ...lowerPts].join(' ')}
+                fill="#c084fc"
+                opacity="0.08"
+              />
+              <polyline
+                fill="none"
+                stroke="#e879f9"
+                strokeWidth="1"
+                strokeDasharray="2 3"
+                opacity="0.65"
+                points={buildPolyline(visibleVwapBandUpper)}
+              />
+              <polyline
+                fill="none"
+                stroke="#e879f9"
+                strokeWidth="1"
+                strokeDasharray="2 3"
+                opacity="0.65"
+                points={buildPolyline(visibleVwapBandLower)}
+              />
+            </g>
+          );
+        })()}
+
         {/* VWAP & EMA 9 / EMA 21 Curves */}
         {showVwap && visibleVwap.length > 1 && (
           <polyline
@@ -1134,13 +1196,20 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
                 y2={ly}
                 stroke={accent}
                 strokeWidth="1.15"
-                strokeDasharray="2 2"
+                strokeDasharray="4 4"
+                className="animate-flow-dash"
                 opacity="0.95"
               />
               {clampedPan === 0 && (
                 <>
-                  <circle cx={lastX} cy={ly} r="6" fill={accent} opacity="0.22" />
-                  <circle cx={lastX} cy={ly} r="2.7" fill={accent} stroke="#080D16" strokeWidth="1" />
+                  <circle
+                    cx={lastX}
+                    cy={ly}
+                    r="5.5"
+                    fill={accent}
+                    className="animate-live-ping"
+                  />
+                  <circle cx={lastX} cy={ly} r="2.8" fill={accent} stroke="#080D16" strokeWidth="1" />
                 </>
               )}
             </g>

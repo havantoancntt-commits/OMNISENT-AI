@@ -56,16 +56,41 @@ function sanitizeDbError(err: unknown): string {
 }
 
 function getConfiguredPostgresUrl(): string {
-  const dbUrl = process.env.DATABASE_URL?.trim() ?? '';
+  const dbUrl = (process.env.DATABASE_URL || process.env.POSTGRES_URL || '').trim();
   if (dbUrl.startsWith('postgres://') || dbUrl.startsWith('postgresql://')) {
     return dbUrl;
   }
   return '';
 }
 
+function getConfiguredPgDiscreteConfig(): {
+  host: string;
+  port: number;
+  user: string;
+  password: string;
+  database: string;
+  sslEnabled: boolean;
+} | null {
+  const host = process.env.PGHOST?.trim() ?? '';
+  const user = process.env.PGUSER?.trim() ?? '';
+  const database = process.env.PGDATABASE?.trim() ?? '';
+  const password = process.env.PGPASSWORD ?? '';
+  if (!host || !user || !database) return null;
+  const portRaw = Number(process.env.PGPORT || 5432);
+  const port = Number.isFinite(portRaw) && portRaw > 0 ? portRaw : 5432;
+  const sslEnabled =
+    !/^(localhost|127\.0\.0\.1)$/i.test(host) && process.env.PGSSLMODE !== 'disable';
+  return { host, port, user, password, database, sslEnabled };
+}
+
+export function isPostgresConfigured(): boolean {
+  return Boolean(getConfiguredPostgresUrl() || getConfiguredPgDiscreteConfig());
+}
+
 export function getPostgresPool(): Pool | null {
   const url = getConfiguredPostgresUrl();
-  if (!url) {
+  const discrete = url ? null : getConfiguredPgDiscreteConfig();
+  if (!url && !discrete) {
     if (cachedPool) {
       void cachedPool.end().catch(() => {});
       cachedPool = null;
@@ -74,7 +99,10 @@ export function getPostgresPool(): Pool | null {
     return null;
   }
 
-  const sig = crypto.createHash('sha256').update(url).digest('hex');
+  const sigMaterial = url
+    ? url
+    : `${discrete!.host}:${discrete!.port}/${discrete!.database}:${discrete!.user}`;
+  const sig = crypto.createHash('sha256').update(sigMaterial).digest('hex');
   if (cachedPool && cachedUrlSignature === sig) {
     return cachedPool;
   }
@@ -83,17 +111,33 @@ export function getPostgresPool(): Pool | null {
     void cachedPool.end().catch(() => {});
   }
 
-  const useSsl =
-    !/localhost|127\.0\.0\.1/i.test(url) && !/sslmode=disable/i.test(url);
+  if (url) {
+    const useSsl =
+      !/localhost|127\.0\.0\.1/i.test(url) && !/sslmode=disable/i.test(url);
+    cachedPool = new Pool({
+      connectionString: url,
+      max: Number(process.env.PG_POOL_MAX || 12),
+      idleTimeoutMillis: 30_000,
+      connectionTimeoutMillis: 4_000,
+      ssl: useSsl ? { rejectUnauthorized: process.env.PG_SSL_REJECT_UNAUTHORIZED !== '0' } : undefined,
+    });
+  } else if (discrete) {
+    cachedPool = new Pool({
+      host: discrete.host,
+      port: discrete.port,
+      user: discrete.user,
+      password: discrete.password,
+      database: discrete.database,
+      max: Number(process.env.PG_POOL_MAX || 12),
+      idleTimeoutMillis: 30_000,
+      connectionTimeoutMillis: 4_000,
+      ssl: discrete.sslEnabled
+        ? { rejectUnauthorized: process.env.PG_SSL_REJECT_UNAUTHORIZED !== '0' }
+        : undefined,
+    });
+  }
 
-  cachedPool = new Pool({
-    connectionString: url,
-    max: Number(process.env.PG_POOL_MAX || 12),
-    idleTimeoutMillis: 30_000,
-    connectionTimeoutMillis: 4_000,
-    ssl: useSsl ? { rejectUnauthorized: process.env.PG_SSL_REJECT_UNAUTHORIZED !== '0' } : undefined,
-  });
-  cachedPool.on('error', (err) => {
+  cachedPool!.on('error', (err) => {
     lastProbe = {
       ...lastProbe,
       connected: false,
@@ -378,8 +422,7 @@ export async function releaseDistributedLock(lockKey: string, ownerId: string): 
 }
 
 export function resolveStorageBackendStatus(): StorageBackendStatus {
-  const dbUrl = getConfiguredPostgresUrl();
-  const databaseUrlConfigured = Boolean(dbUrl);
+  const databaseUrlConfigured = isPostgresConfigured();
   const pool = getPostgresPool();
   const { redisConfigured, redisMode } = resolveRedisMode();
 

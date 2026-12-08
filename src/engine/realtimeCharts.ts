@@ -381,3 +381,27 @@ export function computeAgentCouncilChartStats(
     vetoCount,
   };
 }
+
+/**
+ * Deterministic cubic ease-out curve (clamped 0..1) for smooth telemetry roll-ups.
+ */
+export function easeOutCubicProgress(progress: number): number {
+  const t = Number.isFinite(progress) ? Math.max(0, Math.min(1, progress)) : 1;
+  return 1 - Math.pow(1 - t, 3);
+}
+
+/**
+ * Computes smoothly interpolated numeric readout + live tick direction without NaN propagation.
+ */
+export function interpolateNumericStep(
+  from: number,
+  to: number,
+  progress: number,
+): number {
+  if (!Number.isFinite(to)) return Number.isFinite(from) ? from : 0;
+  if (!Number.isFinite(from) || progress >= 1) return to;
+  if (progress <= 0) return from;
+  const eased = easeOutCubicProgress(progress);
+  return from + (to - from) * eased;
+}
+

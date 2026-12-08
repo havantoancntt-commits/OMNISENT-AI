@@ -1,53 +1,45 @@
-# Test, Load Benchmark & Browser Verification Report — OMNISENT-AI
+# Test, Build & Verification Report — OMNISENT-AI
 
-## 1. Automated Test Suites (`101 / 101 PASSED, 0 FAILED`)
+## 1. Automated Unit & Integration Test Suites (`126 / 126 PASSED, 0 FAILED`)
 
-| Suite | Command | Passed | Failed | Scope Covered |
+Verified directly against the final code on disk:
+
+| Suite | Command | Passed | Failed | Verified Coverage |
 |---|---|---|---|---|
-| **Quant, Risk, Backtester, Sync & Indicators** | `npx --yes tsx --test src/engine/engine.test.ts` | **76** | 0 | Indicators (`NaN`/Infinity guard, Wilder ADX, VWAP), `validateCandleSeriesIntegrity` missing-candle/divergence gates, Risk Engine stale/SL/TP/leverage gates, causal Backtester, Kalman/GK/VPIN/CUSUM, Conformal calibration, Lead-Lag radar, Vector memory, 3D dialogue & bubble layout solver, PWA offline-to-online reconciliation, `apiClient` zero-URL-token & JSON `AUTH` builder |
-| **Execution, Feed Guard, Ledger Integrity & PG Repo** | `npx --yes tsx --test server/audit.test.ts` | **9** | 0 | Atomic SQLite `closePositionAtomically` double-close race lock, `ledgerEpoch` rotation, rejected-order idempotency isolation, execution reconciliation parity, MARKET drift guard (`409`), `marketFeed.applyLiveQuoteTick` duplicate & stale-clock rejection, SHA-256 `audit_logs` hash-chain tamper detection, `pgRepository` parameterized transactions & hydration, `/api/analytics/verified-track-record`, `/api/audit-logs/verify`, and `/api/admin/db/*` RBAC |
-| **Security, RBAC, WS Auth & Storage Adapter** | `npx --yes tsx --test server/security.test.ts` | **16** | 0 | Secret redaction, production fail-closed startup checks, 5-role RBAC matrix, `scrypt` `/api/auth/claim\|login\|logout`, brute-force `429` lockout & `CRITICAL` audit event, passphrase rotation & global `revoke-all`, SSRF grounding URL checks, CORS preflight & `X-Forwarded-Host`, Emergency-Stop governance, SQLite corruption/WAL recovery, AI vector RAG RBAC & WIN/LOSS labeling, live WS `/ws` URL-token `401` rejection & first-frame `{ type: 'AUTH', token }` upgrade, `/ws/live-voice` `1008` fail-closed closure, SQLite `audit_logs` immutability triggers, `CRON_SECRET` `/api/auto-trade/cron` guard, and unreachable PostgreSQL negative probe |
+| **Quant, Risk, Backtester, Cloud Rules & Client Sync** | `npx --yes tsx --test src/engine/engine.test.ts` | **94** | 0 | NaN/Infinity indicator guards, Wilder ADX, VWAP, `validateCandleSeriesIntegrity`, Risk Engine stale/SL/TP/leverage gates, causal Backtester, Kalman/GK/VPIN/CUSUM, Conformal calibration, Lead-Lag radar, Vector memory, 3D layout, offline-to-online sync, `apiClient` zero-URL-token & JSON `AUTH`, pure whale/cloud helpers |
+| **Always-On Cloud Engine, Web Push Crypto, DB v4 & HTTP Routes** | `npx --yes tsx --test server/cloudEngine.test.ts` | **4** | 0 | Pure `cloudTaskEngine` dedupe keys, due-task sorting, exponential backoff + `DEAD_LETTER`, free-tier quota pressure, Web Push SSRF validator; RFC 8291/8292 `aes128gcm` encryption & P-256 ES256 VAPID signing; SQLite v4 task seeding, queue idempotency, stale lock recovery, push auto-disable (`>= 3` errors), TTL pruning, `user_settings`; live HTTP `/api/health`, `/api/cloud/status`, `/api/cloud/cron` (`401`/`200`), `/api/notifications/push/*`, `/api/settings/user`, `computeWhaleBullRatioPct`, `vi`/`en` i18n parity |
+| **Security, RBAC, Auth Lockout, WS Auth & Storage Adapter** | `npx --yes tsx --test server/security.test.ts` | **18** | 0 | Secret redaction, strict production fail-closed checks, 5-role RBAC matrix, `scrypt` claim/login/logout, brute-force `429` lockout & audit alert, passphrase rotation & global `revoke-all`, SSRF grounding URL blocks, CORS & `X-Forwarded-Host`, Emergency-Stop unlock governance, SQLite corruption/WAL recovery, AI RAG labeling, `/ws` URL-token `401` rejection & first-frame `{ type: 'AUTH' }`, `/ws/live-voice` fail-closed `1008`, SQLite `audit_logs` immutability triggers, `CRON_SECRET` guard, unreachable Postgres probe |
+| **Execution, Feed Guard, Ledger Integrity & PG Repo** | `npx --yes tsx --test server/audit.test.ts` | **10** | 0 | Atomic `closePositionAtomically` double-close race protection, `ledgerEpoch` scoping, idempotency replay isolation, execution parity, MARKET drift `409` guard, `applyLiveQuoteTick` duplicate/stale-clock rejection, SHA-256 `audit_logs` tamper verification, `pgRepository` SQL transactions & hydration, `/api/analytics/verified-track-record`, `/api/audit-logs/verify`, `/api/admin/db/*` RBAC |
 
 ---
 
-## 2. Static Typecheck, Production Build & Dependency Audit
+## 2. Static Typecheck & Production Build (`injectManifest` SW)
 
-- **`npm run lint` (`tsc --noEmit`)**: Passed with **0 errors**.
-- **`npm run build` (`vite build`)**: Passed cleanly (Vite v8 production bundle + Workbox `sw.js`, zero `__dirname` warnings).
-- **`npm audit --omit=dev --json`**: **0 production vulnerabilities** (226 prod dependencies).
-- **`npm audit --json`**: 6 dev-only build toolchain advisories (`cross-spawn`, `esbuild`, `vite-plugin-pwa`, `workbox-build`, `glob`, `minimatch`).
-
----
-
-## 3. Measured Cold-Load Optimization Results (Headless Chromium `playwright-cli`, `http://localhost:3000`, `1440x900`)
-
-| Metric | Baseline (Before Repair) | Post-Repair Measured | Improvement |
-|---|---|---|---|
-| **First Contentful Paint (FCP)** | `1,776 ms` | **`880 ms`** | **-50.5%** |
-| **First Paint (FP)** | `664 ms` | **`492 ms`** | **-25.9%** |
-| **Page Load Event (`loadEventEndMs`)** | `662 ms` | **`489 ms`** | **-26.1%** |
-| **Initial Network Requests** | `54` | **`42`** | **-22.2%** |
-| **Initial Dev Transfer Size** | `15,577 KB (15.58 MB)` | **`7,037 KB (7.04 MB)`** | **-54.8%** |
-| **Three.js Loaded Before FCP?** | Yes (`three.module.js` 6.0 MB) | **No (`null` at 2.2s; idle-loaded at `3,903 ms`)** | Deferred cleanly off critical path |
-| **Console Errors / Overflow** | `0` | **`0` errors (`1440x900` & `390x844` overflowX = `0`)** | Verified |
+- **`npm run lint` (`tsc --noEmit`)**: **PASSED (0 errors)** across frontend (`src/`), backend (`server/`), Service Worker (`src/sw.ts`), and Cloudflare Worker (`cloudflare/worker.ts`).
+- **`npm run build` (`vite build`)**: **PASSED** — compiles React SPA + lazy Three.js chunks + Workbox `injectManifest` Service Worker (`dist/sw.mjs`, precache manifest injected cleanly).
+- **`npm audit --omit=dev --json`**: **0 production vulnerabilities** (established prior to final doc update; no new production runtime npm dependencies were added).
 
 ---
 
-## 4. Measured Local Single-Node Concurrency Benchmark (`127.0.0.1:3000`)
+## 3. Live Headless Chromium & Mobile Android Viewport Verification (`playwright-cli`)
 
-Executed directly via Node HTTP concurrency driver against the live restarted server (`SQLITE_WAL`, `scheduler.state = "WORKER_HEALTHY"`):
-
-| Endpoint | Concurrency | Total Reqs | Success (200) | Rate Limit (429) / Errors | Throughput | p50 | p95 | p99 |
-|---|---|---|---|---|---|---|---|---|
-| `GET /api/health` | `100` | `300` | `300` | `0 / 0` | **547.3 req/s** | `88.59 ms` | `495.34 ms` | `507.40 ms` |
-| `GET /api/market/tickers` | `50` | `200` | `200` | `0 / 0` | **1,000.4 req/s** | `48.56 ms` | `74.70 ms` | `80.46 ms` |
-| `GET /api/sync/bootstrap` | `50` | `200` | `200` | `0 / 0` | **599.6 req/s** | `75.28 ms` | `106.31 ms` | `157.43 ms` |
-
-- Server RSS before -> after 700 concurrent requests: `874 MB -> 895 MB` (includes in-process Vite dev middleware).
+Executed against restarted `http://localhost:3000` after the final UI edits:
+- **Desktop (`1440x900`) — Compact Whale Panel**:
+  - Verified `WhaleTransferPanel` renders in default collapsed Executive Summary Strip (`aria-expanded="false"`, toggleable via `whale-tx-expand-btn`), 4 KPI cards align cleanly, and 4th Net Buy/Sell Pressure card (`Áp Lực Mua/Xả Ròng`) stacks USD value and uppercase status label vertically with zero awkward truncation.
+  - Console errors: **`0` Errors, `0` Warnings**.
+- **Mobile Android (`390x844`) — Always-On Cloud Engine & Web Push Panel**:
+  - Navigated to **Sàn & Bảo mật** and resized viewport to `390x844`.
+  - Measured `document.documentElement.scrollWidth <= window.innerWidth` (`overflowX = 0`).
+  - Verified `PERSISTENT_NODE_LOOP` fits cleanly inside its KPI card (`grid-cols-1` on `<sm:`) and all 5 scheduled tasks (`WHALE_ONCHAIN_POLL` .. `RETENTION_PRUNE`) render status + `Chạy ngay` button cleanly without horizontal clipping.
+  - Console errors: **`0` Errors, `0` Warnings**.
 
 ---
 
-## 5. Tests Explicitly Not Executed in Container (`NOT VERIFIED`)
-- **Live Managed PostgreSQL (`DATABASE_URL`) Migration & Transaction Failover**: Requires external Postgres server provisioning (only negative unreachable-host probe verified locally).
-- **Live Managed Upstash Redis (`UPSTASH_REDIS_REST_*`) Cross-Node Locks & Rate-Limit Sync**: Requires external Upstash endpoint.
-- **Distributed `500`–`1000` VU Cluster Load Test**: Only single-node local concurrency up to `100` clients ran in this environment; run `/tests/load/k6-pwa-load.js` against deployed staging clusters to certify multi-hundred/thousand VU scaling.
+## 4. Explicitly Unverified in Local Container (`UNVERIFIED_IN_LOCAL_SANDBOX_WITHOUT_CLOUD_CREDENTIALS`)
+
+Following strict engineering honesty rules, the items below were **not** executed against live external cloud services in this sandbox because external credentials/accounts are not provisioned here:
+1. **Live Vercel Serverless + Vercel Cron Trigger Execution**: `vercel.json` and `api/index.ts` are configured and typechecked, but live public Vercel deployment and external Vercel Cron invocation require user Vercel project deployment and environment secrets.
+2. **Live Cloudflare Workers Cron (`*/5 * * * *`) + D1 + KV Deployment**: `cloudflare/worker.ts`, `wrangler.toml`, and `d1_schema.sql` pass TypeScript typechecking locally, but `wrangler deploy` and live remote D1/KV/Cron triggers require user Cloudflare account binding (`database_id`, `kv id`, `CRON_SECRET`).
+3. **Live Remote FCM / Mozilla Autopush Network Delivery**: RFC 8291 (`aes128gcm`) payload encryption and RFC 8292 (`ES256`) VAPID JWT generation passed unit tests locally, whereas actual delivery across public `fcm.googleapis.com` / Apple/Mozilla push relays from a real Android Chrome browser over HTTPS requires deploying to an HTTPS origin and subscribing an Android device.
+4. **Live Managed PostgreSQL (`DATABASE_URL`) & Upstash Redis (`UPSTASH_REDIS_REST_*`) Cluster Failover**: Migrations `001–004` and repository code exist and negative unreachable-host probing passed locally, while live Postgres RLS/query execution and multi-node Redis locks remain unverified until cloud credentials are connected.
+5. **Distributed `500–1000+` VU Cluster Load Test**: Single-node container testing does not substitute for multi-region cluster load testing.

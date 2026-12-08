@@ -30,6 +30,7 @@ import type {
   DebateTurn,
   DerivativeOiPoint,
   ExchangeTradePrint,
+  LiveCalibrationProfile,
   MarketTicker,
   OrderBookSnapshot,
   OrderSide,
@@ -214,11 +215,14 @@ export function runMultiAgentDecisionPipeline(params: {
   derivCandles?: Candle[];
   derivTicker?: MarketTicker | null;
   oiHistory?: DerivativeOiPoint[];
+  btcCandles?: Candle[];
+  btcTicker?: MarketTicker | null;
   closedOutcomes?: ClosedTradeOutcome[];
   analogMemorySummary?: RegimeAnalogSummary;
   bestEmpiricalStrategy?: { id: BacktestStrategyId; label: string };
   strategyPruningReport?: StrategyPruningReport;
   empiricalBestResult?: BacktestStrategyChoiceMeta;
+  liveCalibrationProfile?: LiveCalibrationProfile;
 }): TradingSignal {
   const {
     ticker,
@@ -237,11 +241,14 @@ export function runMultiAgentDecisionPipeline(params: {
     derivCandles,
     derivTicker,
     oiHistory,
+    btcCandles,
+    btcTicker,
     closedOutcomes,
     analogMemorySummary,
     bestEmpiricalStrategy,
     strategyPruningReport,
     empiricalBestResult,
+    liveCalibrationProfile,
   } = params;
   const now = new Date();
   const nowIso = now.toISOString();
@@ -848,6 +855,9 @@ export function runMultiAgentDecisionPipeline(params: {
     derivCandles,
     derivTicker,
     oiHistory,
+    btcCandles,
+    btcTicker,
+    htfAlignment: quantAlpha?.htfAlignment ?? 'NEUTRAL',
     closedOutcomes,
     winProbability: estWinProb,
     riskReward: Math.max(1.05, nominalRiskReward),
@@ -856,6 +866,7 @@ export function runMultiAgentDecisionPipeline(params: {
   });
   const spotOi = quantIntel.spotOiDivergence ?? spotOiPre;
   const whaleFlow = quantIntel.whaleFlow ?? whaleFlowPre;
+  const crossAssetAlpha = quantIntel.crossAssetAlpha;
 
   const basisConfirmation: 'SPOT_LEAD_BULL' | 'SPOT_LEAD_BEAR' | 'NEUTRAL' =
     quantIntel.crossExchangeRadar && quantIntel.crossExchangeRadar.leadMarketType === 'SPOT'
@@ -986,6 +997,17 @@ export function runMultiAgentDecisionPipeline(params: {
       );
       direction = 'NO_TRADE';
     } else if (
+      direction === 'LONG' &&
+      crossAssetAlpha?.spilloverVerdict === 'BTC_HEADWIND_TRAP' &&
+      (crossAssetAlpha.betaToBtc ?? 0) >= 0.85 &&
+      spotOi.regime !== 'ORGANIC_SPOT_BREAKOUT' &&
+      (quantAlpha?.confluenceScore ?? 50) < 86
+    ) {
+      conflicts.push(
+        `Bẫy Gió Ngược BTC (${crossAssetAlpha.summary}) — chặn LONG nhạy Beta cao khi BTC suy yếu.`,
+      );
+      direction = 'NO_TRADE';
+    } else if (
       quantV2.vpinMicro.toxicityRegime === 'TOXIC_FLOW' &&
       quantV2.vpinMicro.bucketCount >= 6 &&
       quantV2.adverseSelectionRisk === 'HIGH' &&
@@ -1052,12 +1074,18 @@ export function runMultiAgentDecisionPipeline(params: {
           expectedValueR: evR,
           conformalScale,
           spotOiLeverageCap: spotOi.leverageCapMultiplier,
-          whaleLeverageCap: whaleFlow.leverageCapMultiplier,
+          whaleLeverageCap: Math.min(
+            whaleFlow.leverageCapMultiplier,
+            crossAssetAlpha?.leverageCapMultiplier ?? 1,
+          ),
           strategyHealthScale: finalStrategyHealth.kellyScaleMultiplier,
           portfolioLossStreak: strategyPruningReport?.consecutivePortfolioLosses ?? 0,
           empiricalProfitFactor: empiricalPfForAlloc,
         });
-  const convictionRiskPct = dynamicAlloc.recommendedRiskPct;
+  const calibrationScale = liveCalibrationProfile?.adaptiveRiskMultiplier ?? 1;
+  const convictionRiskPct = Number(
+    Math.max(0.1, Math.min(riskConfig.maxRiskPerTradePct, dynamicAlloc.recommendedRiskPct * calibrationScale)).toFixed(2),
+  );
 
   // Step 12: Mandatory Deterministic Risk Management Evaluation (bounded strictly <= maxRiskPerTradePct)
   const riskCheck = evaluateOrderRisk(
@@ -1084,7 +1112,17 @@ export function runMultiAgentDecisionPipeline(params: {
     riskContext,
   );
 
-  const confidenceScore = councilMeta.calibratedConfidence;
+  const rawConfidence = councilMeta.calibratedConfidence + (liveCalibrationProfile?.confidenceOffset ?? 0);
+  const confidenceScore = Math.max(5, Math.min(99, Math.round(rawConfidence)));
+  if (
+    direction !== 'NO_TRADE' &&
+    liveCalibrationProfile &&
+    liveCalibrationProfile.blockedUtcSessions.includes(liveCalibrationProfile.currentSessionUtc)
+  ) {
+    conflicts.push(
+      `Bộ tự hiệu chuẩn Live ghi nhận phiên UTC ${liveCalibrationProfile.currentSessionUtc} đang có hiệu suất suy giảm (${liveCalibrationProfile.currentSessionMultiplier.toFixed(2)}x size).`,
+    );
+  }
 
   let state: TradingSignal['state'] = 'ANALYZING';
   if (

@@ -7,12 +7,20 @@ import type {
   AuditLogEntry,
   AutoExecutionConfig,
   AutoExecutionProposal,
+  CloudAiResultRecord,
+  CloudAiTaskDefinition,
+  CloudAiTaskQueueItem,
+  CloudExecutionLogRecord,
+  CloudSystemEventRecord,
+  CloudUsageMetricRecord,
+  CloudUserSettings,
   PnlHistoryPoint,
   PortfolioSummary,
   Position,
   RegimeMemoryRecord,
   TradingMode,
   TradingSignal,
+  WebPushSubscriptionRecord,
 } from '../src/engine/types.ts';
 import { applyPostgresMigrations, getPostgresPool } from './dbAdapter.ts';
 
@@ -711,6 +719,237 @@ export async function syncResetTradingSessionTxInPg(
     await upsertAgentInPg(q, ag);
   }
   await appendAuditLogInPg(q, params.auditEntry);
+}
+
+export async function upsertUserSettingsInPg(
+  q: PgQueryable,
+  settings: CloudUserSettings,
+): Promise<void> {
+  await q.query(
+    `INSERT INTO user_settings (id, actor, preferences_json, updated_at_utc)
+     VALUES ($1, $2, $3::jsonb, $4::timestamptz)
+     ON CONFLICT (id) DO UPDATE SET
+       actor = EXCLUDED.actor,
+       preferences_json = EXCLUDED.preferences_json,
+       updated_at_utc = EXCLUDED.updated_at_utc`,
+    [settings.id, settings.actor, JSON.stringify(settings), settings.updatedAtUtc],
+  );
+}
+
+export async function upsertCloudTaskInPg(
+  q: PgQueryable,
+  task: CloudAiTaskDefinition,
+): Promise<void> {
+  await q.query(
+    `INSERT INTO ai_tasks (
+       id, task_type, symbol, exchange, market_type, interval, schedule_cron, interval_sec,
+       enabled, priority, payload_json, next_run_at_utc, last_run_at_utc, last_status, updated_at_utc
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12::timestamptz,$13::timestamptz,$14,$15::timestamptz)
+     ON CONFLICT (id) DO UPDATE SET
+       enabled = EXCLUDED.enabled,
+       interval_sec = EXCLUDED.interval_sec,
+       schedule_cron = EXCLUDED.schedule_cron,
+       priority = EXCLUDED.priority,
+       payload_json = EXCLUDED.payload_json,
+       next_run_at_utc = EXCLUDED.next_run_at_utc,
+       last_run_at_utc = EXCLUDED.last_run_at_utc,
+       last_status = EXCLUDED.last_status,
+       updated_at_utc = EXCLUDED.updated_at_utc`,
+    [
+      task.id,
+      task.taskType,
+      task.symbol,
+      task.exchange,
+      task.marketType,
+      task.interval,
+      task.scheduleCron,
+      task.intervalSec,
+      task.enabled,
+      task.priority,
+      task.payloadJson ?? '{}',
+      task.nextRunAtUtc,
+      task.lastRunAtUtc,
+      task.lastStatus,
+      task.updatedAtUtc,
+    ],
+  );
+}
+
+export async function upsertCloudQueueItemInPg(
+  q: PgQueryable,
+  item: CloudAiTaskQueueItem,
+): Promise<void> {
+  await q.query(
+    `INSERT INTO ai_task_queue (
+       id, task_id, task_type, idempotency_key, status, priority, payload_json,
+       retry_count, max_retries, next_retry_at_utc, locked_by, lock_expires_at_utc,
+       created_at_utc, started_at_utc, completed_at_utc, last_error
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10::timestamptz,$11,$12::timestamptz,$13::timestamptz,$14::timestamptz,$15::timestamptz,$16)
+     ON CONFLICT (id) DO UPDATE SET
+       status = EXCLUDED.status,
+       retry_count = EXCLUDED.retry_count,
+       next_retry_at_utc = EXCLUDED.next_retry_at_utc,
+       locked_by = EXCLUDED.locked_by,
+       lock_expires_at_utc = EXCLUDED.lock_expires_at_utc,
+       started_at_utc = EXCLUDED.started_at_utc,
+       completed_at_utc = EXCLUDED.completed_at_utc,
+       last_error = EXCLUDED.last_error`,
+    [
+      item.id,
+      item.taskId,
+      item.taskType,
+      item.idempotencyKey,
+      item.status,
+      item.priority,
+      item.payloadJson,
+      item.retryCount,
+      item.maxRetries,
+      item.nextRetryAtUtc,
+      item.lockedBy,
+      item.lockExpiresAtUtc,
+      item.createdAtUtc,
+      item.startedAtUtc,
+      item.completedAtUtc,
+      item.lastError,
+    ],
+  );
+}
+
+export async function insertCloudResultInPg(
+  q: PgQueryable,
+  rec: CloudAiResultRecord,
+): Promise<void> {
+  await q.query(
+    `INSERT INTO ai_results (
+       id, task_id, queue_id, task_type, symbol, verdict, confidence_score,
+       summary_text, payload_json, expires_at_utc, created_at_utc
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10::timestamptz,$11::timestamptz)
+     ON CONFLICT (id) DO NOTHING`,
+    [
+      rec.id,
+      rec.taskId,
+      rec.queueId,
+      rec.taskType,
+      rec.symbol,
+      rec.verdict,
+      rec.confidenceScore,
+      rec.summaryText,
+      rec.payloadJson,
+      rec.expiresAtUtc,
+      rec.createdAtUtc,
+    ],
+  );
+}
+
+export async function insertSystemEventInPg(
+  q: PgQueryable,
+  ev: CloudSystemEventRecord,
+): Promise<void> {
+  await q.query(
+    `INSERT INTO system_events (
+       id, event_type, severity, source, title, details, payload_json, dedupe_key, created_at_utc
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9::timestamptz)
+     ON CONFLICT DO NOTHING`,
+    [
+      ev.id,
+      ev.eventType,
+      ev.severity,
+      ev.source,
+      ev.title,
+      ev.details,
+      ev.payloadJson,
+      ev.dedupeKey,
+      ev.createdAtUtc,
+    ],
+  );
+}
+
+export async function insertExecutionLogInPg(
+  q: PgQueryable,
+  log: CloudExecutionLogRecord,
+): Promise<void> {
+  await q.query(
+    `INSERT INTO execution_logs (
+       id, task_id, queue_id, runner_id, status, duration_ms, api_calls_used, message, created_at_utc
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::timestamptz)
+     ON CONFLICT (id) DO NOTHING`,
+    [
+      log.id,
+      log.taskId,
+      log.queueId,
+      log.runnerId,
+      log.status,
+      log.durationMs,
+      log.apiCallsUsed,
+      log.message,
+      log.createdAtUtc,
+    ],
+  );
+}
+
+export async function upsertUsageMetricInPg(
+  q: PgQueryable,
+  metric: CloudUsageMetricRecord,
+): Promise<void> {
+  await q.query(
+    `INSERT INTO usage_metrics (
+       metric_date, scope, ai_calls_count, exchange_probes_count,
+       push_sent_count, db_writes_count, estimated_units, updated_at_utc
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::timestamptz)
+     ON CONFLICT (metric_date, scope) DO UPDATE SET
+       ai_calls_count = EXCLUDED.ai_calls_count,
+       exchange_probes_count = EXCLUDED.exchange_probes_count,
+       push_sent_count = EXCLUDED.push_sent_count,
+       db_writes_count = EXCLUDED.db_writes_count,
+       estimated_units = EXCLUDED.estimated_units,
+       updated_at_utc = EXCLUDED.updated_at_utc`,
+    [
+      metric.metricDate,
+      metric.scope,
+      metric.aiCallsCount,
+      metric.exchangeProbesCount,
+      metric.pushSentCount,
+      metric.dbWritesCount,
+      metric.estimatedUnits,
+      metric.updatedAtUtc,
+    ],
+  );
+}
+
+export async function upsertWebPushSubscriptionInPg(
+  q: PgQueryable,
+  sub: WebPushSubscriptionRecord,
+): Promise<void> {
+  await q.query(
+    `INSERT INTO web_push_subscriptions (
+       id, endpoint, p256dh, auth_secret, user_agent, platform, actor,
+       enabled, failure_count, last_delivered_at_utc, created_at_utc, updated_at_utc
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::timestamptz,$11::timestamptz,$12::timestamptz)
+     ON CONFLICT (endpoint) DO UPDATE SET
+       p256dh = EXCLUDED.p256dh,
+       auth_secret = EXCLUDED.auth_secret,
+       user_agent = EXCLUDED.user_agent,
+       platform = EXCLUDED.platform,
+       actor = EXCLUDED.actor,
+       enabled = EXCLUDED.enabled,
+       failure_count = EXCLUDED.failure_count,
+       last_delivered_at_utc = EXCLUDED.last_delivered_at_utc,
+       updated_at_utc = EXCLUDED.updated_at_utc`,
+    [
+      sub.id,
+      sub.endpoint,
+      sub.p256dh,
+      sub.authSecret,
+      sub.userAgent,
+      sub.platform,
+      sub.actor,
+      sub.enabled,
+      sub.failureCount,
+      sub.lastDeliveredAtUtc,
+      sub.createdAtUtc,
+      sub.updatedAtUtc,
+    ],
+  );
 }
 
 // --- Background Queue & Flush ---

@@ -35,6 +35,7 @@ import { ActivePositionsPanel } from './ActivePositionsPanel';
 import { CompanyProfileBoard } from './CompanyProfileBoard';
 import { MarketCapitalFlowPanel } from './MarketCapitalFlowPanel';
 import { LiveSparkline } from './RealtimeCharts';
+import { RealtimeNumber } from './RealtimeNumber';
 import { WhaleTransferPanel } from './WhaleTransferPanel';
 import { useI18n } from '../i18n/I18nContext';
 
@@ -56,6 +57,21 @@ function formatHtfLabel(
     default:
       return { label: t('cmd.radar.htfNeutral'), cls: 'text-slate-400' };
   }
+}
+
+function formatRegimeLabel(
+  regime: string | undefined,
+  t: ReturnType<typeof useI18n>['t'],
+): string {
+  if (!regime) return t('regime.UNKNOWN_REGIME');
+  const key = `regime.${regime}` as Parameters<typeof t>[0];
+  const translated = t(key);
+  if (translated && translated !== key) return translated;
+  return regime
+    .toLowerCase()
+    .split('_')
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(' ');
 }
 
 interface CommandCenterProps {
@@ -204,28 +220,36 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
     <div className="space-y-6">
       {/* Global KPI Strip */}
       <section aria-label={t('cmd.ariaOverview')}>
-        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-          <div className="min-w-0 rounded-xl border border-slate-800/90 bg-[#0E1522] p-4">
-            <div className="flex flex-wrap items-center justify-between gap-1.5">
-              <p className="min-w-0 text-xs text-slate-400">
-                {t('cmd.kpi.totalEquity', { mode: portfolio.mode })}
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="min-w-0 rounded-xl border border-slate-800/80 bg-[#0E1522] p-4">
+            <p className="text-xs text-slate-400">
+              {t('cmd.kpi.totalEquity', { mode: portfolio.mode })}
+            </p>
+            <p className="mt-1.5 font-mono text-xl font-semibold tabular-nums text-slate-50 sm:text-2xl">
+              <RealtimeNumber
+                value={portfolio.totalEquityUsd}
+                formatter={(v) =>
+                  `$${v.toLocaleString('en-US', {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })}`
+                }
+              />
+            </p>
+            <div className="mt-1 flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 text-xs text-slate-400">
+              <p>
+                {t('cmd.kpi.available')}{' '}
+                <span className="font-mono tabular-nums text-slate-200">
+                  ${portfolio.availableBalanceUsd.toLocaleString('en-US', { maximumFractionDigits: 0 })}
+                </span>
               </p>
-              <span className="shrink-0 rounded border border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-300 whitespace-nowrap">
+              <span className="shrink-0 font-mono text-[10px] font-semibold tracking-wider text-cyan-400 whitespace-nowrap">
                 {t('cmd.kpi.paperBadge')}
               </span>
             </div>
-            <p className="mt-1.5 font-mono text-xl font-semibold tabular-nums text-slate-50 sm:text-2xl">
-              ${portfolio.totalEquityUsd.toLocaleString('en-US', { minimumFractionDigits: 2 })}
-            </p>
-            <p className="mt-1 text-xs text-slate-400">
-              {t('cmd.kpi.available')}{' '}
-              <span className="font-mono tabular-nums text-slate-200">
-                ${portfolio.availableBalanceUsd.toLocaleString('en-US', { maximumFractionDigits: 0 })}
-              </span>
-            </p>
           </div>
 
-          <div className="rounded-xl border border-slate-800/90 bg-[#0E1522] p-4">
+          <div className="min-w-0 rounded-xl border border-slate-800/80 bg-[#0E1522] p-4">
             <p className="text-xs text-slate-400">{t('cmd.kpi.pnlTitle')}</p>
             <p
               className={`mt-1.5 font-mono text-xl font-semibold tabular-nums sm:text-2xl ${
@@ -234,8 +258,10 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
                   : 'text-rose-400'
               }`}
             >
-              {portfolio.realizedPnlUsd + portfolio.unrealizedPnlUsd >= 0 ? '+' : ''}$
-              {(portfolio.realizedPnlUsd + portfolio.unrealizedPnlUsd).toFixed(2)}
+              <RealtimeNumber
+                value={portfolio.realizedPnlUsd + portfolio.unrealizedPnlUsd}
+                formatter={(v) => `${v >= 0 ? '+' : '-'}$${Math.abs(v).toFixed(2)}`}
+              />
             </p>
             <p className="mt-1 text-xs text-slate-400">
               {t('cmd.kpi.drawdown')}{' '}
@@ -245,7 +271,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
             </p>
           </div>
 
-          <div className="rounded-xl border border-slate-800/90 bg-[#0E1522] p-4">
+          <div className="min-w-0 rounded-xl border border-slate-800/80 bg-[#0E1522] p-4">
             <p className="text-xs text-slate-400">{t('cmd.kpi.coreTitle')}</p>
             <p className="mt-1.5 font-mono text-xl font-semibold tabular-nums text-cyan-400 sm:text-2xl">
               {onlineAgents}/{agents.length}
@@ -261,31 +287,52 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
             </p>
           </div>
 
-          <div className="min-w-0 rounded-xl border border-slate-800/90 bg-[#0E1522] p-4">
-            <div className="flex flex-wrap items-center justify-between gap-1">
-              <p className="text-xs text-slate-400">{t('cmd.kpi.dataFeed')}</p>
+          <div className="min-w-0 rounded-xl border border-slate-800/80 bg-[#0E1522] p-4">
+            <div className="flex items-center justify-between gap-2">
+              <p className="min-w-0 truncate text-xs text-slate-400">{t('cmd.kpi.dataFeed')}</p>
               {dataFreshness && (
                 <span
                   data-testid="data-freshness-grade"
-                  className={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[9px] font-semibold whitespace-nowrap ${
+                  className={`shrink-0 font-mono text-[10px] font-semibold tracking-wider whitespace-nowrap ${
                     dataFreshness.grade === 'REALTIME_SYNCED'
-                      ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
+                      ? 'text-emerald-400'
                       : dataFreshness.grade === 'WARM_CACHE_RECOVERED'
-                        ? 'border-cyan-500/35 bg-cyan-500/10 text-cyan-300'
-                        : 'border-amber-500/35 bg-amber-500/10 text-amber-300'
+                        ? 'text-cyan-400'
+                        : 'text-amber-400'
                   }`}
                 >
                   {t(`cmd.freshness.grade.${dataFreshness.grade}`)}
                 </span>
               )}
             </div>
-            <p
-              className={`mt-1.5 truncate font-display text-base font-semibold sm:text-xl ${
+            <div
+              className={`mt-1.5 flex items-center gap-2 font-display text-lg font-semibold sm:text-xl ${
                 liveFeedActive ? 'text-emerald-400' : 'text-amber-400'
               }`}
             >
-              {liveFeedActive ? t('cmd.kpi.liveExchange') : t('cmd.kpi.offline')}
-            </p>
+              {liveFeedActive && feedHealth.realtimeWsCount > 0 && (
+                <svg
+                  width="12"
+                  height="12"
+                  viewBox="0 0 12 12"
+                  className="shrink-0 overflow-visible"
+                  aria-hidden="true"
+                >
+                  <circle
+                    cx="6"
+                    cy="6"
+                    r="3.2"
+                    fill="#34d399"
+                    fillOpacity="0.45"
+                    className="animate-live-ping"
+                  />
+                  <circle cx="6" cy="6" r="2.5" fill="#10b981" />
+                </svg>
+              )}
+              <span className="whitespace-nowrap">
+                {liveFeedActive ? t('cmd.kpi.liveExchange') : t('cmd.kpi.offline')}
+              </span>
+            </div>
             <p className="mt-1 font-mono text-[11px] tabular-nums leading-snug text-slate-400">
               {feedHealth.realtimeWsCount > 0
                 ? `${t(`feed.tier.${feedHealth.freshness}`)} · WS ${feedHealth.realtimeWsCount}/${feedHealth.liveCount} · ${t('feed.latencyLabel', { ms: feedHealth.medianLatencyMs })}`
@@ -354,16 +401,16 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
               />
             </Suspense>
           ) : (
-            <div className="flex h-[320px] flex-col justify-between rounded-xl border border-slate-800/90 bg-gradient-to-br from-[#0B1220] via-[#090F1A] to-[#070B12] p-5 sm:h-[400px]">
+            <div className="flex h-[320px] flex-col justify-between rounded-xl border border-slate-800/80 bg-gradient-to-br from-[#0B1220] via-[#090F1A] to-[#070B12] p-5 sm:h-[400px]">
               <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <span className="h-2 w-2 rounded-full bg-cyan-400 animate-pulse" />
-                  <span className="font-mono text-xs font-semibold text-cyan-300">
-                    {t('cmd.room3d.title')} · {onlineAgents}/{agents.length || 19} AI AGENTS READY
+                <div className="flex min-w-0 items-center gap-2">
+                  <Cpu className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
+                  <span className="truncate font-mono text-xs font-semibold text-cyan-300">
+                    {onlineAgents}/{agents.length || 19} AI AGENTS READY
                   </span>
                 </div>
                 {selectedTicker && (
-                  <span className="rounded border border-slate-700/80 bg-slate-900/80 px-2 py-0.5 font-mono text-xs text-slate-200">
+                  <span className="shrink-0 font-mono text-xs tabular-nums text-slate-300">
                     {selectedTicker.symbol} · {formatAssetPrice(selectedTicker.lastPrice)}
                   </span>
                 )}
@@ -375,21 +422,21 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
                   <button
                     type="button"
                     onClick={() => setWorkspace3dReady(true)}
-                    className="min-h-[36px] rounded-lg border border-cyan-500/50 bg-cyan-500/15 px-3.5 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/25"
+                    className="min-h-[38px] rounded-lg border border-cyan-500/50 bg-cyan-500/15 px-3.5 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/25"
                   >
-                    {t('cmd.room3d.title')}
+                    {t('cmd.room3d.enterBtn')}
                   </button>
                   <button
                     type="button"
                     onClick={() => onNavigate('workspace3d')}
-                    className="min-h-[36px] rounded-lg border border-slate-700 bg-slate-900/80 px-3.5 text-xs font-medium text-slate-200 hover:border-cyan-500/40"
+                    className="min-h-[38px] rounded-lg border border-slate-700 bg-slate-900/80 px-3.5 text-xs font-medium text-slate-200 hover:border-cyan-500/40"
                   >
-                    3D Fullscreen
+                    {t('room.btn.expand')}
                   </button>
                 </div>
               </div>
               <div className="flex items-center justify-between font-mono text-[11px] text-slate-500">
-                <span>FAST_BOOT_PRIORITY</span>
+                <span>{t('cmd.room3d.fastBoot')}</span>
                 <span>{tradingMode}</span>
               </div>
             </div>
@@ -526,34 +573,34 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
                         onSelectSymbol(item.symbol, item.marketType, item.exchange);
                         onNavigate('scanner');
                       }}
-                      className={`flex min-h-[52px] w-full items-center justify-between rounded-lg px-2 py-2.5 text-left transition-colors ${
+                      className={`flex min-h-[54px] w-full items-center justify-between gap-2 rounded-lg px-2 py-2.5 text-left transition-colors ${
                         isActive ? 'bg-cyan-500/12' : 'hover:bg-slate-800/30'
                       }`}
                     >
-                      <div>
-                        <div className="flex items-center gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
                           <span
-                            className={`font-display text-sm font-semibold ${
+                            className={`truncate font-display text-sm font-semibold ${
                               isActive ? 'text-cyan-300' : 'text-slate-100'
                             }`}
                           >
                             {item.symbol}
                           </span>
-                          <span className="text-[11px] text-slate-400">
-                            {item.exchange} · {item.marketType}
+                          <span className="truncate text-[11px] text-slate-400">
+                            {item.exchange} · {item.marketType === 'PERPETUAL' ? 'PERP' : item.marketType}
                           </span>
                         </div>
-                        <p className="mt-0.5 text-[11px] text-slate-500">
-                          {item.regime} · RSI{' '}
-                          <span className="font-mono tabular-nums">{item.rsi14 ?? '--'}</span>
+                        <p className="mt-0.5 truncate text-[11px] text-slate-400">
+                          {formatRegimeLabel(item.regime, t)} · RSI{' '}
+                          <span className="font-mono tabular-nums text-slate-300">{item.rsi14 ?? '--'}</span>
                           {item.sourceLabel.includes('WS') ? ' · WS' : ''}
                         </p>
                       </div>
-                      <div className="flex shrink-0 items-center gap-2.5 pl-2">
+                      <div className="flex shrink-0 items-center gap-2.5 pl-1">
                         <LiveSparkline
                           values={priceSeriesMap[pairKey] ?? [item.lastPrice]}
-                          width={64}
-                          height={24}
+                          width={54}
+                          height={22}
                           tone={up ? 'emerald' : 'rose'}
                           pulseLive={item.sourceLabel.includes('WS')}
                           ariaLabel={`${item.symbol} realtime trajectory`}
@@ -568,7 +615,11 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
                                   : 'text-slate-100'
                             }`}
                           >
-                            {formatAssetPrice(item.lastPrice)}
+                            <RealtimeNumber
+                              value={item.lastPrice}
+                              formatter={formatAssetPrice}
+                              flashOnChange={false}
+                            />
                           </p>
                           <p
                             className={`flex items-center justify-end gap-0.5 font-mono text-xs tabular-nums ${
@@ -591,7 +642,9 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
           {/* Unified AI Analysis & 9-Gate Auto-Pilot Engine Card */}
           <div
             data-testid="unified-ai-autopilot-card"
-            className="rounded-xl border border-slate-800/90 bg-[#0E1522] p-4"
+            className={`rounded-xl border border-slate-800/90 bg-[#0E1522] p-4 ${
+              pipelineLoading ? 'animate-scan-sweep' : ''
+            }`}
           >
             <div className="space-y-2.5">
               <div className="flex items-baseline justify-between gap-2">
@@ -820,6 +873,33 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
                         })}
                       </div>
                     )}
+                    {activeSignal.quantIntel.crossAssetAlpha && activeSignal.quantIntel.edgeMatrix && (
+                      <div
+                        className={`border-t border-slate-800/80 pt-1 text-[10px] ${
+                          activeSignal.quantIntel.crossAssetAlpha.spilloverVerdict === 'BTC_HEADWIND_TRAP'
+                            ? 'text-rose-300'
+                            : activeSignal.quantIntel.crossAssetAlpha.spilloverVerdict === 'DECOUPLED_ALPHA_LEADER' ||
+                                activeSignal.quantIntel.crossAssetAlpha.spilloverVerdict === 'BTC_TAILWIND_ALIGNED'
+                              ? 'text-emerald-300'
+                              : 'text-slate-300'
+                        }`}
+                      >
+                        {t('macroAlpha.cmdLine', {
+                          verdict: t(
+                            `edgeCockpit.spillover.${activeSignal.quantIntel.crossAssetAlpha.spilloverVerdict}`,
+                          ),
+                          beta:
+                            activeSignal.quantIntel.crossAssetAlpha.betaToBtc !== null
+                              ? activeSignal.quantIntel.crossAssetAlpha.betaToBtc.toFixed(2)
+                              : '--',
+                          alpha:
+                            activeSignal.quantIntel.crossAssetAlpha.idiosyncraticAlphaPct !== null
+                              ? `${activeSignal.quantIntel.crossAssetAlpha.idiosyncraticAlphaPct >= 0 ? '+' : ''}${activeSignal.quantIntel.crossAssetAlpha.idiosyncraticAlphaPct.toFixed(1)}`
+                              : '--',
+                          agree: activeSignal.quantIntel.edgeMatrix.pillarAgreementPct,
+                        })}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -926,7 +1006,9 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
                               : 'text-slate-400'
                           }
                         >
-                          {opp.direction} · {opp.state}
+                          {opp.direction === 'NO_TRADE'
+                            ? t('radar.estStandby')
+                            : `${opp.direction} · ${opp.state}`}
                         </span>
                       </td>
                       <td className="py-2 pr-3 text-right text-cyan-300">
@@ -971,10 +1053,12 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         }}
       />
 
-      {/* Real-Time On-Chain Whale Exchange Transfers, Charts & Smart Alerts */}
+      {/* Real-Time On-Chain Whale Exchange Transfers (Smart Executive Strip + Expandable Analytics) */}
       <WhaleTransferPanel
         feed={whaleTransferFeed}
         liveAlerts={liveWhaleAlerts}
+        collapsible
+        defaultExpanded={false}
         onRefresh={onRefreshWhaleTransfers}
         onSelectPair={(sym, mkt, ex) => {
           onSelectSymbol(sym, mkt, ex);

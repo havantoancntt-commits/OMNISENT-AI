@@ -1051,4 +1051,147 @@ test('Strategy attribution & self-pruning API: closePositionAtomically persists 
   dbModule.resetTradingSession('PAPER');
 });
 
+test('LiveExecutionGate, Multi-Channel Notification Hub, Calibration API & Workspace Sync enforce safety invariants', async () => {
+  const { LiveExchangeExecutionAdapter, armLiveExecutionGate, disarmLiveExecutionGate } = await import(
+    '../server/executionAdapter.ts'
+  );
+  const prevLiveFlag = process.env.OMNISENT_LIVE_EXECUTION_ENABLED;
+  delete process.env.OMNISENT_LIVE_EXECUTION_ENABLED;
+
+  try {
+    dbModule.resetTradingSession('PAPER');
+    disarmLiveExecutionGate();
+
+    const verifiedBinanceTestnet = {
+      id: 'binance',
+      name: 'Binance',
+      supportedMarkets: ['SPOT', 'FUTURES'],
+      connectionStatus: 'CONNECTED',
+      apiStatus: 'OPERATIONAL',
+      wsStatus: 'CONNECTED',
+      verificationStatus: 'VERIFIED_TESTNET',
+      environment: 'TESTNET',
+      hasApiKeyConfigured: true,
+      maskedApiKey: 'demo••••key',
+      lastVerifiedUtc: new Date().toISOString(),
+      verificationNote: null,
+      accountEquitySummaryUsd: 1000,
+      permissions: {
+        read: true,
+        spotTrade: true,
+        futuresTrade: true,
+        withdrawalBlocked: true,
+      },
+      apiLatencyMs: 25,
+      lastSyncUtc: new Date().toISOString(),
+      dataHealth: 'HEALTHY',
+      makerFeeBps: 2,
+      takerFeeBps: 4,
+    } as any;
+
+    const withdrawUnsafeBinance = {
+      ...verifiedBinanceTestnet,
+      permissions: {
+        read: true,
+        spotTrade: true,
+        futuresTrade: true,
+        withdrawalBlocked: false,
+      },
+    };
+
+    // 1. Arming fails when exchange lacks verified zero-withdrawal key
+    const unsafeArm = armLiveExecutionGate({
+      exchangeId: 'binance',
+      exchanges: [withdrawUnsafeBinance],
+      actor: 'ADMIN',
+      ttlMinutes: 15,
+    });
+    assert.equal(unsafeArm.ok, false);
+
+    // 2. Arming succeeds on VERIFIED_TESTNET even when Mainnet flag is off
+    const testnetArm = armLiveExecutionGate({
+      exchangeId: 'binance',
+      exchanges: [verifiedBinanceTestnet],
+      actor: 'ADMIN',
+      ttlMinutes: 15,
+    });
+    assert.equal(testnetArm.ok, true);
+    assert.equal(testnetArm.status.armed, true);
+    assert.equal(testnetArm.status.armedEnvironment, 'TESTNET');
+
+    const adapter = new LiveExchangeExecutionAdapter();
+    const okCheck = adapter.validateGate({
+      exchangeId: 'binance',
+      environment: 'TESTNET',
+      withdrawalBlocked: true,
+    });
+    assert.equal(okCheck.allowed, true);
+
+    // 3. Switching to MAINNET while OMNISENT_LIVE_EXECUTION_ENABLED is off fails closed
+    const mainnetBlocked = adapter.validateGate({
+      exchangeId: 'binance',
+      environment: 'MAINNET',
+      withdrawalBlocked: true,
+    });
+    assert.equal(mainnetBlocked.allowed, false);
+
+    // 4. Notification Hub HTTP config rejects SSRF URL and encrypts valid Discord webhook cleanly
+    const ssrfRes = await fetch(`${baseUrl}/api/notifications/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        discordEnabled: true,
+        discordWebhookUrl: 'https://169.254.169.254/api/webhooks/123456/secret',
+      }),
+    });
+    assert.equal(ssrfRes.status, 400);
+
+    const validNotifRes = await fetch(`${baseUrl}/api/notifications/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        discordEnabled: true,
+        webPushEnabled: true,
+        minPriority: 'HIGH_ONLY',
+        cooldownSec: 30,
+        discordWebhookUrl: 'https://discord.com/api/webhooks/123456789012345678/sampleTokenXYZ12345678901234',
+      }),
+    });
+    assert.equal(validNotifRes.status, 200);
+    const validNotifJson = (await validNotifRes.json()) as {
+      ok: boolean;
+      config: { discordEnabled: boolean; hasDiscordWebhook: boolean; discordWebhookMasked: string };
+    };
+    assert.equal(validNotifJson.ok, true);
+    assert.equal(validNotifJson.config.discordEnabled, true);
+    assert.equal(validNotifJson.config.hasDiscordWebhook, true);
+    assert.ok(!validNotifJson.config.discordWebhookMasked.includes('sampleTokenXYZ12345678901234'));
+
+    // 5. Calibration & Workspace Sync endpoints return consistent integrity-hashed structures
+    const calRes = await fetch(`${baseUrl}/api/analytics/calibration`);
+    assert.equal(calRes.status, 200);
+    const calJson = (await calRes.json()) as { calibration: { adaptiveRiskMultiplier: number } };
+    assert.equal(typeof calJson.calibration.adaptiveRiskMultiplier, 'number');
+
+    const expRes = await fetch(`${baseUrl}/api/sync/workspace-export`);
+    assert.equal(expRes.status, 200);
+    const expJson = (await expRes.json()) as { integrityHash: string; riskConfig: Record<string, unknown> };
+    assert.ok(typeof expJson.integrityHash === 'string' && expJson.integrityHash.length === 64);
+
+    // Disarm cleans up state
+    disarmLiveExecutionGate();
+    await fetch(`${baseUrl}/api/notifications/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clearDiscord: true, clearTelegram: true, discordEnabled: false, telegramEnabled: false }),
+    });
+  } finally {
+    disarmLiveExecutionGate();
+    if (prevLiveFlag !== undefined) process.env.OMNISENT_LIVE_EXECUTION_ENABLED = prevLiveFlag;
+    else delete process.env.OMNISENT_LIVE_EXECUTION_ENABLED;
+    dbModule.resetTradingSession('PAPER');
+  }
+});
+
+
 

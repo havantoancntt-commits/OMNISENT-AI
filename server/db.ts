@@ -24,8 +24,11 @@ import {
   enqueuePgSync,
   getPgSyncDiagnostics,
   hydrateSqliteFromPostgres,
+  insertCloudResultInPg,
+  insertExecutionLogInPg,
   insertOrderInPg,
   insertPnlSnapshotInPg,
+  insertSystemEventInPg,
   isPostgresReplicationEnabled,
   syncClosePositionTxInPg,
   syncOpenPositionTxInPg,
@@ -37,11 +40,16 @@ import {
   upsertAuthSessionInPg,
   upsertAutoExecutionStateInPg,
   upsertAutoProposalInPg,
+  upsertCloudQueueItemInPg,
+  upsertCloudTaskInPg,
   upsertEmergencyStopInPg,
   upsertExchangeRowInPg,
   upsertPositionInPg,
   upsertRegimeMemoryInPg,
   upsertSignalInPg,
+  upsertUsageMetricInPg,
+  upsertUserSettingsInPg,
+  upsertWebPushSubscriptionInPg,
   type PgSyncDiagnostics,
 } from './pgRepository.ts';
 import type {
@@ -51,6 +59,15 @@ import type {
   AutoExecutionConfig,
   AutoExecutionProposal,
   AutoProposalStatus,
+  CloudAiResultRecord,
+  CloudAiTaskDefinition,
+  CloudAiTaskQueueItem,
+  CloudExecutionLogRecord,
+  CloudQueueStatus,
+  CloudSystemEventRecord,
+  CloudTaskType,
+  CloudUsageMetricRecord,
+  CloudUserSettings,
   ExchangeEnvironment,
   ExchangeInfo,
   ExchangeVerificationStatus,
@@ -63,6 +80,7 @@ import type {
   RiskConfig,
   TradingMode,
   TradingSignal,
+  WebPushSubscriptionRecord,
 } from '../src/engine/types.ts';
 
 function resolveWritableDataDir(): string {
@@ -276,6 +294,34 @@ export function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T
     return JSON.parse(raw) as T;
   } catch {
     return fallback;
+  }
+}
+
+export function getAppStateJson<T>(key: string, fallback: T): T {
+  try {
+    const row = db
+      .prepare('SELECT value FROM app_state WHERE key = ?')
+      .get(key) as { value: string } | undefined;
+    return row ? safeJsonParse<T>(row.value, fallback) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export function setAppStateJson<T>(key: string, value: T, criticalPg = false): void {
+  const nowIso = new Date().toISOString();
+  const serialized = JSON.stringify(value);
+  db.prepare('INSERT OR REPLACE INTO app_state (key, value, updated_at) VALUES (?, ?, ?)').run(
+    key,
+    serialized,
+    nowIso,
+  );
+  if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    enqueuePgSync(
+      `setAppStateJson:${key}`,
+      (q) => upsertAppStateInPg(q, key, serialized, nowIso),
+      { critical: criticalPg },
+    );
   }
 }
 
@@ -2735,6 +2781,138 @@ function runEnterpriseSqliteMigrations(nowIso: string): void {
     });
   }
 
+  const appliedV4 = db.prepare('SELECT version FROM schema_migrations WHERE version = 4').get() as
+    | { version: number }
+    | undefined;
+  if (!appliedV4) {
+    runInTransaction(() => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS user_settings (
+          id TEXT PRIMARY KEY,
+          actor TEXT NOT NULL,
+          preferences_json TEXT NOT NULL,
+          updated_at_utc TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS ai_tasks (
+          id TEXT PRIMARY KEY,
+          task_type TEXT NOT NULL,
+          symbol TEXT NOT NULL DEFAULT 'ALL',
+          exchange TEXT NOT NULL DEFAULT 'ALL',
+          market_type TEXT NOT NULL DEFAULT 'PERPETUAL',
+          interval TEXT NOT NULL DEFAULT '1h',
+          schedule_cron TEXT NOT NULL,
+          interval_sec INTEGER NOT NULL DEFAULT 300,
+          enabled INTEGER NOT NULL DEFAULT 1,
+          priority INTEGER NOT NULL DEFAULT 5,
+          payload_json TEXT NOT NULL DEFAULT '{}',
+          next_run_at_utc TEXT NOT NULL,
+          last_run_at_utc TEXT,
+          last_status TEXT NOT NULL DEFAULT 'IDLE',
+          updated_at_utc TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_ai_tasks_due ON ai_tasks (enabled, next_run_at_utc);
+
+        CREATE TABLE IF NOT EXISTS ai_task_queue (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL,
+          task_type TEXT NOT NULL,
+          idempotency_key TEXT UNIQUE NOT NULL,
+          status TEXT NOT NULL DEFAULT 'PENDING',
+          priority INTEGER NOT NULL DEFAULT 5,
+          payload_json TEXT NOT NULL DEFAULT '{}',
+          retry_count INTEGER NOT NULL DEFAULT 0,
+          max_retries INTEGER NOT NULL DEFAULT 3,
+          next_retry_at_utc TEXT NOT NULL,
+          locked_by TEXT,
+          lock_expires_at_utc TEXT,
+          created_at_utc TEXT NOT NULL,
+          started_at_utc TEXT,
+          completed_at_utc TEXT,
+          last_error TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_ai_queue_status ON ai_task_queue (status, priority, next_retry_at_utc);
+
+        CREATE TABLE IF NOT EXISTS ai_results (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL,
+          queue_id TEXT,
+          task_type TEXT NOT NULL,
+          symbol TEXT NOT NULL,
+          verdict TEXT NOT NULL,
+          confidence_score REAL,
+          summary_text TEXT NOT NULL,
+          payload_json TEXT NOT NULL DEFAULT '{}',
+          expires_at_utc TEXT NOT NULL,
+          created_at_utc TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_ai_results_created ON ai_results (created_at_utc DESC);
+        CREATE INDEX IF NOT EXISTS idx_ai_results_exp ON ai_results (expires_at_utc);
+
+        CREATE TABLE IF NOT EXISTS system_events (
+          id TEXT PRIMARY KEY,
+          event_type TEXT NOT NULL,
+          severity TEXT NOT NULL,
+          source TEXT NOT NULL,
+          title TEXT NOT NULL,
+          details TEXT NOT NULL,
+          payload_json TEXT NOT NULL DEFAULT '{}',
+          dedupe_key TEXT,
+          created_at_utc TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_system_events_created ON system_events (created_at_utc DESC);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_system_events_dedupe ON system_events (dedupe_key) WHERE dedupe_key IS NOT NULL;
+
+        CREATE TABLE IF NOT EXISTS execution_logs (
+          id TEXT PRIMARY KEY,
+          task_id TEXT,
+          queue_id TEXT,
+          runner_id TEXT NOT NULL,
+          status TEXT NOT NULL,
+          duration_ms INTEGER NOT NULL DEFAULT 0,
+          api_calls_used INTEGER NOT NULL DEFAULT 0,
+          message TEXT NOT NULL,
+          created_at_utc TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_execution_logs_created ON execution_logs (created_at_utc DESC);
+
+        CREATE TABLE IF NOT EXISTS usage_metrics (
+          metric_date TEXT NOT NULL,
+          scope TEXT NOT NULL DEFAULT 'global',
+          ai_calls_count INTEGER NOT NULL DEFAULT 0,
+          exchange_probes_count INTEGER NOT NULL DEFAULT 0,
+          push_sent_count INTEGER NOT NULL DEFAULT 0,
+          db_writes_count INTEGER NOT NULL DEFAULT 0,
+          estimated_units REAL NOT NULL DEFAULT 0,
+          updated_at_utc TEXT NOT NULL,
+          PRIMARY KEY (metric_date, scope)
+        );
+
+        CREATE TABLE IF NOT EXISTS web_push_subscriptions (
+          id TEXT PRIMARY KEY,
+          endpoint TEXT UNIQUE NOT NULL,
+          p256dh TEXT NOT NULL,
+          auth_secret TEXT NOT NULL,
+          user_agent TEXT NOT NULL DEFAULT '',
+          platform TEXT NOT NULL DEFAULT 'web',
+          actor TEXT NOT NULL DEFAULT 'OPERATOR',
+          enabled INTEGER NOT NULL DEFAULT 1,
+          failure_count INTEGER NOT NULL DEFAULT 0,
+          last_delivered_at_utc TEXT,
+          created_at_utc TEXT NOT NULL,
+          updated_at_utc TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_push_subs_enabled ON web_push_subscriptions (enabled, updated_at_utc DESC);
+      `);
+
+      db.prepare('INSERT OR REPLACE INTO schema_migrations (version, name, applied_at_utc) VALUES (?, ?, ?)').run(
+        4,
+        '004_always_on_cloud_engine',
+        nowIso,
+      );
+    });
+  }
+
   db.prepare(
     'INSERT OR IGNORE INTO emergency_stop_state (id, active, locked_at_utc, reason, triggered_by) VALUES (1, ?, ?, ?, ?)',
   ).run(0, null, null, null);
@@ -3317,5 +3495,686 @@ export function updateLatestRegimeMemoryOutcome(params: {
   }
   return changed;
 }
+
+// --- Zero-VPS Always-On Cloud Engine & Web Push Repositories ---
+
+export function getUserSettings(id = 'default'): CloudUserSettings {
+  const row = db
+    .prepare('SELECT id, actor, preferences_json, updated_at_utc FROM user_settings WHERE id = ?')
+    .get(id) as
+    | { id: string; actor: string; preferences_json: string; updated_at_utc: string }
+    | undefined;
+  const fallback: CloudUserSettings = {
+    id,
+    actor: 'OPERATOR',
+    locale: 'vi',
+    timezone: 'UTC',
+    defaultSymbol: 'BTC/USDT',
+    whaleAlertMinUsd: 250_000,
+    backgroundSyncEnabled: true,
+    lowBandwidthMode: false,
+    updatedAtUtc: new Date().toISOString(),
+  };
+  if (!row) return fallback;
+  const parsed = safeJsonParse<Partial<CloudUserSettings>>(row.preferences_json, {});
+  return {
+    ...fallback,
+    ...parsed,
+    id: row.id,
+    actor: row.actor || fallback.actor,
+    updatedAtUtc: row.updated_at_utc || fallback.updatedAtUtc,
+  };
+}
+
+export function saveUserSettings(settings: CloudUserSettings): CloudUserSettings {
+  const nowIso = new Date().toISOString();
+  const clean: CloudUserSettings = {
+    ...settings,
+    id: settings.id || 'default',
+    actor: settings.actor || 'OPERATOR',
+    locale: settings.locale === 'en' ? 'en' : 'vi',
+    whaleAlertMinUsd: Math.max(50_000, Math.min(50_000_000, Number(settings.whaleAlertMinUsd) || 250_000)),
+    updatedAtUtc: nowIso,
+  };
+  db.prepare(
+    'INSERT OR REPLACE INTO user_settings (id, actor, preferences_json, updated_at_utc) VALUES (?, ?, ?, ?)',
+  ).run(clean.id, clean.actor, JSON.stringify(clean), nowIso);
+  if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    enqueuePgSync('saveUserSettings', (q) => upsertUserSettingsInPg(q, clean), { critical: false });
+  }
+  return clean;
+}
+
+export function listCloudTasks(): CloudAiTaskDefinition[] {
+  const rows = db
+    .prepare('SELECT * FROM ai_tasks ORDER BY priority ASC, id ASC')
+    .all() as Array<{
+    id: string;
+    task_type: string;
+    symbol: string;
+    exchange: string;
+    market_type: string;
+    interval: string;
+    schedule_cron: string;
+    interval_sec: number;
+    enabled: number;
+    priority: number;
+    payload_json: string;
+    next_run_at_utc: string;
+    last_run_at_utc: string | null;
+    last_status: string;
+    updated_at_utc: string;
+  }>;
+  return rows.map((r) => ({
+    id: r.id,
+    taskType: r.task_type as CloudTaskType,
+    symbol: r.symbol,
+    exchange: r.exchange,
+    marketType: (r.market_type as CloudAiTaskDefinition['marketType']) || 'PERPETUAL',
+    interval: r.interval,
+    scheduleCron: r.schedule_cron,
+    intervalSec: Number(r.interval_sec),
+    enabled: r.enabled === 1,
+    priority: Number(r.priority),
+    payloadJson: r.payload_json,
+    nextRunAtUtc: r.next_run_at_utc,
+    lastRunAtUtc: r.last_run_at_utc,
+    lastStatus: r.last_status,
+    updatedAtUtc: r.updated_at_utc,
+  }));
+}
+
+export function upsertCloudTask(task: CloudAiTaskDefinition): void {
+  db.prepare(`
+    INSERT OR REPLACE INTO ai_tasks (
+      id, task_type, symbol, exchange, market_type, interval, schedule_cron, interval_sec,
+      enabled, priority, payload_json, next_run_at_utc, last_run_at_utc, last_status, updated_at_utc
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    task.id,
+    task.taskType,
+    task.symbol,
+    task.exchange,
+    task.marketType,
+    task.interval,
+    task.scheduleCron,
+    task.intervalSec,
+    task.enabled ? 1 : 0,
+    task.priority,
+    task.payloadJson ?? '{}',
+    task.nextRunAtUtc,
+    task.lastRunAtUtc,
+    task.lastStatus,
+    task.updatedAtUtc,
+  );
+  if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    enqueuePgSync(`upsertCloudTask:${task.id}`, (q) => upsertCloudTaskInPg(q, task), { critical: false });
+  }
+}
+
+export function seedDefaultCloudTasksIfEmpty(): void {
+  const cnt = (db.prepare('SELECT COUNT(*) as c FROM ai_tasks').get() as { c: number }).c;
+  if (cnt > 0) return;
+  const nowIso = new Date().toISOString();
+  const defaults: CloudAiTaskDefinition[] = [
+    {
+      id: 'task-whale-poll',
+      taskType: 'WHALE_ONCHAIN_POLL',
+      symbol: 'ALL',
+      exchange: 'ALL',
+      marketType: 'PERPETUAL',
+      interval: '5m',
+      scheduleCron: '*/5 * * * *',
+      intervalSec: 180,
+      enabled: true,
+      priority: 1,
+      payloadJson: '{}',
+      nextRunAtUtc: nowIso,
+      lastRunAtUtc: null,
+      lastStatus: 'IDLE',
+      updatedAtUtc: nowIso,
+    },
+    {
+      id: 'task-market-scan',
+      taskType: 'MARKET_SCAN_DEEP',
+      symbol: 'BTC/USDT',
+      exchange: 'Binance',
+      marketType: 'PERPETUAL',
+      interval: '1h',
+      scheduleCron: '*/5 * * * *',
+      intervalSec: 300,
+      enabled: true,
+      priority: 2,
+      payloadJson: '{}',
+      nextRunAtUtc: nowIso,
+      lastRunAtUtc: null,
+      lastStatus: 'IDLE',
+      updatedAtUtc: nowIso,
+    },
+    {
+      id: 'task-ai-pipeline',
+      taskType: 'AI_SIGNAL_PIPELINE',
+      symbol: 'BTC/USDT',
+      exchange: 'Binance',
+      marketType: 'PERPETUAL',
+      interval: '1h',
+      scheduleCron: '*/15 * * * *',
+      intervalSec: 900,
+      enabled: true,
+      priority: 3,
+      payloadJson: '{}',
+      nextRunAtUtc: nowIso,
+      lastRunAtUtc: null,
+      lastStatus: 'IDLE',
+      updatedAtUtc: nowIso,
+    },
+    {
+      id: 'task-portfolio-reconcile',
+      taskType: 'PORTFOLIO_RECONCILE',
+      symbol: 'ALL',
+      exchange: 'ALL',
+      marketType: 'PERPETUAL',
+      interval: '1m',
+      scheduleCron: '*/5 * * * *',
+      intervalSec: 120,
+      enabled: true,
+      priority: 2,
+      payloadJson: '{}',
+      nextRunAtUtc: nowIso,
+      lastRunAtUtc: null,
+      lastStatus: 'IDLE',
+      updatedAtUtc: nowIso,
+    },
+    {
+      id: 'task-retention-prune',
+      taskType: 'RETENTION_PRUNE',
+      symbol: 'ALL',
+      exchange: 'ALL',
+      marketType: 'SPOT',
+      interval: '1d',
+      scheduleCron: '0 3 * * *',
+      intervalSec: 3600 * 6,
+      enabled: true,
+      priority: 8,
+      payloadJson: '{}',
+      nextRunAtUtc: new Date(Date.now() + 3600_000).toISOString(),
+      lastRunAtUtc: null,
+      lastStatus: 'IDLE',
+      updatedAtUtc: nowIso,
+    },
+  ];
+  for (const t of defaults) {
+    upsertCloudTask(t);
+  }
+}
+
+function mapQueueRow(r: Record<string, unknown>): CloudAiTaskQueueItem {
+  return {
+    id: String(r.id),
+    taskId: String(r.task_id),
+    taskType: String(r.task_type) as CloudTaskType,
+    idempotencyKey: String(r.idempotency_key),
+    status: String(r.status) as CloudQueueStatus,
+    priority: Number(r.priority),
+    payloadJson: String(r.payload_json ?? '{}'),
+    retryCount: Number(r.retry_count),
+    maxRetries: Number(r.max_retries),
+    nextRetryAtUtc: String(r.next_retry_at_utc),
+    lockedBy: r.locked_by ? String(r.locked_by) : null,
+    lockExpiresAtUtc: r.lock_expires_at_utc ? String(r.lock_expires_at_utc) : null,
+    createdAtUtc: String(r.created_at_utc),
+    startedAtUtc: r.started_at_utc ? String(r.started_at_utc) : null,
+    completedAtUtc: r.completed_at_utc ? String(r.completed_at_utc) : null,
+    lastError: r.last_error ? String(r.last_error) : null,
+  };
+}
+
+export function enqueueCloudQueueItem(item: CloudAiTaskQueueItem): {
+  enqueued: boolean;
+  item: CloudAiTaskQueueItem;
+} {
+  const existing = db
+    .prepare('SELECT * FROM ai_task_queue WHERE idempotency_key = ?')
+    .get(item.idempotencyKey) as Record<string, unknown> | undefined;
+  if (existing) {
+    return { enqueued: false, item: mapQueueRow(existing) };
+  }
+  db.prepare(`
+    INSERT INTO ai_task_queue (
+      id, task_id, task_type, idempotency_key, status, priority, payload_json,
+      retry_count, max_retries, next_retry_at_utc, locked_by, lock_expires_at_utc,
+      created_at_utc, started_at_utc, completed_at_utc, last_error
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    item.id,
+    item.taskId,
+    item.taskType,
+    item.idempotencyKey,
+    item.status,
+    item.priority,
+    item.payloadJson,
+    item.retryCount,
+    item.maxRetries,
+    item.nextRetryAtUtc,
+    item.lockedBy,
+    item.lockExpiresAtUtc,
+    item.createdAtUtc,
+    item.startedAtUtc,
+    item.completedAtUtc,
+    item.lastError,
+  );
+  if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    enqueuePgSync(`enqueueCloudQueue:${item.id}`, (q) => upsertCloudQueueItemInPg(q, item), { critical: false });
+  }
+  return { enqueued: true, item };
+}
+
+export function claimNextDueCloudQueueItems(
+  runnerId: string,
+  limit = 4,
+  lockLeaseMs = 25_000,
+): CloudAiTaskQueueItem[] {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const leaseIso = new Date(nowMs + Math.max(5000, lockLeaseMs)).toISOString();
+  return runInTransaction(() => {
+    const candidates = db
+      .prepare(
+        `SELECT * FROM ai_task_queue
+         WHERE (status IN ('PENDING', 'RETRY') AND next_retry_at_utc <= ?)
+            OR (status = 'RUNNING' AND lock_expires_at_utc IS NOT NULL AND lock_expires_at_utc <= ?)
+         ORDER BY priority ASC, created_at_utc ASC
+         LIMIT ?`,
+      )
+      .all(nowIso, nowIso, Math.max(1, Math.min(20, limit))) as Array<Record<string, unknown>>;
+
+    const claimed: CloudAiTaskQueueItem[] = [];
+    for (const raw of candidates) {
+      const item = mapQueueRow(raw);
+      db.prepare(
+        `UPDATE ai_task_queue
+         SET status = 'RUNNING', locked_by = ?, lock_expires_at_utc = ?, started_at_utc = COALESCE(started_at_utc, ?)
+         WHERE id = ?`,
+      ).run(runnerId, leaseIso, nowIso, item.id);
+      const updated: CloudAiTaskQueueItem = {
+        ...item,
+        status: 'RUNNING',
+        lockedBy: runnerId,
+        lockExpiresAtUtc: leaseIso,
+        startedAtUtc: item.startedAtUtc ?? nowIso,
+      };
+      claimed.push(updated);
+      if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+        enqueuePgSync(`claimQueue:${updated.id}`, (q) => upsertCloudQueueItemInPg(q, updated), { critical: false });
+      }
+    }
+    return claimed;
+  });
+}
+
+export function updateCloudQueueItemState(item: CloudAiTaskQueueItem): void {
+  db.prepare(`
+    UPDATE ai_task_queue
+    SET status = ?, retry_count = ?, next_retry_at_utc = ?, locked_by = ?,
+        lock_expires_at_utc = ?, completed_at_utc = ?, last_error = ?
+    WHERE id = ?
+  `).run(
+    item.status,
+    item.retryCount,
+    item.nextRetryAtUtc,
+    item.lockedBy,
+    item.lockExpiresAtUtc,
+    item.completedAtUtc,
+    item.lastError,
+    item.id,
+  );
+  if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    enqueuePgSync(`updateQueue:${item.id}`, (q) => upsertCloudQueueItemInPg(q, item), { critical: false });
+  }
+}
+
+export function getCloudQueueSummary(): {
+  pending: number;
+  running: number;
+  retry: number;
+  completedRecent: number;
+  deadLetter: number;
+} {
+  const rows = db
+    .prepare('SELECT status, COUNT(*) as c FROM ai_task_queue GROUP BY status')
+    .all() as Array<{ status: string; c: number }>;
+  const counts: Record<string, number> = {};
+  for (const r of rows) counts[r.status] = Number(r.c);
+  return {
+    pending: counts.PENDING ?? 0,
+    running: counts.RUNNING ?? 0,
+    retry: counts.RETRY ?? 0,
+    completedRecent: counts.COMPLETED ?? 0,
+    deadLetter: counts.DEAD_LETTER ?? 0,
+  };
+}
+
+export function insertCloudResult(rec: CloudAiResultRecord): void {
+  db.prepare(`
+    INSERT OR REPLACE INTO ai_results (
+      id, task_id, queue_id, task_type, symbol, verdict, confidence_score,
+      summary_text, payload_json, expires_at_utc, created_at_utc
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    rec.id,
+    rec.taskId,
+    rec.queueId,
+    rec.taskType,
+    rec.symbol,
+    rec.verdict,
+    rec.confidenceScore,
+    rec.summaryText,
+    rec.payloadJson,
+    rec.expiresAtUtc,
+    rec.createdAtUtc,
+  );
+  if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    enqueuePgSync(`insertCloudResult:${rec.id}`, (q) => insertCloudResultInPg(q, rec), { critical: false });
+  }
+}
+
+export function listCloudResults(limit = 20): CloudAiResultRecord[] {
+  const rows = db
+    .prepare('SELECT * FROM ai_results ORDER BY created_at_utc DESC LIMIT ?')
+    .all(Math.max(1, Math.min(100, limit))) as Array<Record<string, unknown>>;
+  return rows.map((r) => ({
+    id: String(r.id),
+    taskId: String(r.task_id),
+    queueId: r.queue_id ? String(r.queue_id) : null,
+    taskType: String(r.task_type) as CloudTaskType,
+    symbol: String(r.symbol),
+    verdict: String(r.verdict),
+    confidenceScore: r.confidence_score != null ? Number(r.confidence_score) : null,
+    summaryText: String(r.summary_text),
+    payloadJson: String(r.payload_json ?? '{}'),
+    expiresAtUtc: String(r.expires_at_utc),
+    createdAtUtc: String(r.created_at_utc),
+  }));
+}
+
+export function insertSystemEvent(ev: CloudSystemEventRecord): boolean {
+  if (ev.dedupeKey) {
+    const dup = db
+      .prepare('SELECT id FROM system_events WHERE dedupe_key = ?')
+      .get(ev.dedupeKey) as { id: string } | undefined;
+    if (dup) return false;
+  }
+  db.prepare(`
+    INSERT INTO system_events (
+      id, event_type, severity, source, title, details, payload_json, dedupe_key, created_at_utc
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    ev.id,
+    ev.eventType,
+    ev.severity,
+    ev.source,
+    ev.title,
+    ev.details,
+    ev.payloadJson,
+    ev.dedupeKey,
+    ev.createdAtUtc,
+  );
+  if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    enqueuePgSync(`insertSystemEvent:${ev.id}`, (q) => insertSystemEventInPg(q, ev), { critical: false });
+  }
+  return true;
+}
+
+export function listSystemEvents(limit = 25): CloudSystemEventRecord[] {
+  const rows = db
+    .prepare('SELECT * FROM system_events ORDER BY created_at_utc DESC LIMIT ?')
+    .all(Math.max(1, Math.min(100, limit))) as Array<Record<string, unknown>>;
+  return rows.map((r) => ({
+    id: String(r.id),
+    eventType: String(r.event_type),
+    severity: (String(r.severity) as CloudSystemEventRecord['severity']) || 'INFO',
+    source: String(r.source),
+    title: String(r.title),
+    details: String(r.details),
+    payloadJson: String(r.payload_json ?? '{}'),
+    dedupeKey: r.dedupe_key ? String(r.dedupe_key) : null,
+    createdAtUtc: String(r.created_at_utc),
+  }));
+}
+
+export function insertExecutionLog(log: CloudExecutionLogRecord): void {
+  db.prepare(`
+    INSERT INTO execution_logs (
+      id, task_id, queue_id, runner_id, status, duration_ms, api_calls_used, message, created_at_utc
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    log.id,
+    log.taskId,
+    log.queueId,
+    log.runnerId,
+    log.status,
+    log.durationMs,
+    log.apiCallsUsed,
+    log.message,
+    log.createdAtUtc,
+  );
+  if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    enqueuePgSync(`insertExecutionLog:${log.id}`, (q) => insertExecutionLogInPg(q, log), { critical: false });
+  }
+}
+
+export function listExecutionLogs(limit = 25): CloudExecutionLogRecord[] {
+  const rows = db
+    .prepare('SELECT * FROM execution_logs ORDER BY created_at_utc DESC LIMIT ?')
+    .all(Math.max(1, Math.min(100, limit))) as Array<Record<string, unknown>>;
+  return rows.map((r) => ({
+    id: String(r.id),
+    taskId: r.task_id ? String(r.task_id) : null,
+    queueId: r.queue_id ? String(r.queue_id) : null,
+    runnerId: String(r.runner_id),
+    status: (String(r.status) as CloudExecutionLogRecord['status']) || 'SUCCESS',
+    durationMs: Number(r.duration_ms),
+    apiCallsUsed: Number(r.api_calls_used),
+    message: String(r.message),
+    createdAtUtc: String(r.created_at_utc),
+  }));
+}
+
+export function getTodayUsageMetric(
+  metricDate = new Date().toISOString().slice(0, 10),
+  scope = 'global',
+): CloudUsageMetricRecord {
+  const row = db
+    .prepare('SELECT * FROM usage_metrics WHERE metric_date = ? AND scope = ?')
+    .get(metricDate, scope) as Record<string, unknown> | undefined;
+  if (!row) {
+    return {
+      metricDate,
+      scope,
+      aiCallsCount: 0,
+      exchangeProbesCount: 0,
+      pushSentCount: 0,
+      dbWritesCount: 0,
+      estimatedUnits: 0,
+      updatedAtUtc: new Date().toISOString(),
+    };
+  }
+  return {
+    metricDate: String(row.metric_date),
+    scope: String(row.scope),
+    aiCallsCount: Number(row.ai_calls_count),
+    exchangeProbesCount: Number(row.exchange_probes_count),
+    pushSentCount: Number(row.push_sent_count),
+    dbWritesCount: Number(row.db_writes_count),
+    estimatedUnits: Number(row.estimated_units),
+    updatedAtUtc: String(row.updated_at_utc),
+  };
+}
+
+export function incrementUsageMetric(deltas: {
+  aiCalls?: number;
+  exchangeProbes?: number;
+  pushSent?: number;
+  dbWrites?: number;
+  scope?: string;
+}): CloudUsageMetricRecord {
+  const metricDate = new Date().toISOString().slice(0, 10);
+  const scope = deltas.scope ?? 'global';
+  const cur = getTodayUsageMetric(metricDate, scope);
+  const next: CloudUsageMetricRecord = {
+    metricDate,
+    scope,
+    aiCallsCount: cur.aiCallsCount + Math.max(0, deltas.aiCalls ?? 0),
+    exchangeProbesCount: cur.exchangeProbesCount + Math.max(0, deltas.exchangeProbes ?? 0),
+    pushSentCount: cur.pushSentCount + Math.max(0, deltas.pushSent ?? 0),
+    dbWritesCount: cur.dbWritesCount + Math.max(0, deltas.dbWrites ?? 0),
+    estimatedUnits: Number(
+      (
+        (cur.aiCallsCount + Math.max(0, deltas.aiCalls ?? 0)) * 2 +
+        (cur.exchangeProbesCount + Math.max(0, deltas.exchangeProbes ?? 0)) * 0.25 +
+        (cur.pushSentCount + Math.max(0, deltas.pushSent ?? 0)) * 0.5 +
+        (cur.dbWritesCount + Math.max(0, deltas.dbWrites ?? 0)) * 0.1
+      ).toFixed(2),
+    ),
+    updatedAtUtc: new Date().toISOString(),
+  };
+  db.prepare(`
+    INSERT OR REPLACE INTO usage_metrics (
+      metric_date, scope, ai_calls_count, exchange_probes_count,
+      push_sent_count, db_writes_count, estimated_units, updated_at_utc
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    next.metricDate,
+    next.scope,
+    next.aiCallsCount,
+    next.exchangeProbesCount,
+    next.pushSentCount,
+    next.dbWritesCount,
+    next.estimatedUnits,
+    next.updatedAtUtc,
+  );
+  if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    enqueuePgSync('incrementUsageMetric', (q) => upsertUsageMetricInPg(q, next), { critical: false });
+  }
+  return next;
+}
+
+export function upsertWebPushSubscription(params: {
+  endpoint: string;
+  p256dh: string;
+  authSecret: string;
+  userAgent?: string;
+  platform?: string;
+  actor?: string;
+}): WebPushSubscriptionRecord {
+  const nowIso = new Date().toISOString();
+  const existing = db
+    .prepare('SELECT id, created_at_utc FROM web_push_subscriptions WHERE endpoint = ?')
+    .get(params.endpoint) as { id: string; created_at_utc: string } | undefined;
+  const record: WebPushSubscriptionRecord = {
+    id: existing?.id ?? `PUSH-${crypto.createHash('sha256').update(params.endpoint).digest('hex').slice(0, 12).toUpperCase()}`,
+    endpoint: params.endpoint,
+    p256dh: params.p256dh,
+    authSecret: params.authSecret,
+    userAgent: (params.userAgent ?? '').slice(0, 180),
+    platform: (params.platform ?? 'web').slice(0, 48),
+    actor: (params.actor ?? 'OPERATOR').slice(0, 64),
+    enabled: true,
+    failureCount: 0,
+    lastDeliveredAtUtc: null,
+    createdAtUtc: existing?.created_at_utc ?? nowIso,
+    updatedAtUtc: nowIso,
+  };
+  db.prepare(`
+    INSERT OR REPLACE INTO web_push_subscriptions (
+      id, endpoint, p256dh, auth_secret, user_agent, platform, actor,
+      enabled, failure_count, last_delivered_at_utc, created_at_utc, updated_at_utc
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    record.id,
+    record.endpoint,
+    record.p256dh,
+    record.authSecret,
+    record.userAgent,
+    record.platform,
+    record.actor,
+    1,
+    0,
+    record.lastDeliveredAtUtc,
+    record.createdAtUtc,
+    record.updatedAtUtc,
+  );
+  if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    enqueuePgSync('upsertWebPushSubscription', (q) => upsertWebPushSubscriptionInPg(q, record), { critical: false });
+  }
+  return record;
+}
+
+export function deactivateWebPushSubscription(endpoint: string): boolean {
+  const info = db
+    .prepare('UPDATE web_push_subscriptions SET enabled = 0, updated_at_utc = ? WHERE endpoint = ?')
+    .run(new Date().toISOString(), endpoint);
+  return Number(info.changes ?? 0) > 0;
+}
+
+export function recordWebPushDeliveryAttempt(endpoint: string, ok: boolean): void {
+  const nowIso = new Date().toISOString();
+  if (ok) {
+    db.prepare(
+      'UPDATE web_push_subscriptions SET failure_count = 0, last_delivered_at_utc = ?, updated_at_utc = ? WHERE endpoint = ?',
+    ).run(nowIso, nowIso, endpoint);
+  } else {
+    db.prepare(
+      `UPDATE web_push_subscriptions
+       SET failure_count = failure_count + 1,
+           enabled = CASE WHEN failure_count + 1 >= 3 THEN 0 ELSE enabled END,
+           updated_at_utc = ?
+       WHERE endpoint = ?`,
+    ).run(nowIso, endpoint);
+  }
+}
+
+export function listActiveWebPushSubscriptions(limit = 50): WebPushSubscriptionRecord[] {
+  const rows = db
+    .prepare('SELECT * FROM web_push_subscriptions WHERE enabled = 1 ORDER BY updated_at_utc DESC LIMIT ?')
+    .all(Math.max(1, Math.min(200, limit))) as Array<Record<string, unknown>>;
+  return rows.map((r) => ({
+    id: String(r.id),
+    endpoint: String(r.endpoint),
+    p256dh: String(r.p256dh),
+    authSecret: String(r.auth_secret),
+    userAgent: String(r.user_agent ?? ''),
+    platform: String(r.platform ?? 'web'),
+    actor: String(r.actor ?? 'OPERATOR'),
+    enabled: Number(r.enabled) === 1,
+    failureCount: Number(r.failure_count),
+    lastDeliveredAtUtc: r.last_delivered_at_utc ? String(r.last_delivered_at_utc) : null,
+    createdAtUtc: String(r.created_at_utc),
+    updatedAtUtc: String(r.updated_at_utc),
+  }));
+}
+
+export function pruneExpiredCloudRecords(retentionDays = 7): {
+  deletedResults: number;
+  deletedLogs: number;
+  deletedEvents: number;
+  deletedQueue: number;
+} {
+  const nowIso = new Date().toISOString();
+  const cutoffIso = new Date(Date.now() - Math.max(1, retentionDays) * 86_400_000).toISOString();
+  const res1 = db.prepare('DELETE FROM ai_results WHERE expires_at_utc <= ?').run(nowIso);
+  const res2 = db.prepare('DELETE FROM execution_logs WHERE created_at_utc <= ?').run(cutoffIso);
+  const res3 = db.prepare('DELETE FROM system_events WHERE created_at_utc <= ?').run(cutoffIso);
+  const res4 = db
+    .prepare("DELETE FROM ai_task_queue WHERE status IN ('COMPLETED', 'DEAD_LETTER') AND created_at_utc <= ?")
+    .run(cutoffIso);
+  return {
+    deletedResults: Number(res1.changes ?? 0),
+    deletedLogs: Number(res2.changes ?? 0),
+    deletedEvents: Number(res3.changes ?? 0),
+    deletedQueue: Number(res4.changes ?? 0),
+  };
+}
+
 
 

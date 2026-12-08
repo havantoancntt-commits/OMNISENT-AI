@@ -1,43 +1,36 @@
-# Security Architecture & Hardening Guide
+# Security Architecture & Hardening Guide — OMNISENT-AI
 
-## 1. Authentication & Role-Based Access Control (RBAC)
+## 1. Zero Frontend Secret Exposure
+- All sensitive keys (`GEMINI_API_KEY`, `OMNISENT_ADMIN_TOKEN`, `VAULT_ENCRYPTION_KEY`, `CRON_SECRET`, `DATABASE_URL`, `UPSTASH_REDIS_REST_TOKEN`, `VAPID_PRIVATE_KEY`, Exchange API secrets) reside strictly on the server or in Cloud Secrets.
+- Only the public **VAPID public key** (explicitly designed to be public per RFC 8292) is fetched by the client from `GET /api/notifications/push/vapid-key` to subscribe via `PushManager.subscribe()`.
 
-OMNISENT AI enforces hierarchical roles in `/server/security.ts`:
+---
 
-| Role | Capabilities |
+## 2. Authentication, RBAC & Brute-Force Protection
+
+Hierarchical roles enforced in `/server/security.ts`:
+
+| Role | Key Capabilities |
 |---|---|
-| `PUBLIC_READ` | Health checks, public market tickers, candles, order book, portfolio/agent read views |
-| `TRADER` | Order preview/submit (`PAPER`), close/edit positions, Smart Run, AI synthesis & copilot, auto-trade cycle/proposals |
-| `RISK_OFFICER` | Risk Engine parameters, auto-execution config, execution reconciliation, trading mode transitions, emergency stop |
-| `EXCHANGE_ADMIN` | Exchange credential verification, vault storage, disconnect |
-| `SYSTEM_ADMIN` | Full access including session reset (`/api/session/reset`) and agent lifecycle control |
+| `PUBLIC_READ` | Health checks (`/api/health`), public market tickers/candles/quotes, VAPID public key (`GET /api/notifications/push/vapid-key`) |
+| `TRADER` | Order preview/submit (`PAPER`), position management, Smart Run, AI synthesis/copilot, cloud status (`GET /api/cloud/status`), manual cloud task trigger (`POST /api/cloud/tasks/:id/run`), push subscribe/test (`POST /api/notifications/push/subscribe\|unsubscribe\|test`), user settings (`GET/PUT /api/settings/user`) |
+| `RISK_OFFICER` | Risk parameters, auto-execution config, reconciliation, emergency stop, trading mode changes, cloud task toggle (`POST /api/cloud/tasks/:id/toggle`) |
+| `EXCHANGE_ADMIN` | Exchange credential verification, AES-256-GCM vault storage, disconnect |
+| `SYSTEM_ADMIN` | Full access including session reset (`/api/session/reset`), DB migrate/sync (`/api/admin/db/*`), manual cloud cron cycle (`POST /api/cloud/cron`), and passphrase/revoke-all |
 
-### Token Configuration & Operator Claim Flow
-- **Environment Tokens**: Set `OMNISENT_ADMIN_TOKEN`, `OMNISENT_RISK_TOKEN`, `OMNISENT_EXCHANGE_TOKEN`, and/or `OMNISENT_TRADER_TOKEN` (verified with `crypto.timingSafeEqual`).
-- **Interactive Claim Flow**: In local development without env tokens, `POST /api/auth/claim` allows claiming a first-run `SYSTEM_ADMIN` credential hashed with `scrypt` (`auth_credentials` table). Once claimed, `/api/auth/claim` permanently locks (`409 Conflict`) and mutating endpoints require authentication.
-- **In-Memory Client Token Storage**: Browser sessions (`src/lib/apiClient.ts`) store bearer tokens strictly in JavaScript memory—never in `localStorage`, `sessionStorage`, or non-HttpOnly cookies.
+- **Timing-Safe Cron Auth**: External schedulers (`POST /api/cloud/cron`, `POST /api/auto-trade/cron`) accept `X-Cron-Secret` or `Authorization: Bearer` validated against `CRON_SECRET` via `crypto.timingSafeEqual`, or a `SYSTEM_ADMIN` Bearer token. Fails closed (`503`/`401`) if unconfigured in production.
+- **Brute-Force Lockout & Session Security**: 5 failed `/api/auth/login` attempts trigger a 5-minute `429` lockout + `CRITICAL AUTH_BRUTE_FORCE_LOCKOUT` audit record. Client tokens live solely in JS RAM (`src/lib/apiClient.ts`) and never touch `localStorage`.
 
-## 2. Fail-Closed Production Startup
+---
 
-When `NODE_ENV=production` or `VERCEL_ENV=production` (unless `ALLOW_UNAUTH_DEV=1` is set intentionally for local debugging):
-- `validateSecurityStartupConfig()` refuses to start if `OMNISENT_ADMIN_TOKEN` is missing or shorter than 16 characters.
-- `cryptoVault.ts` refuses to operate without a persistent `VAULT_ENCRYPTION_KEY` (>= 16 characters).
+## 3. Web Push Cryptography & SSRF Guard (`server/webPushCrypto.ts`)
+- **Zero External Push Dependencies**: Implements RFC 8292 (`ES256` VAPID JWT signed with P-256 ECDSA) and RFC 8291 (`aes128gcm` HTTP ECE with ephemeral ECDH P-256, HKDF-SHA256, and AES-128-GCM authenticated encryption) using Node's native `node:crypto`.
+- **Push Endpoint SSRF Guard (`validateWebPushEndpoint`)**: Rejects non-`https:` URLs, embedded credentials, `localhost`, loopback (`127.0.0.1`, `::1`), cloud metadata (`169.254.169.254`), `.local`/`.internal`, and private RFC1918/IPv6 ranges before persisting or transmitting any push payload.
+- **Auto-Hygiene**: Subscriptions returning `404`/`410` or `>= 3` consecutive delivery errors are automatically deactivated (`enabled = 0`).
 
-## 3. Exchange API Vault & Zero-Withdrawal Guard
+---
 
-- Credentials are encrypted at rest with **AES-256-GCM** using HKDF/SHA-256 derived keys and verified authentication tags.
-- `exchangeAuth.ts` enforces strict **Zero-Withdrawal Custody** across Binance, Bybit, OKX, Coinbase, Kraken, KuCoin, Gate.io, Bitget, MEXC, HTX, and Deribit. Any credential exhibiting withdrawal/transfer scopes is rejected.
-- `redactSecrets()` masks Bearer tokens, query keys (`apiKey`, `secret`, `signature`, `passphrase`, `token`), Google API keys, and PostgreSQL/Redis connection credentials before logging or returning error text.
-
-## 4. Transport, Origin & Abuse Protections
-
-- Security response headers (`X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Permissions-Policy`, `Content-Security-Policy`, and `Strict-Transport-Security` over HTTPS).
-- Origin-validated CORS (`APP_URL`, `ALLOWED_ORIGIN`, same-host, and explicit `ALLOW_CLOUD_RUN_CORS=1` opt-in for strict prod).
-- Global JSON body limit (`512kb`), request timeout (`REQUEST_TIMEOUT_MS`), WebSocket handshake token validation + `16kb` frame ceiling, and modular sliding-window rate limiting (`UpstashRedisRestRateLimitStore` with `InMemoryRateLimitStore` fallback).
-- Sanitized error middleware stripping stack traces on malformed JSON or unhandled errors.
-
-## 5. AI Safety & Grounding Defenses
-
-- User prompts and market context passed to `server/geminiService.ts` are sanitized (`sanitizeUntrustedText`) and wrapped inside explicit `<UNTRUSTED_USER_QUESTION>` and `<UNTRUSTED_MARKET_DATA>` delimiters.
-- Grounding URLs returned by external search tools pass `isSafeExternalGroundingUrl()` requiring strict `https:` protocol, no embedded credentials, and rejecting `localhost`, loopback (`127.0.0.1`, `::1`), link-local metadata (`169.254.169.254`), and private RFC1918/CGNAT ranges.
-- AI invocations enforce concurrency (`AI_MAX_CONCURRENT`), hourly quota (`AI_MAX_CALLS_PER_HOUR`), and a 20-second timeout; outputs remain advisory and cannot bypass the deterministic Risk Engine.
+## 4. Database, Audit Immutability & Fail-Closed Guards
+- **PostgreSQL Row Level Security (RLS)**: Enabled in `004_always_on_cloud_engine.sql` on all user settings, cloud task queues, results, metrics, push subscriptions, and auth tables to block anonymous PostgREST access.
+- **Cryptographic SHA-256 Audit Chain**: `audit_logs` records store `prev_hash` and `record_hash` protected by SQLite & PostgreSQL `BEFORE UPDATE`/`DELETE` abort triggers (`GET /api/audit-logs/verify`).
+- **Exchange Vault & AI Safety**: AES-256-GCM vault rejects withdrawal-capable API keys; Gemini prompts isolate untrusted data inside XML fences and sanitize grounding URLs; `redactSecrets()` masks tokens, keys, and DB URLs before logging or error responses.

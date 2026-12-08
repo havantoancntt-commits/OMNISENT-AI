@@ -131,7 +131,7 @@ export const LiveSparkline: React.FC<LiveSparklineProps> = ({
       <path d={geom.areaPath} fill={`url(#${gradId})`} />
       <path d={geom.linePath} fill="none" stroke={strokeColor} strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
       {pulseLive && (
-        <circle cx={geom.lastX} cy={geom.lastY} r="4.2" fill={strokeColor} opacity="0.24" />
+        <circle cx={geom.lastX} cy={geom.lastY} r="3.6" fill={strokeColor} className="animate-live-ping" />
       )}
       <circle cx={geom.lastX} cy={geom.lastY} r="1.9" fill={strokeColor} />
     </svg>
@@ -341,9 +341,10 @@ export const OrderBookDepthChart: React.FC<OrderBookDepthChartProps> = ({
           x2={midX}
           y2={bottomY}
           stroke="#22d3ee"
-          strokeDasharray="3 3"
+          strokeDasharray="4 4"
           strokeWidth="1"
-          opacity="0.7"
+          className="animate-flow-dash"
+          opacity="0.75"
         />
 
         <path d={bidSvg.areaD} fill="url(#bidDepthFill)" />
@@ -520,7 +521,15 @@ export const CapitalFlowRealtimeChart: React.FC<CapitalFlowRealtimeChartProps> =
                 {minD.toFixed(0)}%
               </text>
 
-              <path d={spotPath} fill="none" stroke="#22d3ee" strokeWidth="1.5" strokeDasharray="4 3" opacity="0.8" />
+              <path
+                d={spotPath}
+                fill="none"
+                stroke="#22d3ee"
+                strokeWidth="1.5"
+                strokeDasharray="4 4"
+                className="animate-flow-dash"
+                opacity="0.82"
+              />
               <path d={deltaPath} fill="none" stroke="#10b981" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
 
               {activePt && (
@@ -534,6 +543,9 @@ export const CapitalFlowRealtimeChart: React.FC<CapitalFlowRealtimeChartProps> =
                     strokeDasharray="2 2"
                     strokeWidth="1"
                   />
+                  {hoverIdx === null && (
+                    <circle cx={toX(activeIdx)} cy={toYDelta(activePt.altMinusMajorPct)} r="5" fill="#10b981" className="animate-live-ping" />
+                  )}
                   <circle cx={toX(activeIdx)} cy={toYDelta(activePt.altMinusMajorPct)} r="3.5" fill="#10b981" stroke="#070B12" strokeWidth="1.2" />
                   <circle cx={toX(activeIdx)} cy={toYSpot(activePt.spotSharePct)} r="3" fill="#22d3ee" stroke="#070B12" strokeWidth="1.2" />
                 </>
@@ -705,6 +717,9 @@ export const WhalePressureChart: React.FC<WhalePressureChartProps> = ({
                     strokeDasharray="2 2"
                     strokeWidth="1"
                   />
+                  {hoverIdx === null && (
+                    <circle cx={toX(activeIdx)} cy={toY(activePt.smartScore)} r="5" fill="#10b981" className="animate-live-ping" />
+                  )}
                   <circle cx={toX(activeIdx)} cy={toY(activePt.smartScore)} r="3.4" fill="#10b981" stroke="#070B12" strokeWidth="1" />
                   <circle cx={toX(activeIdx)} cy={toY(activePt.riskScore)} r="3.2" fill="#f43f5e" stroke="#070B12" strokeWidth="1" />
                 </>
@@ -825,19 +840,20 @@ export const AgentCouncilVotesChart: React.FC<AgentCouncilVotesChartProps> = ({
       <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-4 lg:grid-cols-7">
         {stats.departments.map((dept) => {
           const onlinePct = dept.total > 0 ? (dept.online / dept.total) * 100 : 0;
+          const deptLabel = t(`agents.cat.${dept.category}` as Parameters<typeof t>[0]) || dept.category;
           return (
             <div
               key={dept.category}
-              className="rounded-lg border border-slate-800/70 bg-[#070B12] p-2.5 font-mono tabular-nums"
+              className="rounded-lg border border-slate-800/75 bg-[#070B12] p-2.5 tabular-nums"
             >
-              <div className="flex items-center justify-between gap-1 text-[10px]">
-                <span className="truncate font-semibold text-slate-300">{dept.category}</span>
-                <span className="text-cyan-300">
+              <div className="flex items-center justify-between gap-1 text-[11px]">
+                <span className="truncate font-medium text-slate-200">{deptLabel}</span>
+                <span className="shrink-0 font-mono text-[10px] font-semibold text-cyan-300">
                   {dept.online}/{dept.total}
                 </span>
               </div>
-              <p className="mt-1 text-xs font-semibold text-emerald-400">
-                {t('chart.councilWinAvg')} {dept.avgHealthPct.toFixed(0)}%
+              <p className="mt-1 font-mono text-xs font-semibold text-emerald-400">
+                {dept.avgHealthPct.toFixed(0)}%
               </p>
               <svg className="mt-1.5 h-1.5 w-full overflow-hidden rounded bg-slate-800" viewBox="0 0 100 4" preserveAspectRatio="none" aria-hidden="true">
                 <rect x="0" y="0" width={dept.avgHealthPct} height="4" className="fill-cyan-400" />
@@ -1168,17 +1184,31 @@ export const WhaleTransferFlowChart: React.FC<WhaleTransferFlowChartProps> = ({
               />
             )}
             {activeBucket && (
-              <circle
-                cx={padL + (activeBucketIdx + 0.5) * bucketStep}
-                cy={
-                  zeroY -
-                  ((cumulativeNetSeries[activeBucketIdx] ?? 0) / Math.max(1, maxAbsCum)) * halfH
-                }
-                r="3.8"
-                fill="#22d3ee"
-                stroke="#070B12"
-                strokeWidth="1.4"
-              />
+              <>
+                {hoverBucketIdx === null && (
+                  <circle
+                    cx={padL + (activeBucketIdx + 0.5) * bucketStep}
+                    cy={
+                      zeroY -
+                      ((cumulativeNetSeries[activeBucketIdx] ?? 0) / Math.max(1, maxAbsCum)) * halfH
+                    }
+                    r="5.5"
+                    fill="#22d3ee"
+                    className="animate-live-ping"
+                  />
+                )}
+                <circle
+                  cx={padL + (activeBucketIdx + 0.5) * bucketStep}
+                  cy={
+                    zeroY -
+                    ((cumulativeNetSeries[activeBucketIdx] ?? 0) / Math.max(1, maxAbsCum)) * halfH
+                  }
+                  r="3.8"
+                  fill="#22d3ee"
+                  stroke="#070B12"
+                  strokeWidth="1.4"
+                />
+              </>
             )}
           </svg>
         )

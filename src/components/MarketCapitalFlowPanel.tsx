@@ -238,8 +238,11 @@ export const MarketCapitalFlowPanel: React.FC<MarketCapitalFlowPanelProps> = ({
               <p className={`mt-1 font-display text-sm font-semibold ${getRotationTone(flowData.rotationRegime)}`}>
                 {t(`marketFlow.regime.${flowData.rotationRegime}`)}
               </p>
-              <p className="mt-1 truncate text-[11px] text-slate-400" title={flowData.summaryText}>
-                {flowData.summaryText}
+              <p
+                className="mt-1 truncate text-[11px] text-slate-400"
+                title={flowData.summaryText.replace(/^Regime\s+[A-Z0-9_]+:\s*/i, '')}
+              >
+                {flowData.summaryText.replace(/^Regime\s+[A-Z0-9_]+:\s*/i, '')}
               </p>
             </div>
 

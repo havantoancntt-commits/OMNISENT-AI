@@ -31,6 +31,7 @@ import {
   validateLiveQuoteTick,
 } from './priceFeedGuard.ts';
 import {
+  computeCandleVwapBands,
   computeCandleVwapSeries,
   computeChartPriceDomain,
   computeEmaSeries,
@@ -192,6 +193,14 @@ import {
   evaluateStrategyHealthFromOutcomes,
   filterViableBacktestEntries,
 } from './strategyPruner.ts';
+import {
+  computeCrossAssetRelativeAlpha,
+  computeInstitutionalEdgeMatrix,
+} from './macroAlphaMoat.ts';
+import {
+  easeOutCubicProgress,
+  interpolateNumericStep,
+} from './realtimeCharts.ts';
 import { PaperSimulatedExecutionAdapter } from '../../server/executionAdapter.ts';
 import type {
   Candle,
@@ -9065,6 +9074,515 @@ test('computePositionTelemetry anchors rMultiple on initialStopLoss when trailin
   const tel = computePositionTelemetry(trailedPos, openedMs + 30 * 60_000);
   assert.equal(tel.rMultiple, 1);
 });
+
+test('computeCrossAssetRelativeAlpha accurately classifies BENCHMARK_SELF, INSUFFICIENT_DATA, DECOUPLED_ALPHA_LEADER, and BTC_HEADWIND_TRAP', () => {
+  const nowMs = Date.UTC(2026, 6, 1, 12, 0, 0);
+  const hourMs = 3600_000;
+
+  const makeSeries = (start: number, stepRetFn: (i: number) => number, count = 48): Candle[] => {
+    const out: Candle[] = [];
+    let p = start;
+    for (let i = count - 1; i >= 0; i -= 1) {
+      const idx = count - 1 - i;
+      const open = p;
+      const close = Number((open * (1 + stepRetFn(idx))).toFixed(4));
+      out.push({
+        timestamp: nowMs - i * hourMs,
+        open,
+        high: Math.max(open, close) * 1.003,
+        low: Math.min(open, close) * 0.997,
+        close,
+        volume: 10_000 + idx * 120,
+      });
+      p = close;
+    }
+    return out;
+  };
+
+  // 1. BENCHMARK_SELF
+  const btcUp = makeSeries(60_000, () => 0.002, 48);
+  const selfRes = computeCrossAssetRelativeAlpha({
+    symbol: 'BTC/USDT',
+    candles: btcUp,
+    btcCandles: btcUp,
+  });
+  assert.equal(selfRes.spilloverVerdict, 'BENCHMARK_SELF');
+  assert.equal(selfRes.betaToBtc, 1);
+  assert.equal(selfRes.idiosyncraticAlphaPct, 0);
+
+  // 2. INSUFFICIENT_DATA when overlap < 15
+  const shortAlt = makeSeries(150, () => 0.004, 12);
+  const shortRes = computeCrossAssetRelativeAlpha({
+    symbol: 'SOL/USDT',
+    candles: shortAlt,
+    btcCandles: btcUp,
+  });
+  assert.equal(shortRes.spilloverVerdict, 'INSUFFICIENT_DATA');
+  assert.equal(shortRes.betaToBtc, null);
+
+  // 3. DECOUPLED_ALPHA_LEADER: BTC flat/slightly down while SOL climbs sharply with orthogonal oscillations
+  const btcFlatDown = makeSeries(60_000, (i) => (i % 2 === 0 ? 0.002 : -0.0025), 48);
+  const solDecoupled = makeSeries(150, (i) => (i % 3 === 0 ? 0.012 : 0.004), 48);
+  const decoupledRes = computeCrossAssetRelativeAlpha({
+    symbol: 'SOL/USDT',
+    candles: solDecoupled,
+    btcCandles: btcFlatDown,
+  });
+  assert.equal(decoupledRes.spilloverVerdict, 'DECOUPLED_ALPHA_LEADER');
+  assert.ok((decoupledRes.idiosyncraticAlphaPct ?? 0) >= 1.2);
+  assert.equal(decoupledRes.confidenceAdjustment, 6);
+
+  // 4. BTC_HEADWIND_TRAP: strong correlated BTC downtrend drags high-beta alt down
+  const btcBear = makeSeries(65_000, (i) => -0.0045 + (i % 4 === 0 ? 0.001 : -0.001), 48);
+  const altDragged = makeSeries(3_200, (i) => -0.0065 + (i % 4 === 0 ? 0.0012 : -0.0012), 48);
+  const trapRes = computeCrossAssetRelativeAlpha({
+    symbol: 'ETH/USDT',
+    candles: altDragged,
+    btcCandles: btcBear,
+  });
+  assert.equal(trapRes.spilloverVerdict, 'BTC_HEADWIND_TRAP');
+  assert.equal(trapRes.btcTrendDirection, 'BEARISH');
+  assert.equal(trapRes.leverageCapMultiplier, 0.65);
+  assert.equal(trapRes.confidenceAdjustment, -10);
+});
+
+test('computeInstitutionalEdgeMatrix & computeQuantIntelligenceSnapshot populate 8 pillars totaling 100% weight and valid OptimalAiTradePlan', () => {
+  const nowMs = Date.UTC(2026, 6, 2, 12, 0, 0);
+  const ethCandles = makeTestCandles('ETH/USDT', 3200, 120, 3600_000, nowMs);
+  const btcCandles = makeTestCandles('BTC/USDT', 62000, 120, 3600_000, nowMs);
+  const ethTicker = makeValidTicker({
+    symbol: 'ETH/USDT',
+    baseAsset: 'ETH',
+    lastPrice: ethCandles[ethCandles.length - 1].close,
+    bidPrice: ethCandles[ethCandles.length - 1].close * 0.9998,
+    askPrice: ethCandles[ethCandles.length - 1].close * 1.0002,
+  });
+  const btcTicker = makeValidTicker({
+    symbol: 'BTC/USDT',
+    baseAsset: 'BTC',
+    lastPrice: btcCandles[btcCandles.length - 1].close,
+  });
+
+  const snap = computeQuantIntelligenceSnapshot({
+    candles: ethCandles,
+    ticker: ethTicker,
+    btcCandles,
+    btcTicker,
+    htfAlignment: 'ALIGNED_BULL',
+    winProbability: 0.62,
+    riskReward: 2.2,
+    riskConfig: DEFAULT_RISK_CONFIG,
+    accountEquityUsd: 100_000,
+  });
+
+  assert.ok(snap.crossAssetAlpha);
+  assert.ok(snap.edgeMatrix);
+  const matrix = snap.edgeMatrix!;
+  assert.equal(matrix.pillars.length, 8);
+  const totalWeight = matrix.pillars.reduce((acc, p) => acc + p.weightPct, 0);
+  assert.equal(totalWeight, 100);
+  assert.ok(matrix.netConvictionScore >= -100 && matrix.netConvictionScore <= 100);
+  assert.ok(matrix.pillarAgreementPct >= 0 && matrix.pillarAgreementPct <= 100);
+  assert.ok(matrix.optimalTradePlan);
+  const plan = matrix.optimalTradePlan!;
+  assert.ok(plan.riskReward >= DEFAULT_RISK_CONFIG.minRiskReward);
+  assert.ok(plan.recommendedLeverage >= 1 && plan.recommendedLeverage <= DEFAULT_RISK_CONFIG.maxLeverage);
+  assert.equal(plan.zeroStopHuntApplied, true);
+
+  // Also test standalone matrix call with explicit liquidationRadar
+  const liqRadar = computeLiquidationRadar({
+    candles: ethCandles,
+    ticker: ethTicker,
+    riskConfig: DEFAULT_RISK_CONFIG,
+  });
+  assert.ok(snap.quantV2);
+  assert.ok(snap.conformal);
+  const directMatrix = computeInstitutionalEdgeMatrix({
+    ticker: ethTicker,
+    candles: ethCandles,
+    htfAlignment: 'ALIGNED_BULL',
+    hurst: snap.hurst,
+    microstructure: snap.microstructure,
+    quantV2: snap.quantV2!,
+    conformal: snap.conformal!,
+    crossAssetAlpha: snap.crossAssetAlpha,
+    liquidationRadar: liqRadar,
+    riskConfig: DEFAULT_RISK_CONFIG,
+  });
+  assert.equal(directMatrix.pillars.length, 8);
+  assert.ok(directMatrix.optimalTradePlan);
+});
+
+test('computeCandleVwapBands preserves upper >= vwap >= lower invariant across all candles', () => {
+  const candles = makeTestCandles('SOL/USDT', 165, 60);
+  const bands = computeCandleVwapBands(candles, 20, 1.5);
+  assert.equal(bands.vwap.length, candles.length);
+  assert.equal(bands.upper.length, candles.length);
+  assert.equal(bands.lower.length, candles.length);
+  for (let i = 0; i < candles.length; i += 1) {
+    assert.ok(Number.isFinite(bands.vwap[i]));
+    assert.ok(bands.upper[i] >= bands.vwap[i]);
+    assert.ok(bands.vwap[i] >= bands.lower[i]);
+    assert.ok(bands.lower[i] >= 0);
+  }
+});
+
+test('evaluateAutoExecutionCandidate blocks BTC_HEADWIND_TRAP high-beta LONG without ORGANIC_SPOT_BREAKOUT', () => {
+  const nowMs = Date.now();
+  const ticker = makeValidTicker({
+    symbol: 'SOL/USDT',
+    baseAsset: 'SOL',
+    lastPrice: 150,
+    bidPrice: 149.95,
+    askPrice: 150.05,
+    spreadBps: 6.6,
+    volume24hUsd: 400_000_000,
+    timestampUtc: nowMs,
+  });
+  const candles = makeTestCandles('SOL/USDT', 150, 60, 3600_000, nowMs);
+  const quantIntel = computeQuantIntelligenceSnapshot({
+    candles,
+    ticker,
+    winProbability: 0.65,
+    riskReward: 2.4,
+    riskConfig: DEFAULT_RISK_CONFIG,
+    accountEquityUsd: 100_000,
+  });
+  quantIntel.crossAssetAlpha = {
+    benchmarkSymbol: 'BTC/USDT',
+    betaToBtc: 1.45,
+    correlationToBtc: 0.86,
+    overlapBars: 48,
+    assetReturnWindowPct: -1.8,
+    btcReturnWindowPct: -2.4,
+    idiosyncraticAlphaPct: 0.2,
+    relativeStrengthBps: 60,
+    btcTrendDirection: 'BEARISH',
+    spilloverVerdict: 'BTC_HEADWIND_TRAP',
+    leverageCapMultiplier: 0.65,
+    confidenceAdjustment: -10,
+    summary: 'Cảnh báo gió ngược BTC (-2.4%): β=1.45.',
+  };
+
+  const signal: TradingSignal = {
+    id: 'SIG-TRAP-1',
+    symbol: 'SOL/USDT',
+    exchange: 'Binance',
+    marketType: 'PERPETUAL',
+    direction: 'LONG',
+    state: 'APPROVED',
+    strategyName: 'Momentum',
+    timeHorizon: '1H',
+    marketRegime: 'BULL',
+    entryRange: [149.9, 150.1],
+    stopLoss: 145,
+    takeProfitLevels: [156, 162],
+    positionSizeQty: 10,
+    leverage: 3,
+    riskUsd: 500,
+    rewardUsd: 1200,
+    riskReward: 2.4,
+    technicalScore: 80,
+    quantScore: 84,
+    liquidityScore: 90,
+    fundamentalScore: 76,
+    sentimentScore: 74,
+    dataQualityScore: 95,
+    riskScore: 85,
+    confidenceScore: 82,
+    calibratedProbabilityNote: 'Empirical 65% win rate',
+    expectedValueR: 0.45,
+    recommendedRiskPct: 0.5,
+    htfAlignment: 'ALIGNED_BULL',
+    reasoningSummary: 'Test signal',
+    conflictsDetected: [],
+    agentVotes: [],
+    dataSource: 'LIVE_EXCHANGE',
+    timestampUtc: new Date(nowMs).toISOString(),
+    expiresAtUtc: new Date(nowMs + 3_600_000).toISOString(),
+    riskCheck: {
+      approved: true,
+      decision: 'APPROVE',
+      reasons: [],
+      warnings: [],
+      recommendedQuantity: 10,
+      notionalValueUsd: 1500,
+      requiredMarginUsd: 500,
+      estimatedRiskUsd: 500,
+      estimatedRiskPct: 0.5,
+      riskRewardRatio: 2.4,
+      estimatedFeesUsd: 1.5,
+      estimatedSlippageUsd: 0.4,
+      liquidationPriceEst: 100,
+      checkedAtUtc: new Date(nowMs).toISOString(),
+    },
+    quantAlpha: {
+      strategyId: 'ADAPTIVE_CONFLUENCE_ALPHA',
+      strategyName: 'Adaptive Alpha',
+      regimeMode: 'TREND_PULLBACK',
+      direction: 'LONG',
+      confluenceScore: 84,
+      bullScore: 84,
+      bearScore: 16,
+      passedFactors: 5,
+      totalFactors: 5,
+      shockVeto: false,
+      stopAtrMult: 1.5,
+      tpAtrMult: 3.0,
+      breakevenTriggerR: 1.0,
+      htfAlignment: 'ALIGNED_BULL',
+      factors: [],
+    },
+    quantIntel,
+  };
+
+  const evalRes = evaluateAutoExecutionCandidate({
+    config: { ...DEFAULT_AUTO_EXECUTION_CONFIG, enabled: true, executionMode: 'FULL_AUTO' },
+    tradingMode: 'FULL_AUTO',
+    opportunity: {
+      rank: 1,
+      symbol: 'SOL/USDT',
+      baseAsset: 'SOL',
+      quoteAsset: 'USDT',
+      exchange: 'Binance',
+      exchangeId: 'binance',
+      marketType: 'PERPETUAL',
+      lastPrice: 150,
+      bidPrice: 149.95,
+      askPrice: 150.05,
+      change24hPct: 1.2,
+      volume24hUsd: 400_000_000,
+      spreadBps: 6.6,
+      volatility24hPct: 3.2,
+      rangePositionPct: 68,
+      fundingRatePct: 0.01,
+      openInterestUsd: 180_000_000,
+      maxLeverage: 50,
+      archetype: 'MOMENTUM_BREAKOUT',
+      preScreenScore: 85,
+      liquidityScore: 92,
+      deepVerified: true,
+      direction: 'LONG',
+      signalState: 'APPROVED',
+      confluenceScore: 84,
+      htfAlignment: 'ALIGNED_BULL',
+      expectedValueR: 0.45,
+      riskReward: 2.4,
+      recommendedRiskPct: 0.5,
+      entryPrice: 150,
+      stopLoss: 145,
+      takeProfit: 162,
+      backtestWinRatePct: 62,
+      backtestProfitFactor: 1.9,
+      backtestReturnPct: 12.5,
+      backtestTradesCount: 16,
+      compositeAlphaScore: 86,
+      reasoningSummary: 'Test',
+    },
+    ticker,
+    signal,
+    riskConfig: DEFAULT_RISK_CONFIG,
+    portfolio: {
+      mode: 'FULL_AUTO',
+      initialEquityUsd: 100_000,
+      totalEquityUsd: 100_000,
+      availableBalanceUsd: 95_000,
+      usedMarginUsd: 0,
+      realizedPnlUsd: 0,
+      unrealizedPnlUsd: 0,
+      totalFeesUsd: 0,
+      dailyPnlPct: 0,
+      weeklyPnlPct: 0,
+      peakEquityUsd: 100_000,
+      currentDrawdownPct: 0,
+      winCount: 0,
+      lossCount: 0,
+      totalClosedTrades: 0,
+      winRatePct: null,
+    },
+    openPositions: [],
+    candlesBySymbol: { 'SOL/USDT': candles },
+    tradesExecutedLastHour: 0,
+    recentIdempotencyKeys: [],
+    nowMs,
+  });
+
+  assert.equal(evalRes.passed, false);
+  assert.ok(evalRes.gateFailures.some((msg) => msg.includes('Khiên BTC Spillover')));
+});
+
+test('Realtime telemetry interpolation: cubic ease-out progress & safe numeric step', () => {
+  assert.equal(easeOutCubicProgress(-0.5), 0);
+  assert.equal(easeOutCubicProgress(0), 0);
+  assert.equal(easeOutCubicProgress(1), 1);
+  assert.equal(easeOutCubicProgress(2.5), 1);
+  assert.equal(easeOutCubicProgress(Number.NaN), 1);
+
+  const p25 = easeOutCubicProgress(0.25);
+  const p50 = easeOutCubicProgress(0.5);
+  const p75 = easeOutCubicProgress(0.75);
+  assert.ok(p25 > 0.25 && p50 > 0.5 && p75 > 0.75);
+  assert.ok(0 < p25 && p25 < p50 && p50 < p75 && p75 < 1);
+
+  assert.equal(interpolateNumericStep(100, 200, 0), 100);
+  assert.equal(interpolateNumericStep(100, 200, 1), 200);
+  assert.equal(interpolateNumericStep(100, 200, -1), 100);
+  assert.equal(interpolateNumericStep(100, 200, 2), 200);
+  assert.equal(interpolateNumericStep(Number.NaN, 250, 0.5), 250);
+  assert.equal(interpolateNumericStep(120, Number.NaN, 0.5), 120);
+  assert.equal(interpolateNumericStep(Number.NaN, Number.NaN, 0.5), 0);
+
+  const mid = interpolateNumericStep(100, 200, 0.5);
+  assert.equal(Number(mid.toFixed(2)), 187.5);
+});
+
+test('Notification Engine validates Discord SSRF allowlists, Telegram tokens, masks secrets, and enforces cooldown throttling', async () => {
+  const {
+    validateDiscordWebhookUrl,
+    validateTelegramBotToken,
+    validateTelegramChatId,
+    maskSecretValue,
+    maskDiscordWebhookUrl,
+    shouldDispatchNotification,
+  } = await import('./notificationEngine.ts');
+
+  // Strict Discord allowlist blocks localhost/SSRF/HTTP/non-Discord hosts
+  assert.equal(
+    validateDiscordWebhookUrl('https://discord.com/api/webhooks/123456789012345678/abcDEF_123456-xyz_7890123456').valid,
+    true,
+  );
+  assert.equal(validateDiscordWebhookUrl('http://discord.com/api/webhooks/123456789012345678/abcDEF_123456-xyz_7890123456').valid, false);
+  assert.equal(validateDiscordWebhookUrl('https://169.254.169.254/api/webhooks/123456789012345678/abcDEF_123456-xyz_7890123456').valid, false);
+  assert.equal(validateDiscordWebhookUrl('https://localhost:3000/api/webhooks/123456789012345678/abcDEF_123456-xyz_7890123456').valid, false);
+  assert.equal(validateDiscordWebhookUrl('https://evil.example.com/api/webhooks/123456789012345678/abcDEF_123456-xyz_7890123456').valid, false);
+
+  // Telegram validation
+  assert.equal(validateTelegramBotToken('123456789:AAH_validBotTokenSampleValue987654321').valid, true);
+  assert.equal(validateTelegramBotToken('invalid-token').valid, false);
+  assert.equal(validateTelegramChatId('-1001234567890').valid, true);
+  assert.equal(validateTelegramChatId('bad chat id!').valid, false);
+
+  // Secret masking
+  assert.equal(maskSecretValue('9876543210', 4), '9876••••3210');
+  const maskedHook = maskDiscordWebhookUrl('https://discord.com/api/webhooks/123456789012345678/secretTokenXYZ_123456789012');
+  assert.ok(maskedHook && !maskedHook.includes('secretTokenXYZ_123456789012'));
+
+  // Priority & Cooldown throttling
+  const cfg = {
+    telegramEnabled: true,
+    discordEnabled: false,
+    webPushEnabled: true,
+    minPriority: 'HIGH_ONLY' as const,
+    cooldownSec: 45,
+    events: { whaleTransfers: true, highEvSignals: true, orderFills: true, riskEmergency: true },
+    hasTelegramToken: true,
+    telegramChatIdMasked: '••••7890',
+    hasDiscordWebhook: false,
+    discordWebhookMasked: null,
+    updatedAtUtc: null,
+  };
+  const cache = new Map<string, number>();
+  const now = 1_700_000_000_000;
+  assert.equal(
+    shouldDispatchNotification({
+      config: cfg,
+      eventType: 'HIGH_EV_SIGNAL',
+      priority: 'INFO',
+      dedupeKey: 'BTC-LONG',
+      lastSentByKey: cache,
+      nowMs: now,
+    }).allowed,
+    false,
+  );
+  assert.equal(
+    shouldDispatchNotification({
+      config: cfg,
+      eventType: 'WHALE_ALERT',
+      priority: 'HIGH',
+      dedupeKey: 'WHALE-BTC',
+      lastSentByKey: cache,
+      nowMs: now,
+    }).allowed,
+    true,
+  );
+  cache.set('WHALE-BTC', now);
+  assert.equal(
+    shouldDispatchNotification({
+      config: cfg,
+      eventType: 'WHALE_ALERT',
+      priority: 'HIGH',
+      dedupeKey: 'WHALE-BTC',
+      lastSentByKey: cache,
+      nowMs: now + 10_000,
+    }).reason,
+    'COOLDOWN_THROTTLED',
+  );
+  // CRITICAL event on a fresh dedupeKey is allowed under HIGH_ONLY
+  assert.equal(
+    shouldDispatchNotification({
+      config: cfg,
+      eventType: 'EMERGENCY_RISK',
+      priority: 'CRITICAL',
+      dedupeKey: 'EMERGENCY-STOP-BTC',
+      lastSentByKey: cache,
+      nowMs: now + 1_000,
+    }).allowed,
+    true,
+  );
+});
+
+test('Live Calibration Engine computes Bayesian shrinkage win rates, bounded risk multiplier, and blocks losing UTC sessions', async () => {
+  const { classifyTradingSessionUtc, computeLiveCalibrationProfile } = await import('./liveCalibration.ts');
+
+  assert.equal(classifyTradingSessionUtc('2026-12-01T03:00:00.000Z'), 'ASIA');
+  assert.equal(classifyTradingSessionUtc('2026-12-01T11:30:00.000Z'), 'EUROPE');
+  assert.equal(classifyTradingSessionUtc('2026-12-01T19:45:00.000Z'), 'US');
+
+  // Empty state starts neutral
+  const empty = computeLiveCalibrationProfile({
+    closedOutcomes: [],
+    nowMs: Date.parse('2026-12-01T18:00:00.000Z'),
+  });
+  assert.equal(empty.status, 'COLLECTING');
+  assert.equal(empty.adaptiveRiskMultiplier, 1);
+  assert.equal(empty.confidenceOffset, 0);
+  assert.equal(empty.currentSessionUtc, 'US');
+
+  // Construct 10 losing ASIA trades & 10 strong US winning trades
+  const trades = [
+    ...Array.from({ length: 10 }, (_, i) => ({
+      symbol: 'DOGE/USDT',
+      pnlUsd: -40,
+      rMultiple: -1,
+      closedAtUtc: `2026-12-02T02:${String(i).padStart(2, '0')}:00.000Z`,
+    })),
+    ...Array.from({ length: 10 }, (_, i) => ({
+      symbol: 'BTC/USDT',
+      pnlUsd: 90,
+      rMultiple: 1.8,
+      closedAtUtc: `2026-12-02T18:${String(i).padStart(2, '0')}:00.000Z`,
+    })),
+  ];
+
+  const duringAsia = computeLiveCalibrationProfile({
+    closedOutcomes: trades,
+    nowMs: Date.parse('2026-12-03T03:00:00.000Z'),
+  });
+  assert.equal(duringAsia.status, 'CONVERGED');
+  assert.equal(duringAsia.sampleTradesCount, 20);
+  assert.ok(duringAsia.blockedUtcSessions.includes('ASIA'));
+  assert.ok(!duringAsia.blockedUtcSessions.includes('US'));
+  assert.ok(duringAsia.adaptiveRiskMultiplier <= 0.85 && duringAsia.adaptiveRiskMultiplier >= 0.5);
+
+  const duringUs = computeLiveCalibrationProfile({
+    closedOutcomes: trades,
+    nowMs: Date.parse('2026-12-03T18:00:00.000Z'),
+  });
+  assert.ok(duringUs.adaptiveRiskMultiplier >= 1.0 && duringUs.adaptiveRiskMultiplier <= 1.25);
+});
+
+
+
 
 
 

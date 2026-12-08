@@ -35,6 +35,12 @@ import {
   type DataFreshnessMetrics,
   type SyncPulseState,
 } from './syncReconciliation';
+import {
+  enqueueOfflineMutation,
+  flushOfflineOutbox,
+  getOutboxCount,
+  OFFLINE_SYNC_TAG,
+} from './indexedDbStore';
 
 export interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -317,6 +323,15 @@ export interface PWAContextValue {
   syncingNow: boolean;
   backgroundSyncPulsing: boolean;
   dataFreshness: DataFreshnessMetrics | null;
+  isOnline: boolean;
+  outboxCount: number;
+  queueOfflineAction: (params: {
+    url: string;
+    method?: 'POST' | 'PUT' | 'DELETE';
+    headers?: Record<string, string>;
+    body: unknown;
+    idempotencyKey?: string;
+  }) => Promise<void>;
   dismissBanner: () => void;
   openModal: () => void;
   closeModal: () => void;
@@ -363,6 +378,9 @@ const DEFAULT_PWA_VALUE: PWAContextValue = {
   syncingNow: false,
   backgroundSyncPulsing: false,
   dataFreshness: null,
+  isOnline: true,
+  outboxCount: 0,
+  queueOfflineAction: async () => {},
   dismissBanner: () => {},
   openModal: () => {},
   closeModal: () => {},
@@ -396,6 +414,10 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [syncingNow, setSyncingNow] = useState(false);
   const [backgroundSyncPulsing, setBackgroundSyncPulsing] = useState(false);
   const [dataFreshness, setDataFreshness] = useState<DataFreshnessMetrics | null>(null);
+  const [isOnline, setIsOnline] = useState(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true,
+  );
+  const [outboxCount, setOutboxCount] = useState(0);
   const syncPulseStateRef = useRef<SyncPulseState>(createInitialSyncPulseState());
   const syncPulseHoldTimerRef = useRef<number | null>(null);
 
@@ -481,6 +503,24 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       mq.addEventListener?.('change', handleDisplayChange);
     }
 
+    const handleOnline = () => {
+      setIsOnline(true);
+      void flushOfflineOutbox()
+        .then(async (res) => {
+          setOutboxCount(res.remaining);
+          if (res.synced > 0) {
+            await triggerRegisteredDataSyncHandlers();
+          }
+        })
+        .catch(() => null);
+    };
+    const handleOffline = () => {
+      setIsOnline(false);
+    };
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    void getOutboxCount().then(setOutboxCount).catch(() => null);
+
     return () => {
       if (idleHandle !== null && typeof winWithIdle.cancelIdleCallback === 'function') {
         winWithIdle.cancelIdleCallback(idleHandle);
@@ -489,6 +529,8 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         window.clearTimeout(delayHandle);
       }
       subscribers.delete(onUpdate);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
       for (const mq of mediaQueries) {
         mq.removeEventListener?.('change', handleDisplayChange);
       }
@@ -657,15 +699,46 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, []);
 
+  const queueOfflineAction = useCallback(
+    async (params: {
+      url: string;
+      method?: 'POST' | 'PUT' | 'DELETE';
+      headers?: Record<string, string>;
+      body: unknown;
+      idempotencyKey?: string;
+    }) => {
+      await enqueueOfflineMutation(params);
+      const nextCount = await getOutboxCount().catch(() => 1);
+      setOutboxCount(nextCount);
+      try {
+        const reg = bootstrapState.registration ?? (await navigator.serviceWorker?.ready);
+        const syncReg = reg as (ServiceWorkerRegistration & { sync?: { register: (tag: string) => Promise<void> } }) | undefined;
+        if (syncReg?.sync?.register) {
+          await syncReg.sync.register(OFFLINE_SYNC_TAG);
+        }
+      } catch {
+        // Browser does not support BackgroundSync API; online listener handles fallback replay
+      }
+    },
+    [],
+  );
+
   const syncNow = useCallback(async () => {
     if (syncingNow) return;
     setSyncingNow(true);
     beginSyncPulse();
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
     try {
+      const flushPromise = navigator.onLine
+        ? flushOfflineOutbox().then((res) => {
+            setOutboxCount(res.remaining);
+            return res;
+          })
+        : Promise.resolve({ attempted: 0, synced: 0, remaining: outboxCount });
       const [, dataSyncedResult] = await Promise.allSettled([
         checkForUpdate(),
         triggerRegisteredDataSyncHandlers(),
+        flushPromise,
       ]);
       const dataOk =
         dataSyncedResult.status === 'fulfilled' && dataSyncedResult.value === true;
@@ -682,7 +755,7 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       endSyncPulse();
       setSyncingNow(false);
     }
-  }, [syncingNow, beginSyncPulse, endSyncPulse, checkForUpdate, broadcastSyncEvent]);
+  }, [syncingNow, outboxCount, beginSyncPulse, endSyncPulse, checkForUpdate, broadcastSyncEvent]);
 
   const dismissBanner = useCallback(() => {
     setBannerDismissed(true);
@@ -731,6 +804,9 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       syncingNow,
       backgroundSyncPulsing,
       dataFreshness,
+      isOnline,
+      outboxCount,
+      queueOfflineAction,
       dismissBanner,
       openModal,
       closeModal,
@@ -767,6 +843,9 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       syncingNow,
       backgroundSyncPulsing,
       dataFreshness,
+      isOnline,
+      outboxCount,
+      queueOfflineAction,
       dismissBanner,
       openModal,
       closeModal,

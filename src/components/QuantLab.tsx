@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Award, CheckCircle2, FlaskConical, Layers, Play, Sparkles } from 'lucide-react';
+import { Activity, Award, CheckCircle2, FlaskConical, Layers, Play, Sparkles } from 'lucide-react';
 import { getStrategyCatalog } from '../engine/adaptiveConfluence';
 import { formatAssetPrice } from '../engine/symbolSearch';
 import {
@@ -13,12 +13,13 @@ import type {
   BacktestOptimizationResult,
   BacktestResult,
   BacktestStrategyId,
+  LiveCalibrationProfile,
   MarketTicker,
   MarketType,
   StrategyBenchmarkResult,
 } from '../engine/types';
 import { useI18n } from '../i18n/I18nContext';
-import { apiFetch } from '../lib/apiClient';
+import { apiFetch, getAuthToken } from '../lib/apiClient';
 import { EquityChart } from './EquityChart';
 
 interface QuantLabProps {
@@ -69,6 +70,30 @@ export const QuantLab: React.FC<QuantLabProps> = ({
   const [benchmark, setBenchmark] = useState<StrategyBenchmarkResult | null>(null);
   const [optimization, setOptimization] = useState<BacktestOptimizationResult | null>(null);
   const [resultExchange, setResultExchange] = useState<string>('');
+  const [liveCalibration, setLiveCalibration] = useState<LiveCalibrationProfile | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const loadCalib = async () => {
+      try {
+        const headers: Record<string, string> = {};
+        const tok = getAuthToken();
+        if (tok) headers.Authorization = `Bearer ${tok}`;
+        const res = await fetch('/api/analytics/calibration', { cache: 'no-store', headers });
+        if (!res.ok) return;
+        const data = (await res.json()) as { calibration?: LiveCalibrationProfile };
+        if (!cancelled && data.calibration) {
+          setLiveCalibration(data.calibration);
+        }
+      } catch {
+        // non-fatal
+      }
+    };
+    void loadCalib();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const strategyCatalog = getStrategyCatalog(locale);
   const selectedStrategyMeta =
@@ -547,6 +572,116 @@ export const QuantLab: React.FC<QuantLabProps> = ({
 
       {/* Right: Results, Walk-Forward Validation, Strategy Tournament, Equity Curve, Monte Carlo & Trade Ledger */}
       <div className="space-y-6 lg:col-span-8">
+        {liveCalibration && (
+          <div
+            data-testid="quantlab-calibration-bar"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800/90 bg-[#0E1522] px-4 py-2.5 text-xs"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <Activity className="h-4 w-4 shrink-0 text-emerald-400" />
+              <span className="font-semibold text-slate-100">{t('quant.calib.barLabel')}</span>
+              <span className="font-mono text-[11px] tabular-nums text-cyan-300">
+                {t('quant.calib.meta', {
+                  win: liveCalibration.overallBayesianWinRatePct.toFixed(1),
+                  mult: liveCalibration.adaptiveRiskMultiplier.toFixed(2),
+                  session: liveCalibration.currentSessionUtc,
+                  samples: liveCalibration.sampleTradesCount,
+                })}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                const scaled = Math.max(
+                  0.1,
+                  Math.min(3, Number((0.5 * liveCalibration.adaptiveRiskMultiplier).toFixed(2))),
+                );
+                setRiskPerTradePct(scaled);
+              }}
+              className="min-h-[30px] rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-2.5 text-[11px] font-semibold text-cyan-300 hover:bg-cyan-500/20"
+            >
+              {t('quant.calib.applyRiskBtn')}
+            </button>
+          </div>
+        )}
+
+        {!optimization && !benchmark && !result && (
+          <div
+            data-testid="quantlab-readiness-catalog"
+            className="rounded-xl border border-slate-800/90 bg-[#0E1522] p-5"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-800/80 pb-4">
+              <div>
+                <h3 className="font-display text-sm font-semibold text-slate-100 sm:text-base">
+                  {t('quant.emptyCatalogTitle')}
+                </h3>
+                <p className="mt-1 max-w-2xl text-xs leading-relaxed text-slate-400">
+                  {t('quant.emptyCatalogDesc')}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={loading || benchmarkLoading || optimizeLoading}
+                  onClick={handleRunBenchmark}
+                  className="btn-tactile flex min-h-[36px] items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50 whitespace-nowrap"
+                >
+                  <Layers className="h-3.5 w-3.5" />
+                  <span>{t('quant.emptyQuickBenchmark')}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={loading || benchmarkLoading || optimizeLoading}
+                  onClick={handleRunWalkForwardOptimize}
+                  className="btn-tactile flex min-h-[36px] items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-3 text-xs font-semibold text-cyan-300 hover:bg-cyan-500/25 disabled:opacity-50 whitespace-nowrap"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  <span>{t('quant.emptyQuickWfo')}</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="rounded-lg bg-[#090F1A] p-3.5">
+                <p className="font-display text-xs font-semibold text-cyan-300">
+                  {t('quant.emptySleeve1Title')}
+                </p>
+                <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                  {t('quant.emptySleeve1Desc')}
+                </p>
+              </div>
+              <div className="rounded-lg bg-[#090F1A] p-3.5">
+                <p className="font-display text-xs font-semibold text-emerald-300">
+                  {t('quant.emptySleeve2Title')}
+                </p>
+                <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                  {t('quant.emptySleeve2Desc')}
+                </p>
+              </div>
+              <div className="rounded-lg bg-[#090F1A] p-3.5">
+                <p className="font-display text-xs font-semibold text-slate-100">
+                  {t('quant.emptySleeve3Title')}
+                </p>
+                <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                  {t('quant.emptySleeve3Desc')}
+                </p>
+              </div>
+              <div className="rounded-lg bg-[#090F1A] p-3.5">
+                <p className="font-display text-xs font-semibold text-amber-300">
+                  {t('quant.emptySleeve4Title')}
+                </p>
+                <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                  {t('quant.emptySleeve4Desc')}
+                </p>
+              </div>
+            </div>
+
+            <p className="mt-3 font-mono text-[11px] tabular-nums text-slate-500">
+              {t('quant.emptyCriteriaNote')}
+            </p>
+          </div>
+        )}
+
         {optimization && (
           <div className="rounded-xl border border-cyan-500/40 bg-[#0E1522] p-4">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
@@ -804,11 +939,13 @@ export const QuantLab: React.FC<QuantLabProps> = ({
           </div>
         )}
 
-        <EquityChart
-          points={result?.equityCurve ?? []}
-          initialCapital={result?.config.initialCapitalUsd ?? initialCapitalUsd}
-          monteCarlo={result?.monteCarlo ?? null}
-        />
+        {result && (
+          <EquityChart
+            points={result.equityCurve}
+            initialCapital={result.config.initialCapitalUsd}
+            monteCarlo={result.monteCarlo ?? null}
+          />
+        )}
 
         {result && (
           <>

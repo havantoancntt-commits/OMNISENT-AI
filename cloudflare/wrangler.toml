@@ -1,0 +1,26 @@
+name = "omnisent-ai-cron-worker"
+main = "worker.ts"
+compatibility_date = "2026-03-01"
+
+[triggers]
+# Cloudflare Workers Free Tier includes up to 5 Cron Triggers and 100,000 requests/day.
+# Runs every 5 minutes autonomously even when all user phones/browsers are closed.
+crons = ["*/5 * * * *"]
+
+[vars]
+APP_ORIGIN = "https://your-omnisent-app.vercel.app"
+CLOUD_MAX_BATCH = "4"
+
+# Provision via: npx wrangler d1 create omnisent-ai-cloud
+[[d1_databases]]
+binding = "OMNISENT_D1"
+database_name = "omnisent-ai-cloud"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+
+# Provision via: npx wrangler kv namespace create OMNISENT_CACHE_KV
+[[kv_namespaces]]
+binding = "CACHE_KV"
+id = "REPLACE_WITH_KV_NAMESPACE_ID"
+
+# Store CRON_SECRET as encrypted Cloudflare Secret (NEVER commit to git):
+# npx wrangler secret put CRON_SECRET

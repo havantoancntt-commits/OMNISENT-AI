@@ -14,6 +14,17 @@
     background-color: #070b12;
     color: #f1f5f9;
     overflow-x: hidden;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid rgba(34, 211, 238, 0.72);
+    outline-offset: 2px;
   }
 
   h1,
@@ -61,6 +72,67 @@
   }
 }
 
+@keyframes om-live-ping {
+  0% {
+    transform: scale(1);
+    opacity: 0.72;
+  }
+  75%,
+  100% {
+    transform: scale(2.35);
+    opacity: 0;
+  }
+}
+
+@keyframes om-flow-dash {
+  from {
+    stroke-dashoffset: 32;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes om-scan-sweep {
+  0% {
+    transform: translate3d(-100%, 0, 0);
+  }
+  100% {
+    transform: translate3d(200%, 0, 0);
+  }
+}
+
+@keyframes om-alert-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes om-number-flash-up {
+  0% {
+    color: #34d399;
+    text-shadow: 0 0 8px rgba(16, 185, 129, 0.35);
+  }
+  100% {
+    text-shadow: none;
+  }
+}
+
+@keyframes om-number-flash-down {
+  0% {
+    color: #fb7185;
+    text-shadow: 0 0 8px rgba(244, 63, 94, 0.35);
+  }
+  100% {
+    text-shadow: none;
+  }
+}
+
 .animate-view-enter {
   animation: om-view-enter 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
@@ -71,6 +143,48 @@
 
 .animate-tick-down {
   animation: om-tick-down 420ms ease-out;
+}
+
+.animate-live-ping {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: om-live-ping 1.8s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+
+.animate-flow-dash {
+  animation: om-flow-dash 1.6s linear infinite;
+}
+
+.animate-scan-sweep {
+  position: relative;
+  overflow: hidden;
+}
+
+.animate-scan-sweep::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(34, 211, 238, 0.14) 50%,
+    transparent 100%
+  );
+  animation: om-scan-sweep 1.5s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  pointer-events: none;
+}
+
+.animate-alert-enter {
+  animation: om-alert-enter 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-number-up {
+  animation: om-number-flash-up 480ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.animate-number-down {
+  animation: om-number-flash-down 480ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 .btn-tactile {
@@ -89,8 +203,17 @@
 @media (prefers-reduced-motion: reduce) {
   .animate-view-enter,
   .animate-tick-up,
-  .animate-tick-down {
+  .animate-tick-down,
+  .animate-live-ping,
+  .animate-flow-dash,
+  .animate-alert-enter,
+  .animate-number-up,
+  .animate-number-down {
     animation: none !important;
+  }
+  .animate-scan-sweep::after {
+    animation: none !important;
+    display: none;
   }
   .btn-tactile:active:not(:disabled) {
     transform: none !important;

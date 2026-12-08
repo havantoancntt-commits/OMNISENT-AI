@@ -17,6 +17,7 @@ import {
   completeAutoJob,
   countRegimeMemories,
   db,
+  deactivateWebPushSubscription,
   deletePosition,
   disconnectExchange,
   expireStaleAutoProposals,
@@ -48,12 +49,15 @@ import {
   getSignals,
   getStateRevision,
   getTradingMode,
+  getUserSettings,
   hasClaimedAuthCredential,
   hydrateDatabaseFromPostgres,
   bumpStateRevision,
   initDatabase,
   insertOrder,
+  listActiveWebPushSubscriptions,
   listAuthCredentials,
+  listCloudTasks,
   openPositionAtomically,
   recordPnlSnapshot,
   releaseRejectedIdempotencyKey,
@@ -65,14 +69,18 @@ import {
   savePortfolioSummary,
   saveRiskConfig,
   saveSignal,
+  saveUserSettings,
+  seedDefaultCloudTasksIfEmpty,
   setTradingMode,
   unlockEmergencyStopState,
   updateAgent,
   updateAuthCredentialPasswordHash,
   updateExchangeVerificationStatus,
   upsertAutoProposal,
+  upsertCloudTask,
   upsertPosition,
   upsertRegimeMemory,
+  upsertWebPushSubscription,
   verifyAuditLogChainIntegrity,
 } from './server/db.ts';
 import {
@@ -143,10 +151,32 @@ import {
   pushSqliteSnapshotToPostgres,
 } from './server/pgRepository.ts';
 import {
+  armLiveExecutionGate,
+  disarmLiveExecutionGate,
+  getLiveExecutionArmStatus,
   isLiveExecutionEnabled,
+  LiveExchangeExecutionAdapter,
   PaperSimulatedExecutionAdapter,
   reconcileExecutionState,
 } from './server/executionAdapter.ts';
+import {
+  dispatchNotificationEvent,
+  getNotificationChannelConfigSummary,
+  getNotificationDeliveryReceipts,
+  notifyEmergencyRiskAsync,
+  notifyHighEvSignalAsync,
+  notifyOrderEventAsync,
+  notifyWhaleAlertsAsync,
+  updateNotificationChannelConfig,
+} from './server/notificationHub.ts';
+import { getOrCreateVapidKeys } from './server/webPushCrypto.ts';
+import {
+  getAlwaysOnCloudStatus,
+  registerCloudRuntimeHooks,
+  runAlwaysOnCloudCycle,
+} from './server/cloudEngine.ts';
+import { validateWebPushSubscriptionInput } from './src/engine/cloudTaskEngine.ts';
+import { computeLiveCalibrationProfile } from './src/engine/liveCalibration.ts';
 import { computeAllIndicators, detectMarketRegime } from './src/engine/indicators.ts';
 import { validateTickerIntegrity } from './src/engine/dataIntegrity.ts';
 import {
@@ -243,6 +273,14 @@ function getLiveStrategyPruningReport() {
   return evaluateStrategyHealthFromOutcomes(getClosedTradeOutcomes(200));
 }
 
+function getLiveCalibrationProfile() {
+  return computeLiveCalibrationProfile({
+    closedOutcomes: getClosedTradeOutcomes(200),
+    regimeMemories: getRegimeMemories(250),
+    strategyPruningReport: getLiveStrategyPruningReport(),
+  });
+}
+
 function computeLocalRegimeAnalogSummary(
   symbol: string,
   regime: string,
@@ -269,6 +307,7 @@ function computeLocalRegimeAnalogSummary(
 
 dotenv.config();
 initDatabase();
+seedDefaultCloudTasksIfEmpty();
 
 if (process.env.OMNISENT_SKIP_LISTEN !== '1') {
   const startupSec = validateSecurityStartupConfig();
@@ -280,6 +319,7 @@ if (process.env.OMNISENT_SKIP_LISTEN !== '1') {
 export const app = express();
 export { createRateLimiter };
 const paperExecutionAdapter = new PaperSimulatedExecutionAdapter();
+const liveExchangeAdapter = new LiveExchangeExecutionAdapter();
 
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
@@ -310,6 +350,12 @@ app.use('/api/exchanges/connect', exchangeRateLimiter, requireExchangeAdmin);
 app.use('/api/exchanges/:id/verify', exchangeRateLimiter, requireExchangeAdmin);
 app.use('/api/exchanges/verify-all', exchangeRateLimiter, requireExchangeAdmin);
 app.use('/api/exchanges/:id/disconnect', exchangeRateLimiter, requireExchangeAdmin);
+app.use('/api/notifications', exchangeRateLimiter, requireExchangeAdmin);
+app.use('/api/execution/live-status', requireTrader);
+app.use('/api/execution/live-arm', authRateLimiter, requireSystemAdmin);
+app.use('/api/execution/live-disarm', requireRiskOfficer);
+app.use('/api/sync/workspace-export', requireSystemAdmin);
+app.use('/api/sync/workspace-import', requireSystemAdmin);
 app.use('/api/orders/preview', executionRateLimiter, requireTrader);
 app.use('/api/orders', executionRateLimiter, requireTrader);
 app.use('/api/positions', executionRateLimiter, requireTrader);
@@ -331,6 +377,9 @@ app.use('/api/audit-logs', scanBacktestRateLimiter, requireTrader);
 app.use('/api/analytics', scanBacktestRateLimiter, requireTrader);
 app.use('/api/admin', exchangeRateLimiter, requireSystemAdmin);
 app.use('/api/portfolio', requireTrader);
+app.use('/api/cloud/status', scanBacktestRateLimiter);
+app.use('/api/cloud/tasks', exchangeRateLimiter, requireTrader);
+app.use('/api/settings/user', executionRateLimiter, requireTrader);
 
 let initialBenchmarkCandlesWarmed = false;
 async function ensureFreshServerFeed(options?: {
@@ -642,7 +691,9 @@ function syncPortfolioAndPositions(options?: {
   ) {
     circuitBreakerTripped = true;
     const reason = `Drawdown ${portfolio.currentDrawdownPct}% đạt ngưỡng ${riskConfig.maxDrawdownPct}% — tự động kích hoạt EMERGENCY_STOP.`;
+    disarmLiveExecutionGate();
     activateEmergencyStopState(reason, 'RISK_MANAGEMENT');
+    notifyEmergencyRiskAsync(reason);
     portfolio.mode = 'EMERGENCY_STOP';
     saveAutoExecutionConfig(
       syncAutoConfigWithTradingMode('EMERGENCY_STOP', getAutoExecutionConfig()),
@@ -972,6 +1023,11 @@ app.get('/api/health', async (req, res) => {
     adminAuthEnabled: isAuthEnforced(hasClaimedAuthCredential),
     authEnforced: isAuthEnforced(hasClaimedAuthCredential),
     rateLimitBackend: rateLimitBackend.modeLabel,
+    connectedDevicesCount: autoExecRuntime.getConnectedDevicesCount?.() ?? 0,
+    liveArmStatus: getLiveExecutionArmStatus({
+      exchanges: buildMergedExchanges(),
+      authEnforced: isAuthEnforced(hasClaimedAuthCredential),
+    }),
     emergencyStop: getEmergencyStopState(),
     scheduler: {
       state: autoStatus.schedulerState,
@@ -980,6 +1036,19 @@ app.get('/api/health', async (req, res) => {
       isServerlessRuntime: autoStatus.isServerlessRuntime,
     },
     database: getDatabaseDiagnostics(),
+    cloudEngine: (() => {
+      const st = getAlwaysOnCloudStatus();
+      return {
+        runtimeMode: st.runtimeMode,
+        tasksCount: st.tasks.length,
+        queuePending: st.queueSummary.pending + st.queueSummary.retry,
+        deadLetter: st.queueSummary.deadLetter,
+        quotaPressurePct: st.quota.quotaPressurePct,
+        pushSubscriptionsActive: st.pushSubscriptionsActive,
+        vapidConfigured: st.vapidConfigured,
+        lastCronRunUtc: st.lastCronRunUtc,
+      };
+    })(),
     timestampUtc: new Date().toISOString(),
   });
 });
@@ -1261,6 +1330,8 @@ async function resolveSpotAndDerivativeContext(params: {
   derivTicker: MarketTicker | null;
   derivCandles: Candle[];
   oiHistory: DerivativeOiPoint[];
+  btcTicker: MarketTicker | null;
+  btcCandles: Candle[];
   recentTrades: ExchangeTradePrint[];
   positioningHistory: WhalePositioningRatioPoint[];
   orderBookHistory: OrderBookSnapshot[];
@@ -1333,11 +1404,22 @@ async function resolveSpotAndDerivativeContext(params: {
   const isSpotActive = marketType === 'SPOT';
   const spotTicker = isSpotActive ? (ticker ?? null) : pickPeerTicker('SPOT');
   const derivTicker = !isSpotActive ? (ticker ?? null) : pickPeerTicker('PERPETUAL');
+  const isBtcSelf = baseAsset === 'BTC' || baseAsset === 'WBTC';
+  const btcTicker = isBtcSelf
+    ? (ticker ?? null)
+    : allTickers.find(
+        (t) =>
+          t.baseAsset === 'BTC' &&
+          t.dataStatus === 'LIVE_EXCHANGE' &&
+          t.marketType === (isSpotActive ? 'SPOT' : 'PERPETUAL'),
+      ) ??
+      allTickers.find((t) => t.baseAsset === 'BTC' && t.dataStatus === 'LIVE_EXCHANGE') ??
+      null;
 
   const spotQuerySym = spotTicker?.symbol ?? `${baseAsset}/USDT`;
   const derivQuerySym = derivTicker?.symbol ?? `${baseAsset}/USDT`;
 
-  const [spotCandlesRes, derivCandlesRes, oiHistory, whaleCtx] = await Promise.all([
+  const [spotCandlesRes, derivCandlesRes, oiHistory, whaleCtx, btcCandlesRes] = await Promise.all([
     isSpotActive
       ? Promise.resolve({ candles: primaryCandles })
       : marketFeed
@@ -1367,6 +1449,16 @@ async function resolveSpotAndDerivativeContext(params: {
         positioningHistory: [] as WhalePositioningRatioPoint[],
         orderBookHistory: [] as OrderBookSnapshot[],
       })),
+    isBtcSelf
+      ? Promise.resolve({ candles: primaryCandles })
+      : marketFeed
+          .getCandles(
+            btcTicker?.symbol ?? 'BTC/USDT',
+            btcTicker?.marketType ?? (isSpotActive ? 'SPOT' : 'PERPETUAL'),
+            interval,
+            btcTicker?.exchange,
+          )
+          .catch(() => ({ candles: [] as Candle[] })),
   ]);
 
   const stitchedSpot =
@@ -1377,6 +1469,10 @@ async function resolveSpotAndDerivativeContext(params: {
     isSpotActive && derivCandlesRes.candles.length > 0 && derivTicker
       ? getLiveStitchedCandles(derivCandlesRes.candles, derivTicker, interval)
       : derivCandlesRes.candles;
+  const stitchedBtc =
+    !isBtcSelf && btcCandlesRes.candles.length > 0 && btcTicker
+      ? getLiveStitchedCandles(btcCandlesRes.candles, btcTicker, interval)
+      : btcCandlesRes.candles;
 
   return {
     spotTicker,
@@ -1384,6 +1480,8 @@ async function resolveSpotAndDerivativeContext(params: {
     derivTicker,
     derivCandles: stitchedDeriv,
     oiHistory,
+    btcTicker,
+    btcCandles: stitchedBtc,
     recentTrades: whaleCtx.recentTrades,
     positioningHistory: whaleCtx.positioningHistory,
     orderBookHistory: whaleCtx.orderBookHistory,
@@ -1481,6 +1579,9 @@ app.get('/api/market/candles', async (req, res) => {
     derivCandles: spotOiCtx.derivCandles,
     derivTicker: spotOiCtx.derivTicker,
     oiHistory: spotOiCtx.oiHistory,
+    btcCandles: spotOiCtx.btcCandles,
+    btcTicker: spotOiCtx.btcTicker,
+    htfAlignment: confluenceSnap.htfAlignment,
     closedOutcomes: getClosedTradeOutcomes(60),
     winProbability: derivedWinProb,
     riskReward: derivedRiskReward,
@@ -2027,11 +2128,14 @@ async function runFullMarketAlphaScanUncached(params: {
             derivCandles: spotOiCtx.derivCandles,
             derivTicker: spotOiCtx.derivTicker,
             oiHistory: spotOiCtx.oiHistory,
+            btcCandles: spotOiCtx.btcCandles,
+            btcTicker: spotOiCtx.btcTicker,
             closedOutcomes: getClosedTradeOutcomes(60),
             analogMemorySummary: computeLocalRegimeAnalogSummary(liveTicker.symbol, liveTicker.regime),
             bestEmpiricalStrategy,
             strategyPruningReport: livePruningReport,
             empiricalBestResult,
+            liveCalibrationProfile: getLiveCalibrationProfile(),
           });
           recordWhaleSignalObservation(
             liveTicker.symbol,
@@ -2115,6 +2219,8 @@ async function runFullMarketAlphaScanUncached(params: {
             derivCandles: spotOiCtx15m.derivCandles,
             derivTicker: spotOiCtx15m.derivTicker,
             oiHistory: spotOiCtx15m.oiHistory,
+            btcCandles: spotOiCtx15m.btcCandles,
+            btcTicker: spotOiCtx15m.btcTicker,
             closedOutcomes: getClosedTradeOutcomes(60),
             strategyPruningReport: getLiveStrategyPruningReport(),
           });
@@ -2483,11 +2589,14 @@ app.post('/api/pipeline/run', async (req, res) => {
     derivCandles: spotOiCtx.derivCandles,
     derivTicker: spotOiCtx.derivTicker,
     oiHistory: spotOiCtx.oiHistory,
+    btcCandles: spotOiCtx.btcCandles,
+    btcTicker: spotOiCtx.btcTicker,
     closedOutcomes: getClosedTradeOutcomes(60),
     analogMemorySummary: computeLocalRegimeAnalogSummary(ticker.symbol, ticker.regime),
     bestEmpiricalStrategy,
     strategyPruningReport: getLiveStrategyPruningReport(),
     empiricalBestResult,
+    liveCalibrationProfile: getLiveCalibrationProfile(),
   });
   recordWhaleSignalObservation(ticker.symbol, ticker.marketType, ticker.exchange, signal.quantIntel?.whaleFlow);
 
@@ -2508,6 +2617,7 @@ app.post('/api/pipeline/run', async (req, res) => {
   }
 
   saveSignal(signal);
+  notifyHighEvSignalAsync(signal);
   appendAgentLog({
     agentId: 'MASTER_ORCHESTRATOR',
     level: signal.state === 'APPROVED' ? 'INFO' : 'WARN',
@@ -2586,6 +2696,8 @@ app.post('/api/ai/synthesize', async (req, res) => {
     derivCandles: spotOiCtxSynth.derivCandles,
     derivTicker: spotOiCtxSynth.derivTicker,
     oiHistory: spotOiCtxSynth.oiHistory,
+    btcCandles: spotOiCtxSynth.btcCandles,
+    btcTicker: spotOiCtxSynth.btcTicker,
     closedOutcomes: getClosedTradeOutcomes(60),
     analogMemorySummary: computeLocalRegimeAnalogSummary(ticker.symbol, ticker.regime),
     strategyPruningReport: getLiveStrategyPruningReport(),
@@ -2719,6 +2831,9 @@ async function buildAiLiveTools(params: {
           derivCandles: aiSpotOiCtx?.derivCandles,
           derivTicker: aiSpotOiCtx?.derivTicker,
           oiHistory: aiSpotOiCtx?.oiHistory,
+          btcCandles: aiSpotOiCtx?.btcCandles,
+          btcTicker: aiSpotOiCtx?.btcTicker,
+          htfAlignment: aiConfluence?.htfAlignment ?? 'NEUTRAL',
           closedOutcomes: getClosedTradeOutcomes(60),
           winProbability: aiDerivedWinProb,
           riskReward: aiDerivedRr,
@@ -3067,6 +3182,8 @@ const autoExecRuntime: {
   recentActivity: AutoExecutionActivityEntry[];
   autoTradesTotalCount: number;
   broadcastAutoStatus: (() => void) | null;
+  broadcastStateSync: ((reason: string) => void) | null;
+  getConnectedDevicesCount: (() => number) | null;
   replenishTimer: ReturnType<typeof setTimeout> | null;
   workerHeartbeatMs: number | null;
   lastSchedulerError: string | null;
@@ -3082,6 +3199,8 @@ const autoExecRuntime: {
   recentActivity: [],
   autoTradesTotalCount: persistedAutoState.autoTradesTotalCount,
   broadcastAutoStatus: null,
+  broadcastStateSync: null,
+  getConnectedDevicesCount: null,
   replenishTimer: null,
   workerHeartbeatMs: null,
   lastSchedulerError: null,
@@ -3235,6 +3354,15 @@ function executeRiskVerifiedPaperOrder(params: {
     appendOrderStateEvent(evt);
   }
   marketFeed.setPinnedPairs(getOpenPositions());
+  notifyOrderEventAsync({
+    action: 'OPENED',
+    symbol: orderReq.symbol,
+    side: orderReq.side,
+    quantity: fill.executedQty,
+    price: fill.executedPrice,
+    venue: 'PAPER_SIMULATOR',
+    exchange: orderReq.exchange,
+  });
 
   return {
     orderId: fill.orderId,
@@ -3480,6 +3608,8 @@ async function runAutonomousExecutionCycle(
               derivCandles: tacticalSpotOiCtx.derivCandles,
               derivTicker: tacticalSpotOiCtx.derivTicker,
               oiHistory: tacticalSpotOiCtx.oiHistory,
+              btcCandles: tacticalSpotOiCtx.btcCandles,
+              btcTicker: tacticalSpotOiCtx.btcTicker,
               closedOutcomes: getClosedTradeOutcomes(60),
               strategyPruningReport,
             });
@@ -3541,6 +3671,7 @@ async function runAutonomousExecutionCycle(
         recentIdempotencyKeys: getRecentIdempotencyKeys(200),
         allowTacticalFallback,
         strategyPruningReport,
+        liveCalibrationProfile: getLiveCalibrationProfile(),
         nowMs: Date.now(),
       });
 
@@ -4367,6 +4498,8 @@ app.post('/api/run/smart', async (req, res) => {
         derivCandles: smartSpotOiCtx.derivCandles,
         derivTicker: smartSpotOiCtx.derivTicker,
         oiHistory: smartSpotOiCtx.oiHistory,
+        btcCandles: smartSpotOiCtx.btcCandles,
+        btcTicker: smartSpotOiCtx.btcTicker,
         closedOutcomes: getClosedTradeOutcomes(60),
         analogMemorySummary: computeLocalRegimeAnalogSummary(candidate.symbol, candidate.regime),
         strategyPruningReport: getLiveStrategyPruningReport(),
@@ -4946,29 +5079,97 @@ app.post('/api/orders', async (req, res) => {
     });
   }
 
-  let filled;
-  try {
-    // Execute in Paper Ledger via unified risk-verified executor
-    filled = executeRiskVerifiedPaperOrder({
-      orderReq,
-      riskConfig,
-      riskContext,
-      riskCheck,
-      markPrice: ticker.lastPrice,
-      actor,
-      auditAction: 'PAPER_ORDER_FILLED',
-      smartPlan,
-    });
-  } catch (err) {
-    const latest = syncPortfolioAndPositions();
-    res.status(409).json({
-      error: err instanceof Error ? redactSecrets(err.message) : 'Không thể khớp lệnh do xung đột trạng thái hoặc giới hạn rủi ro.',
-      portfolio: latest.portfolio,
-      positions: latest.positions,
-      stateRevision: getStateRevision(),
-      ledgerEpoch: getLedgerEpoch(),
-    });
-    return;
+  const requestedLiveVenue = (req.body as { executionVenue?: string } | undefined)?.executionVenue === 'LIVE_EXCHANGE';
+  let liveFillResult: Awaited<ReturnType<typeof liveExchangeAdapter.executeOrder>> | null = null;
+  let filled: ReturnType<typeof executeRiskVerifiedPaperOrder> | null = null;
+
+  if (requestedLiveVenue) {
+    const exRecord = getExchangeEncryptedCredentials(ticker.exchange.toLowerCase());
+    if (!exRecord || !exRecord.encryptedCredentials) {
+      res.status(400).json({
+        error: `Sàn ${ticker.exchange.toUpperCase()} chưa nạp API Key vào Security Vault để thực thi Live.`,
+      });
+      return;
+    }
+    try {
+      const dec = decryptSecretPayload(exRecord.encryptedCredentials);
+      liveFillResult = await liveExchangeAdapter.executeOrder({
+        orderRequest: orderReq,
+        riskConfig,
+        riskContext,
+        credentials: {
+          exchangeId: exRecord.id,
+          environment: exRecord.environment,
+          apiKey: dec.apiKey,
+          apiSecret: dec.apiSecret,
+          passphrase: dec.passphrase,
+          withdrawalBlocked: exRecord.permissions.withdrawalBlocked !== false,
+        },
+        actor,
+        smartPlan,
+      });
+      if (!liveFillResult.ok || !liveFillResult.position) {
+        res.status(400).json({
+          error: liveFillResult.error || 'Sàn hoặc Risk Engine từ chối lệnh Live.',
+          riskCheck: liveFillResult.riskCheck,
+        });
+        return;
+      }
+      releaseRejectedIdempotencyKey(liveFillResult.orderRecord.idempotencyKey);
+      openPositionAtomically({
+        order: liveFillResult.orderRecord,
+        position: liveFillResult.position,
+        feeUsd: liveFillResult.feeUsd,
+        auditActor: actor,
+        auditAction: 'LIVE_EXCHANGE_ORDER_FILLED',
+        auditDetails: `Khớp lệnh LIVE (${exRecord.id.toUpperCase()} ${exRecord.environment}) ${orderReq.side} ${liveFillResult.executedQty} ${orderReq.symbol} @ $${liveFillResult.executedPrice} · ExchangeOrderId=${liveFillResult.exchangeOrderId ?? 'N/A'}`,
+      });
+      for (const evt of liveFillResult.events) {
+        appendOrderStateEvent(evt);
+      }
+      marketFeed.setPinnedPairs(getOpenPositions());
+      notifyOrderEventAsync({
+        action: 'OPENED',
+        symbol: orderReq.symbol,
+        side: orderReq.side,
+        quantity: liveFillResult.executedQty,
+        price: liveFillResult.executedPrice,
+        venue: 'LIVE_EXCHANGE',
+        exchange: exRecord.id,
+      });
+    } catch (liveErr) {
+      res.status(403).json({
+        error:
+          liveErr instanceof Error
+            ? redactSecrets(liveErr.message)
+            : 'Cổng Live Execution từ chối khớp lệnh.',
+      });
+      return;
+    }
+  } else {
+    try {
+      // Execute in Paper Ledger via unified risk-verified executor
+      filled = executeRiskVerifiedPaperOrder({
+        orderReq,
+        riskConfig,
+        riskContext,
+        riskCheck,
+        markPrice: ticker.lastPrice,
+        actor,
+        auditAction: 'PAPER_ORDER_FILLED',
+        smartPlan,
+      });
+    } catch (err) {
+      const latest = syncPortfolioAndPositions();
+      res.status(409).json({
+        error: err instanceof Error ? redactSecrets(err.message) : 'Không thể khớp lệnh do xung đột trạng thái hoặc giới hạn rủi ro.',
+        portfolio: latest.portfolio,
+        positions: latest.positions,
+        stateRevision: getStateRevision(),
+        ledgerEpoch: getLedgerEpoch(),
+      });
+      return;
+    }
   }
 
   const synced = syncPortfolioAndPositions({ eventTag: 'ORDER_FILLED', forceRecord: true });
@@ -4979,15 +5180,17 @@ app.post('/api/orders', async (req, res) => {
     riskConfig,
   });
   autoExecRuntime.broadcastAutoStatus?.();
+  autoExecRuntime.broadcastStateSync?.('ORDER_FILLED');
   res.json({
-    orderId: filled.orderId,
-    executionVenue: 'PAPER_SIMULATOR',
-    isSimulated: true,
-    lifecycleState: filled.lifecycleState,
-    position: filled.position,
+    orderId: liveFillResult ? liveFillResult.orderId : filled!.orderId,
+    exchangeOrderId: liveFillResult?.exchangeOrderId ?? null,
+    executionVenue: liveFillResult ? 'LIVE_EXCHANGE' : 'PAPER_SIMULATOR',
+    isSimulated: !liveFillResult,
+    lifecycleState: liveFillResult ? liveFillResult.lifecycleState : filled!.lifecycleState,
+    position: liveFillResult ? liveFillResult.position! : filled!.position,
     ticker,
     riskCheck,
-    smartExecutionPlan: filled.smartPlan ?? null,
+    smartExecutionPlan: liveFillResult ? (liveFillResult.smartPlan ?? null) : (filled!.smartPlan ?? null),
     portfolio: synced.portfolio,
     positions: synced.positions,
     correlationGuard: updatedCorrelationGuard,
@@ -5124,7 +5327,19 @@ app.post('/api/positions/:id/close', async (req, res) => {
     Date.now() + Math.min(10, autoCfg.cooldownMinutesPerSymbol) * 60_000;
 
   const synced = syncPortfolioAndPositions({ eventTag: 'POSITION_CLOSED', forceRecord: true });
+  notifyOrderEventAsync({
+    action: 'CLOSED',
+    symbol: pos.symbol,
+    side: pos.side,
+    quantity: pos.quantity,
+    price: closeResult.closePrice,
+    venue: pos.strategyName.includes('[LIVE ') ? 'LIVE_EXCHANGE' : 'PAPER_SIMULATOR',
+    exchange: pos.exchange,
+    realizedNetUsd: closeResult.realizedNetUsd,
+    rMultiple: closeResult.rMultiple,
+  });
   autoExecRuntime.broadcastAutoStatus?.();
+  autoExecRuntime.broadcastStateSync?.('POSITION_CLOSED');
   if (
     autoCfg.enabled &&
     autoCfg.maintainActivePositions &&
@@ -5266,7 +5481,9 @@ app.post('/api/mode', (req, res) => {
 
   if (requested === 'EMERGENCY_STOP') {
     const reason = String(req.body?.reason || 'Chuyển chế độ sang EMERGENCY_STOP').trim();
+    disarmLiveExecutionGate();
     activateEmergencyStopState(reason, actor);
+    notifyEmergencyRiskAsync(reason);
   } else {
     setTradingMode(requested);
   }
@@ -5290,6 +5507,7 @@ app.post('/api/mode', (req, res) => {
     details: `Chuyển chế độ hệ thống sang ${requested}.`,
   });
   autoExecRuntime.broadcastAutoStatus?.();
+  autoExecRuntime.broadcastStateSync?.('MODE_CHANGED');
   if (requested === 'FULL_AUTO' || requested === 'SEMI_AUTO') {
     scheduleAutonomousReplenishment(600);
   }
@@ -5308,7 +5526,9 @@ app.post('/api/emergency-stop', (req, res) => {
     String(req.body?.reason || '').trim() ||
     'Người dùng kích hoạt EMERGENCY STOP — khóa toàn bộ lệnh mới.';
   clearAutonomousReplenishmentTimer();
+  disarmLiveExecutionGate();
   const emergencyStop = activateEmergencyStopState(reason, actor);
+  notifyEmergencyRiskAsync(reason);
   const currentAuto = getAutoExecutionConfig();
   saveAutoExecutionConfig({ ...currentAuto, enabled: false });
   autoExecRuntime.lastSummary = 'EMERGENCY STOP đã kích hoạt — khóa toàn bộ Auto-Execution.';
@@ -5321,6 +5541,7 @@ app.post('/api/emergency-stop', (req, res) => {
     details: `${reason} Khóa toàn bộ lệnh mới, giữ giám sát các vị thế hiện hữu.`,
   });
   autoExecRuntime.broadcastAutoStatus?.();
+  autoExecRuntime.broadcastStateSync?.('EMERGENCY_STOP');
   res.json({
     tradingMode: 'EMERGENCY_STOP',
     emergencyStop,
@@ -6092,6 +6313,12 @@ app.get('/api/analytics/verified-track-record', (_req, res) => {
     )
     .digest('hex');
 
+  const liveCalibration = computeLiveCalibrationProfile({
+    closedOutcomes,
+    regimeMemories,
+    strategyPruningReport: evaluateStrategyHealthFromOutcomes(closedOutcomes),
+  });
+
   res.json({
     verifiedFromLedger: true,
     executionMode,
@@ -6103,6 +6330,7 @@ app.get('/api/analytics/verified-track-record', (_req, res) => {
     performance,
     strategyHealth: evaluateStrategyHealthFromOutcomes(closedOutcomes),
     regimeEdgeBreakdown,
+    liveCalibration,
     auditSeal: {
       chainValid: auditIntegrity.valid,
       checkedEntries: auditIntegrity.checkedCount,
@@ -6117,9 +6345,433 @@ app.get('/api/analytics/verified-track-record', (_req, res) => {
   });
 });
 
+app.get('/api/analytics/calibration', (_req, res) => {
+  res.json({
+    calibration: getLiveCalibrationProfile(),
+    stateRevision: getStateRevision(),
+    ledgerEpoch: getLedgerEpoch(),
+  });
+});
+
 app.get('/api/analytics/strategy-health', (_req, res) => {
   res.json({
     strategyHealth: getLiveStrategyPruningReport(),
+    stateRevision: getStateRevision(),
+    ledgerEpoch: getLedgerEpoch(),
+  });
+});
+
+// --- Multi-Channel Smart Alert Console (Telegram / Discord / Web Push) ---
+
+app.get('/api/notifications/config', (_req, res) => {
+  res.json({
+    config: getNotificationChannelConfigSummary(),
+    receipts: getNotificationDeliveryReceipts(30),
+    stateRevision: getStateRevision(),
+  });
+});
+
+app.post('/api/notifications/config', (req, res) => {
+  const actor = (req as AuthenticatedRequest).auth?.actor ?? 'EXCHANGE_ADMIN';
+  try {
+    const config = updateNotificationChannelConfig(req.body ?? {});
+    bumpStateRevision();
+    appendAuditLog({
+      category: 'SECURITY',
+      severity: 'INFO',
+      actor,
+      action: 'NOTIFICATION_CHANNELS_UPDATED',
+      details: `Cập nhật kênh cảnh báo đa nền tảng: Telegram=${config.telegramEnabled ? 'ON' : 'OFF'}, Discord=${config.discordEnabled ? 'ON' : 'OFF'}, WebPush=${config.webPushEnabled ? 'ON' : 'OFF'}, Priority=${config.minPriority}, Cooldown=${config.cooldownSec}s.`,
+    });
+    autoExecRuntime.broadcastStateSync?.('NOTIFICATION_CONFIG_UPDATED');
+    res.json({
+      ok: true,
+      config,
+      receipts: getNotificationDeliveryReceipts(30),
+      stateRevision: getStateRevision(),
+    });
+  } catch (err) {
+    res.status(400).json({
+      ok: false,
+      error: err instanceof Error ? redactSecrets(err.message) : 'Cấu hình kênh cảnh báo không hợp lệ.',
+    });
+  }
+});
+
+app.post('/api/notifications/test', async (req, res) => {
+  const actor = (req as AuthenticatedRequest).auth?.actor ?? 'EXCHANGE_ADMIN';
+  const result = await dispatchNotificationEvent({
+    eventType: 'SYSTEM_TEST',
+    priority: 'INFO',
+    dedupeKey: `TEST-${Date.now()}`,
+    title: 'OMNISENT AI · Kiểm tra kênh cảnh báo thời gian thực',
+    body: `Kết nối cảnh báo đa kênh hoạt động ổn định.\nOperator: ${actor}\nUTC: ${new Date().toISOString()}`,
+  });
+  res.json({
+    ok: result.dispatched,
+    results: result.results,
+    receipts: getNotificationDeliveryReceipts(30),
+  });
+});
+
+// --- Web Push (VAPID RFC 8291/8292) & Zero-VPS Always-On Cloud Engine API ---
+
+app.get('/api/notifications/push/vapid-key', (_req, res) => {
+  const vapid = getOrCreateVapidKeys();
+  const activeSubs = listActiveWebPushSubscriptions(200);
+  res.json({
+    ok: true,
+    publicKey: vapid.publicKey,
+    source: vapid.source,
+    activeSubscriptionsCount: activeSubs.length,
+    subscriptions: activeSubs.map((s) => ({
+      id: s.id,
+      platform: s.platform,
+      actor: s.actor,
+      lastDeliveredAtUtc: s.lastDeliveredAtUtc,
+      updatedAtUtc: s.updatedAtUtc,
+    })),
+  });
+});
+
+app.post('/api/notifications/push/subscribe', (req, res) => {
+  const actor = (req as AuthenticatedRequest).auth?.actor ?? 'OPERATOR';
+  const check = validateWebPushSubscriptionInput(req.body?.subscription ?? req.body);
+  if (!check.valid || !check.endpoint || !check.p256dh || !check.authSecret) {
+    res.status(400).json({ ok: false, error: check.error || 'Push subscription payload invalid.' });
+    return;
+  }
+  const userAgent = String(req.headers['user-agent'] || '').slice(0, 180);
+  const platform = String(req.body?.platform || (userAgent.includes('Android') ? 'android' : 'web')).slice(0, 48);
+  const record = upsertWebPushSubscription({
+    endpoint: check.endpoint,
+    p256dh: check.p256dh,
+    authSecret: check.authSecret,
+    userAgent,
+    platform,
+    actor,
+  });
+  // Auto-enable Web Push channel once user subscribes a device
+  const currentCfg = getNotificationChannelConfigSummary();
+  if (!currentCfg.webPushEnabled) {
+    updateNotificationChannelConfig({ webPushEnabled: true });
+  }
+  appendAuditLog({
+    category: 'SECURITY',
+    severity: 'INFO',
+    actor,
+    action: 'WEB_PUSH_SUBSCRIBED',
+    details: `Đăng ký thiết bị Web Push (${record.id} · ${record.platform}).`,
+  });
+  res.json({
+    ok: true,
+    subscriptionId: record.id,
+    activeSubscriptionsCount: listActiveWebPushSubscriptions(200).length,
+    config: getNotificationChannelConfigSummary(),
+  });
+});
+
+app.post('/api/notifications/push/unsubscribe', (req, res) => {
+  const endpoint = typeof req.body?.endpoint === 'string' ? req.body.endpoint.trim() : '';
+  if (!endpoint) {
+    res.status(400).json({ ok: false, error: 'Missing subscription endpoint.' });
+    return;
+  }
+  const removed = deactivateWebPushSubscription(endpoint);
+  const activeCount = listActiveWebPushSubscriptions(200).length;
+  res.json({ ok: true, removed, activeSubscriptionsCount: activeCount });
+});
+
+app.get('/api/cloud/status', (_req, res) => {
+  res.json(getAlwaysOnCloudStatus());
+});
+
+app.post('/api/cloud/tasks', async (req, res) => {
+  const actor = (req as AuthenticatedRequest).auth?.actor ?? 'TRADER';
+  const taskId = typeof req.body?.taskId === 'string' ? req.body.taskId.trim() : '';
+  const tasks = listCloudTasks();
+  const target = tasks.find((t) => t.id === taskId);
+  if (!target) {
+    res.status(404).json({ ok: false, error: 'Cloud task không tồn tại.' });
+    return;
+  }
+  if (typeof req.body?.enabled === 'boolean' || typeof req.body?.intervalSec === 'number') {
+    const nextInterval =
+      typeof req.body?.intervalSec === 'number' && Number.isFinite(req.body.intervalSec)
+        ? Math.max(60, Math.min(86_400, Math.round(req.body.intervalSec)))
+        : target.intervalSec;
+    const nextEnabled = typeof req.body?.enabled === 'boolean' ? req.body.enabled : target.enabled;
+    upsertCloudTask({
+      ...target,
+      enabled: nextEnabled,
+      intervalSec: nextInterval,
+      updatedAtUtc: new Date().toISOString(),
+    });
+  }
+  let triggerSummary: Awaited<ReturnType<typeof runAlwaysOnCloudCycle>> | null = null;
+  if (req.body?.runNow === true) {
+    triggerSummary = await runAlwaysOnCloudCycle('MANUAL_TRIGGER', { forceTaskId: target.id, maxBatch: 1 });
+  }
+  appendAuditLog({
+    category: 'SYSTEM',
+    severity: 'INFO',
+    actor,
+    action: 'CLOUD_TASK_UPDATED',
+    details: `Cập nhật Cloud Task ${target.id} (${target.taskType}): runNow=${Boolean(req.body?.runNow)}.`,
+  });
+  res.json({
+    ok: true,
+    triggerSummary,
+    status: getAlwaysOnCloudStatus(),
+  });
+});
+
+async function handleCloudCronRequest(req: express.Request, res: express.Response): Promise<void> {
+  const configuredCronSecret = process.env.CRON_SECRET?.trim() ?? '';
+  const bearer = extractBearerOrAdminToken(req.headers);
+  const cronHeader =
+    typeof req.headers['x-cron-secret'] === 'string' ? req.headers['x-cron-secret'].trim() : '';
+  const suppliedCron = cronHeader || bearer;
+
+  if (configuredCronSecret) {
+    if (!timingSafeTokenEqual(configuredCronSecret, suppliedCron)) {
+      res.status(401).json({ ok: false, error: 'CRON_SECRET không hợp lệ hoặc bị thiếu.', code: 'CRON_AUTH_REQUIRED' });
+      return;
+    }
+  } else {
+    const auth = await verifySuppliedTokenDistributed(suppliedCron);
+    const enforced = isAuthEnforced(hasClaimedAuthCredential);
+    if (enforced && (!auth.authenticated || (auth.role !== 'TRADER' && auth.role !== 'SYSTEM_ADMIN'))) {
+      res.status(401).json({ ok: false, error: 'Yêu cầu xác thực để kích hoạt Cloud Cron.', code: 'AUTH_REQUIRED' });
+      return;
+    }
+  }
+
+  const sourceHeader = String(req.headers['x-cloud-runner'] || '').toUpperCase();
+  const runnerSource =
+    sourceHeader === 'CLOUDFLARE_CRON'
+      ? 'CLOUDFLARE_CRON'
+      : req.method === 'GET'
+        ? 'VERCEL_CRON'
+        : 'MANUAL_TRIGGER';
+  const maxBatch =
+    typeof req.body?.maxBatch === 'number' && Number.isFinite(req.body.maxBatch)
+      ? Math.max(1, Math.min(8, Math.round(req.body.maxBatch)))
+      : undefined;
+
+  const cycleResult = await runAlwaysOnCloudCycle(runnerSource, { maxBatch });
+
+  // If FULL_AUTO / SEMI_AUTO is armed, chain an auto-execution cycle cleanly inside the same serverless cron window
+  const autoCfg = getAutoExecutionConfig();
+  const mode = getTradingMode();
+  let autoCycleTriggered = false;
+  if (autoCfg.enabled && (mode === 'FULL_AUTO' || mode === 'SEMI_AUTO')) {
+    await runAutonomousExecutionCycle('CRON_TRIGGER');
+    autoCycleTriggered = true;
+  }
+
+  res.json({
+    ok: true,
+    cycleResult,
+    autoCycleTriggered,
+    cloudStatus: getAlwaysOnCloudStatus(),
+    stateRevision: getStateRevision(),
+  });
+}
+
+app.get('/api/cloud/cron', (req, res) => {
+  void handleCloudCronRequest(req, res);
+});
+
+app.post('/api/cloud/cron', (req, res) => {
+  void handleCloudCronRequest(req, res);
+});
+
+app.get('/api/settings/user', (_req, res) => {
+  res.json({ ok: true, settings: getUserSettings('default') });
+});
+
+app.post('/api/settings/user', (req, res) => {
+  const actor = (req as AuthenticatedRequest).auth?.actor ?? 'OPERATOR';
+  const prev = getUserSettings('default');
+  const next = saveUserSettings({
+    ...prev,
+    ...(req.body && typeof req.body === 'object' ? req.body : {}),
+    id: 'default',
+    actor,
+    updatedAtUtc: new Date().toISOString(),
+  });
+  res.json({ ok: true, settings: next, stateRevision: getStateRevision() });
+});
+
+// --- Live Execution 2-Step Passphrase Arming Gate ---
+
+app.get('/api/execution/live-status', (_req, res) => {
+  res.json(
+    getLiveExecutionArmStatus({
+      exchanges: buildMergedExchanges(),
+      authEnforced: isAuthEnforced(hasClaimedAuthCredential),
+    }),
+  );
+});
+
+app.post('/api/execution/live-arm', (req, res) => {
+  const actor = (req as AuthenticatedRequest).auth?.actor ?? 'SYSTEM_ADMIN';
+  const exchangeId = String(req.body?.exchangeId || '').trim().toLowerCase();
+  const passphrase = String(req.body?.passphrase || '').trim();
+  const ttlMinutes = Number(req.body?.ttlMinutes ?? 30);
+
+  if (!passphrase) {
+    res.status(400).json({ ok: false, error: 'Yêu cầu nhập mật khẩu / token xác thực để mở khóa cổng Live 2 lớp.' });
+    return;
+  }
+
+  let verifiedOperator = false;
+  const creds = listAuthCredentials();
+  if (creds.some((c) => verifyPasswordScrypt(passphrase, c.passwordHash))) {
+    verifiedOperator = true;
+  } else if (getConfiguredEnvTokens().some((e) => timingSafeTokenEqual(e.token, passphrase))) {
+    verifiedOperator = true;
+  } else if (!isAuthEnforced(hasClaimedAuthCredential) && passphrase === 'ARM LIVE') {
+    verifiedOperator = true;
+  }
+
+  if (!verifiedOperator) {
+    appendAuditLog({
+      category: 'SECURITY',
+      severity: 'CRITICAL',
+      actor,
+      action: 'LIVE_ARM_AUTH_FAILED',
+      details: `Từ chối mở khóa Live Execution trên ${exchangeId.toUpperCase()}: mật khẩu xác nhận 2 lớp không khớp.`,
+    });
+    res.status(401).json({
+      ok: false,
+      error: !isAuthEnforced(hasClaimedAuthCredential)
+        ? 'Xác nhận 2 lớp không đúng (chế độ Dev nhập đúng cụm "ARM LIVE" hoặc thiết lập mật khẩu quản trị scrypt).'
+        : 'Mật khẩu xác thực điều hành 2 lớp không chính xác.',
+    });
+    return;
+  }
+
+  const armed = armLiveExecutionGate({
+    exchangeId,
+    exchanges: buildMergedExchanges(),
+    actor,
+    ttlMinutes,
+  });
+  if (!armed.ok) {
+    res.status(400).json(armed);
+    return;
+  }
+
+  appendAuditLog({
+    category: 'SECURITY',
+    severity: 'WARNING',
+    actor,
+    action: 'LIVE_EXECUTION_ARMED',
+    details: `Mở khóa cổng 2 lớp Live Execution cho sàn ${armed.status.armedExchangeId?.toUpperCase()} (${armed.status.armedEnvironment}, hiệu lực ${Math.round(armed.status.remainingSeconds / 60)} phút).`,
+  });
+  autoExecRuntime.broadcastStateSync?.('LIVE_GATE_ARMED');
+  res.json({ ok: true, status: armed.status });
+});
+
+app.post('/api/execution/live-disarm', (req, res) => {
+  const actor = (req as AuthenticatedRequest).auth?.actor ?? 'RISK_OFFICER';
+  disarmLiveExecutionGate();
+  appendAuditLog({
+    category: 'SECURITY',
+    severity: 'INFO',
+    actor,
+    action: 'LIVE_EXECUTION_DISARMED',
+    details: 'Đã ngắt khóa cổng Live Execution, quay về an toàn Paper-only.',
+  });
+  autoExecRuntime.broadcastStateSync?.('LIVE_GATE_DISARMED');
+  res.json({
+    ok: true,
+    status: getLiveExecutionArmStatus({
+      exchanges: buildMergedExchanges(),
+      authEnforced: isAuthEnforced(hasClaimedAuthCredential),
+    }),
+  });
+});
+
+// --- Multi-Device Workspace Sync Snapshot Export / Import ---
+
+app.get('/api/sync/workspace-export', (_req, res) => {
+  const payload = {
+    schemaVersion: 1,
+    exportedAtUtc: new Date().toISOString(),
+    ledgerEpoch: getLedgerEpoch(),
+    stateRevision: getStateRevision(),
+    tradingMode: getTradingMode(),
+    riskConfig: getRiskConfig(),
+    autoExecutionConfig: getAutoExecutionConfig(),
+    notificationPreferences: getNotificationChannelConfigSummary(),
+  };
+  const integrityHash = crypto
+    .createHash('sha256')
+    .update(JSON.stringify(payload), 'utf8')
+    .digest('hex');
+  res.json({
+    ...payload,
+    integrityHash,
+  });
+});
+
+app.post('/api/sync/workspace-import', (req, res) => {
+  const actor = (req as AuthenticatedRequest).auth?.actor ?? 'SYSTEM_ADMIN';
+  const body = req.body as Partial<{
+    riskConfig: Partial<RiskConfig>;
+    autoExecutionConfig: Partial<AutoExecutionConfig>;
+  }>;
+  if (!body || (typeof body.riskConfig !== 'object' && typeof body.autoExecutionConfig !== 'object')) {
+    res.status(400).json({ ok: false, error: 'Snapshot đồng bộ workspace không hợp lệ.' });
+    return;
+  }
+
+  if (body.riskConfig && typeof body.riskConfig === 'object') {
+    const cur = getRiskConfig();
+    saveRiskConfig({
+      ...cur,
+      riskPerTradePct: clampFinite(body.riskConfig.riskPerTradePct, 0.05, 2, cur.riskPerTradePct),
+      maxRiskPerTradePct: clampFinite(body.riskConfig.maxRiskPerTradePct, 0.1, 3, cur.maxRiskPerTradePct),
+      dailyLossLimitPct: clampFinite(body.riskConfig.dailyLossLimitPct, 0.5, 10, cur.dailyLossLimitPct),
+      weeklyLossLimitPct: clampFinite(body.riskConfig.weeklyLossLimitPct, 1, 20, cur.weeklyLossLimitPct),
+      maxDrawdownPct: clampFinite(body.riskConfig.maxDrawdownPct, 2, 25, cur.maxDrawdownPct),
+      defaultLeverage: Math.round(clampFinite(body.riskConfig.defaultLeverage, 1, 10, cur.defaultLeverage)),
+      maxLeverage: Math.round(clampFinite(body.riskConfig.maxLeverage, 1, 10, cur.maxLeverage)),
+      maxOpenPositions: Math.round(clampFinite(body.riskConfig.maxOpenPositions, 1, 10, cur.maxOpenPositions)),
+      minRiskReward: clampFinite(body.riskConfig.minRiskReward, 1, 5, cur.minRiskReward),
+      maxSingleAssetExposurePct: clampFinite(
+        body.riskConfig.maxSingleAssetExposurePct,
+        10,
+        50,
+        cur.maxSingleAssetExposurePct,
+      ),
+      allowMartingale: false,
+      requireStopLoss: true,
+    });
+  }
+
+  if (body.autoExecutionConfig && typeof body.autoExecutionConfig === 'object') {
+    const clampedAuto = clampAutoExecutionConfig(body.autoExecutionConfig, getAutoExecutionConfig());
+    const syncedAuto = syncAutoConfigWithRiskConfig(clampedAuto, getRiskConfig());
+    saveAutoExecutionConfig({ ...syncedAuto, enabled: false });
+  }
+
+  bumpStateRevision();
+  appendAuditLog({
+    category: 'SYSTEM',
+    severity: 'INFO',
+    actor,
+    action: 'WORKSPACE_SYNC_IMPORTED',
+    details: 'Khôi phục & đồng bộ cấu hình rủi ro và Auto-Execution từ Workspace Snapshot.',
+  });
+  autoExecRuntime.broadcastStateSync?.('WORKSPACE_IMPORTED');
+  res.json({
+    ok: true,
+    riskConfig: getRiskConfig(),
+    autoExecutionConfig: getAutoExecutionConfig(),
     stateRevision: getStateRevision(),
     ledgerEpoch: getLedgerEpoch(),
   });
@@ -6220,6 +6872,7 @@ export function attachWebSocketServers(server: http.Server): {
     whaleTransferFeed: ReturnType<typeof whaleTransferCollector.getSnapshot>,
     newAlerts: ReturnType<typeof whaleTransferCollector.getSnapshot>['alerts'],
   ) => void;
+  broadcastStateSync: (reason: string) => void;
 } {
   const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 });
   const liveVoiceWss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 });
@@ -6245,6 +6898,7 @@ export function attachWebSocketServers(server: http.Server): {
       liveFeedActive: marketFeed.isLiveFeedActive(),
       stateRevision: getStateRevision(),
       ledgerEpoch: getLedgerEpoch(),
+      connectedDevicesCount: wss.clients.size,
       serverUtc: new Date().toISOString(),
     };
     if (!authenticated) {
@@ -6501,7 +7155,29 @@ export function attachWebSocketServers(server: http.Server): {
     }
   };
 
+  const broadcastStateSync = (reason: string) => {
+    if (wss.clients.size === 0) return;
+    const payload = JSON.stringify({
+      type: 'STATE_REVISION_SYNC',
+      reason,
+      stateRevision: getStateRevision(),
+      ledgerEpoch: getLedgerEpoch(),
+      connectedDevicesCount: wss.clients.size,
+      serverUtc: new Date().toISOString(),
+    });
+    for (const client of wss.clients) {
+      if (client.readyState !== WebSocket.OPEN) continue;
+      try {
+        client.send(payload);
+      } catch {
+        // ignore closed client socket
+      }
+    }
+  };
+
   autoExecRuntime.broadcastAutoStatus = broadcastTick;
+  autoExecRuntime.broadcastStateSync = broadcastStateSync;
+  autoExecRuntime.getConnectedDevicesCount = () => wss.clients.size;
 
   wss.on('connection', (ws) => {
     ws.on('error', () => {
@@ -6595,6 +7271,9 @@ export function attachWebSocketServers(server: http.Server): {
     whaleTransferFeed: ReturnType<typeof whaleTransferCollector.getSnapshot>,
     newAlerts: ReturnType<typeof whaleTransferCollector.getSnapshot>['alerts'],
   ) => {
+    if (newAlerts.length > 0) {
+      notifyWhaleAlertsAsync(newAlerts);
+    }
     if (wss.clients.size === 0) return;
     const payload = JSON.stringify({
       type: 'WHALE_TRANSFER_ALERT',
@@ -6612,7 +7291,7 @@ export function attachWebSocketServers(server: http.Server): {
     }
   };
 
-  return { wss, liveVoiceWss, broadcastTick, broadcastFastPriceTick, broadcastWhaleTransfers };
+  return { wss, liveVoiceWss, broadcastTick, broadcastFastPriceTick, broadcastWhaleTransfers, broadcastStateSync };
 }
 
 async function startServer() {
@@ -6642,6 +7321,21 @@ async function startServer() {
       await runAutonomousExecutionCycle('SCHEDULER');
     }
   }, 10_000);
+
+  registerCloudRuntimeHooks({
+    reconcilePortfolio: () => {
+      syncPortfolioAndPositions();
+    },
+    onStateChanged: (reason) => {
+      autoExecRuntime.broadcastStateSync?.(reason);
+    },
+  });
+
+  // Always-On Cloud Scheduler cadence in persistent Node dev/runtime (serverless deployments use /api/cloud/cron)
+  const cloudLoopTimer = setInterval(() => {
+    void runAlwaysOnCloudCycle('NODE_TIMER', { maxBatch: 2 }).catch(() => null);
+  }, 120_000);
+  cloudLoopTimer.unref?.();
 
   if (process.env.NODE_ENV !== 'production') {
     const disableHmr = process.env.DISABLE_HMR === 'true';

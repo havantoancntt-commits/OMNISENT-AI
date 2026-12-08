@@ -33,6 +33,7 @@ import type {
   FullMarketScanResponse,
   MarketTicker,
   MarketType,
+  OptimalAiTradePlan,
   OrderBookSnapshot,
   OrderRecord,
   OrderSide,
@@ -55,9 +56,11 @@ import type {
 import { ActivePositionsPanel } from './ActivePositionsPanel';
 import { CandlestickChart } from './CandlestickChart';
 import { FullMarketRadar } from './FullMarketRadar';
+import { InstitutionalEdgeCockpit } from './InstitutionalEdgeCockpit';
 import { LiquidationRadarPanel } from './LiquidationRadarPanel';
 import { MarketCapitalFlowPanel } from './MarketCapitalFlowPanel';
 import { OrderBookDepthChart } from './RealtimeCharts';
+import { RealtimeNumber } from './RealtimeNumber';
 import { WhaleFlowPanel } from './WhaleFlowPanel';
 import { WhaleTransferPanel } from './WhaleTransferPanel';
 import { useI18n } from '../i18n/I18nContext';
@@ -399,6 +402,27 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
     } else {
       setLeverage(1);
     }
+  };
+
+  const [aiPlanAppliedHint, setAiPlanAppliedHint] = useState(false);
+
+  const applyOptimalAiPlan = (plan: OptimalAiTradePlan) => {
+    if (!active) return;
+    const dec = getSmartPriceDecimals(active.lastPrice);
+    const effSide: OrderSide = active.marketType === 'SPOT' ? 'LONG' : plan.side;
+    setSide(effSide);
+    setOrderType(plan.orderType);
+    setEntryPrice(plan.entryPrice.toFixed(dec));
+    setStopLoss(plan.stopLoss.toFixed(dec));
+    setTakeProfit(plan.takeProfit.toFixed(dec));
+    setExecutionRoute(plan.executionRoute);
+    setLeverage(
+      active.marketType === 'SPOT'
+        ? 1
+        : Math.max(1, Math.min(riskConfig.maxLeverage, plan.recommendedLeverage)),
+    );
+    setAiPlanAppliedHint(true);
+    window.setTimeout(() => setAiPlanAppliedHint(false), 2200);
   };
 
 
@@ -770,10 +794,18 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
                                 ? opp.direction === 'LONG'
                                   ? 'text-emerald-400'
                                   : 'text-rose-400'
-                                : 'text-cyan-300'
+                                : opp.direction === 'NO_TRADE'
+                                  ? 'font-sans font-medium text-slate-400'
+                                  : 'text-cyan-300'
                             }`}
                           >
-                            {opp.deepVerified ? opp.direction : `Est.${opp.direction}`}
+                            {opp.deepVerified
+                              ? opp.direction === 'NO_TRADE'
+                                ? t('radar.estStandby')
+                                : opp.direction
+                              : opp.direction === 'NO_TRADE'
+                                ? t('radar.estStandby')
+                                : t('radar.estDir', { dir: opp.direction })}
                           </span>
                         </div>
                         <p className="mt-0.5 truncate font-mono text-[11px] text-slate-400">
@@ -843,8 +875,8 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
                           </span>
                           <span className="text-[11px] text-slate-400">{tkr.marketType}</span>
                         </div>
-                        <p className="mt-0.5 truncate text-[11px] text-slate-500">
-                          {tkr.exchange} · {tkr.regime} · Vol {formatCompactUsd(tkr.volume24hUsd)}
+                        <p className="mt-0.5 truncate text-[11px] text-slate-400">
+                          {tkr.exchange} · {t(`regime.${tkr.regime}` as Parameters<typeof t>[0]) || tkr.regime} · Vol {formatCompactUsd(tkr.volume24hUsd)}
                         </p>
                       </div>
                       <div className="shrink-0 pl-2 text-right">
@@ -878,7 +910,11 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
         {active && (
           <>
             {/* Symbol Header & Timeframe Selector */}
-            <div className="rounded-xl border border-slate-800/90 bg-[#0E1522] p-4">
+            <div
+              className={`rounded-xl border border-slate-800/90 bg-[#0E1522] p-4 ${
+                pipelineLoading ? 'animate-scan-sweep' : ''
+              }`}
+            >
               <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                 <div>
                   <div className="flex flex-wrap items-center gap-2.5">
@@ -894,7 +930,11 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
                             : 'text-slate-100'
                       }`}
                     >
-                      {formatAssetPrice(active.lastPrice)}
+                      <RealtimeNumber
+                        value={active.lastPrice}
+                        formatter={formatAssetPrice}
+                        flashOnChange={false}
+                      />
                     </span>
                     <span className="text-xs text-slate-400">
                       {active.exchange} · {active.marketType} ·{' '}
@@ -968,7 +1008,9 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
                         onClick={() =>
                           onRunPipeline(active.symbol, active.marketType, active.exchange)
                         }
-                        className="flex min-h-[38px] items-center gap-1.5 rounded-lg bg-gradient-to-r from-cyan-500 to-emerald-500 px-3 text-xs font-bold text-slate-950 hover:opacity-95 disabled:opacity-50 whitespace-nowrap"
+                        className={`flex min-h-[38px] items-center gap-1.5 rounded-lg bg-gradient-to-r from-cyan-500 to-emerald-500 px-3 text-xs font-bold text-slate-950 hover:opacity-95 disabled:opacity-50 whitespace-nowrap ${
+                          pipelineLoading ? 'animate-scan-sweep' : ''
+                        }`}
                       >
                         <Sparkles className="h-3.5 w-3.5" />
                         <span>{pipelineLoading ? t('scanner.runningAi') : t('scanner.runAi')}</span>
@@ -1460,6 +1502,17 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
                 </div>
               )}
             </div>
+
+            {quantIntel?.edgeMatrix && (
+              <InstitutionalEdgeCockpit
+                symbol={active.symbol}
+                marketType={active.marketType}
+                edgeMatrix={quantIntel.edgeMatrix}
+                crossAssetAlpha={quantIntel.crossAssetAlpha}
+                onApplyOptimalPlan={applyOptimalAiPlan}
+                planAppliedHint={aiPlanAppliedHint}
+              />
+            )}
 
             {(matchedSignal?.quantIntel?.whaleFlow ?? quantIntel?.whaleFlow) && (
               <WhaleFlowPanel

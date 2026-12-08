@@ -6,6 +6,7 @@ import type {
   AutoExecutionConfig,
   Candle,
   FullMarketOpportunity,
+  LiveCalibrationProfile,
   MarketTicker,
   MarketType,
   OrderRequest,
@@ -192,6 +193,7 @@ export interface AutoGateEvaluationInput {
   recentIdempotencyKeys: string[];
   allowTacticalFallback?: boolean;
   strategyPruningReport?: StrategyPruningReport;
+  liveCalibrationProfile?: LiveCalibrationProfile;
   nowMs?: number;
 }
 
@@ -225,6 +227,7 @@ export function evaluateAutoExecutionCandidate(
     recentIdempotencyKeys,
     allowTacticalFallback = false,
     strategyPruningReport,
+    liveCalibrationProfile,
     nowMs = Date.now(),
   } = input;
 
@@ -314,6 +317,17 @@ export function evaluateAutoExecutionCandidate(
   if (signal.direction === 'SHORT' && whaleFlow?.phase === 'STOP_HUNT_FLUSH') {
     gateFailures.push(
       `Quét thanh lý Stop-Hunt Cá Mập (Smart ${whaleFlow.smartMoneyScore}/100): chặn Auto Short đuổi đáy.`,
+    );
+  }
+  const crossAssetAlpha = signal.quantIntel?.crossAssetAlpha;
+  if (
+    signal.direction === 'LONG' &&
+    crossAssetAlpha?.spilloverVerdict === 'BTC_HEADWIND_TRAP' &&
+    (crossAssetAlpha.betaToBtc ?? 0) >= 0.8 &&
+    spotOi?.regime !== 'ORGANIC_SPOT_BREAKOUT'
+  ) {
+    gateFailures.push(
+      `Khiên BTC Spillover: ${crossAssetAlpha.summary}`,
     );
   }
 
@@ -461,16 +475,22 @@ export function evaluateAutoExecutionCandidate(
   const spotOiCap = Math.min(
     spotOi?.leverageCapMultiplier ?? 1,
     whaleFlow?.leverageCapMultiplier ?? 1,
+    crossAssetAlpha?.leverageCapMultiplier ?? 1,
   );
   const healthScale = liveStrategyHealth.kellyScaleMultiplier > 0 ? liveStrategyHealth.kellyScaleMultiplier : 1;
+  const calibrationScale = liveCalibrationProfile?.adaptiveRiskMultiplier ?? 1;
   const scaledRiskPct =
-    (allowTacticalFallback ? rawRiskPct * 0.75 : rawRiskPct) * spotOiCap * healthScale;
+    (allowTacticalFallback ? rawRiskPct * 0.75 : rawRiskPct) *
+    spotOiCap *
+    healthScale *
+    calibrationScale;
   const effectiveRiskPct = Number(
     Math.max(0.1, Math.min(riskConfig.maxRiskPerTradePct, scaledRiskPct)).toFixed(2),
   );
 
   const side = signal.direction === 'SHORT' ? 'SHORT' : 'LONG';
-  const tpTarget = signal.takeProfitLevels[1] ?? signal.takeProfitLevels[0] ?? ticker.lastPrice;
+  const tpTarget =
+    signal.takeProfitLevels?.[1] ?? signal.takeProfitLevels?.[0] ?? ticker.lastPrice;
   const bucketMinute = Math.floor(nowMs / 60_000);
   const idempotencyKey = `AUTO-${ticker.symbol.replace(/[^A-Z0-9]/gi, '')}-${ticker.marketType}-${side}-${bucketMinute}`;
   const executionTier: AutoGateEvaluationResult['executionTier'] = allowTacticalFallback

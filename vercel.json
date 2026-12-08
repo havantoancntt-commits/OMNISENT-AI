@@ -8,6 +8,12 @@
       "maxDuration": 30
     }
   },
+  "crons": [
+    {
+      "path": "/api/cloud/cron",
+      "schedule": "0 3 * * *"
+    }
+  ],
   "rewrites": [
     {
       "source": "/api/(.*)",
@@ -29,7 +35,7 @@
       ]
     },
     {
-      "source": "/api/(auth|sync|portfolio|orders|positions|exchanges|audit-logs|auto-trade|mode|risk|emergency-stop|execution|run|pipeline|ai|backtest|session)(.*)",
+      "source": "/api/(auth|sync|portfolio|orders|positions|exchanges|audit-logs|auto-trade|mode|risk|emergency-stop|execution|run|pipeline|ai|backtest|session|cloud|notifications|settings)(.*)",
       "headers": [
         {
           "key": "Cache-Control",

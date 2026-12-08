@@ -44,6 +44,7 @@ export const PWAInstallControl: React.FC<PWAInstallControlProps> = ({
     syncingNow,
     backgroundSyncPulsing,
     dataFreshness,
+    outboxCount,
     openModal,
     install,
     applyUpdate,
@@ -98,7 +99,7 @@ export const PWAInstallControl: React.FC<PWAInstallControlProps> = ({
     return (
       <div
         data-testid="pwa-sidebar-card"
-        className="mt-3 rounded-xl border border-slate-800/80 bg-[#0E1522] p-3 text-xs"
+        className="mt-3 border-t border-slate-800/75 pt-3 text-xs"
       >
         <div className="flex items-center gap-2.5">
           <img
@@ -244,6 +245,16 @@ export const PWAInstallControl: React.FC<PWAInstallControlProps> = ({
                 {dataFreshness.cacheToLiveDeltaMs !== null
                   ? ` · Δ${formatFreshnessDuration(dataFreshness.cacheToLiveDeltaMs)}`
                   : ''}
+              </span>
+            </div>
+          )}
+          {outboxCount > 0 && (
+            <div
+              data-testid="pwa-outbox-row"
+              className="flex items-center justify-between gap-1.5 text-amber-300"
+            >
+              <span className="truncate font-mono tabular-nums">
+                {t('pwa.outboxQueued', { count: outboxCount })}
               </span>
             </div>
           )}
@@ -433,20 +444,31 @@ export const PWASmartBanner: React.FC = () => {
   return (
     <div
       data-testid="pwa-mobile-banner"
-      className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-cyan-500/30 bg-[#0E1522] p-3 shadow-sm lg:hidden"
+      className="mb-4 flex flex-col gap-2.5 rounded-xl border border-cyan-500/30 bg-[#0E1522] p-3 shadow-sm sm:flex-row sm:items-center sm:justify-between lg:hidden"
     >
-      <div className="flex min-w-0 flex-1 items-center gap-2.5">
-        <img
-          src="/pwa-192x192.png"
-          alt="OMNISENT AI"
-          className="h-9 w-9 shrink-0 rounded-lg border border-cyan-500/30 object-cover"
-        />
-        <div className="min-w-0">
-          <p className="truncate font-display text-xs font-semibold text-slate-100">
-            {t('pwa.bannerTitle')}
-          </p>
-          <p className="truncate text-[11px] text-slate-400">{t('pwa.bannerDesc')}</p>
+      <div className="flex min-w-0 items-start justify-between gap-2.5 sm:flex-1 sm:items-center">
+        <div className="flex min-w-0 flex-1 items-center gap-2.5">
+          <img
+            src="/pwa-192x192.png"
+            alt="OMNISENT AI"
+            className="h-9 w-9 shrink-0 rounded-lg border border-cyan-500/30 object-cover"
+          />
+          <div className="min-w-0">
+            <p className="font-display text-xs font-semibold text-slate-100">
+              {t('pwa.bannerTitle')}
+            </p>
+            <p className="text-[11px] leading-snug text-slate-400">{t('pwa.bannerDesc')}</p>
+          </div>
         </div>
+        <button
+          type="button"
+          onClick={dismissBanner}
+          aria-label={t('pwa.bannerDismissAria')}
+          data-testid="pwa-mobile-banner-dismiss"
+          className="flex min-h-[34px] min-w-[34px] shrink-0 items-center justify-center rounded-lg border border-slate-800 bg-[#070B12] text-slate-400 hover:text-slate-100 sm:hidden"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
       </div>
 
       <div className="flex shrink-0 items-center gap-1.5">
@@ -455,7 +477,7 @@ export const PWASmartBanner: React.FC = () => {
           onClick={() => (canNativePrompt ? void install() : openModal())}
           disabled={installing}
           data-testid="pwa-mobile-banner-install"
-          className="flex min-h-[36px] items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/20 px-3 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-500/30 disabled:opacity-60"
+          className="flex min-h-[36px] w-full items-center justify-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/20 px-3 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-500/30 disabled:opacity-60 sm:w-auto"
         >
           <Download className="h-3.5 w-3.5 shrink-0" />
           <span>{canNativePrompt ? t('pwa.installNowBtn') : t('pwa.installGuideBtn')}</span>
@@ -464,8 +486,7 @@ export const PWASmartBanner: React.FC = () => {
           type="button"
           onClick={dismissBanner}
           aria-label={t('pwa.bannerDismissAria')}
-          data-testid="pwa-mobile-banner-dismiss"
-          className="flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg border border-slate-800 bg-[#070B12] text-slate-400 hover:text-slate-100"
+          className="hidden min-h-[36px] min-w-[36px] items-center justify-center rounded-lg border border-slate-800 bg-[#070B12] text-slate-400 hover:text-slate-100 sm:flex"
         >
           <X className="h-3.5 w-3.5" />
         </button>

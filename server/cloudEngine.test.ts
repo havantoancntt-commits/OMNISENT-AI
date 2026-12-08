@@ -1,0 +1,491 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test, { after, before } from 'node:test';
+import {
+  buildTaskDedupeKey,
+  evaluateFreeTierBudget,
+  resolveNextQueueStateOnFailure,
+  selectDueScheduledTasks,
+  validateWebPushSubscriptionInput,
+} from '../src/engine/cloudTaskEngine.ts';
+import { TRANSLATIONS } from '../src/i18n/translations.ts';
+import { computeWhaleBullRatioPct } from '../src/components/WhaleTransferPanel.tsx';
+import type { CloudAiTaskDefinition, CloudAiTaskQueueItem } from '../src/engine/types.ts';
+
+const tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnisent-cloud-test-'));
+process.env.OMNISENT_DATA_DIR = tempDataDir;
+process.env.OMNISENT_SKIP_LISTEN = '1';
+
+let serverModule: typeof import('../server.ts');
+let dbModule: typeof import('../server/db.ts');
+let webPushModule: typeof import('../server/webPushCrypto.ts');
+let securityModule: typeof import('../server/security.ts');
+let httpServer: import('node:http').Server;
+let baseUrl = '';
+let wsHandles: ReturnType<typeof serverModule.attachWebSocketServers> | null = null;
+
+function toBase64Url(buf: Buffer | Uint8Array): string {
+  return Buffer.from(buf)
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/g, '');
+}
+
+function makeFakeBrowserPushKeys(): { p256dh: string; auth: string } {
+  const ecdh = crypto.createECDH('prime256v1');
+  ecdh.generateKeys();
+  return {
+    p256dh: toBase64Url(ecdh.getPublicKey()),
+    auth: toBase64Url(crypto.randomBytes(16)),
+  };
+}
+
+before(async () => {
+  dbModule = await import('../server/db.ts');
+  webPushModule = await import('../server/webPushCrypto.ts');
+  securityModule = await import('../server/security.ts');
+  serverModule = await import('../server.ts');
+
+  httpServer = serverModule.app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => {
+    httpServer.once('listening', resolve);
+  });
+  wsHandles = serverModule.attachWebSocketServers(httpServer);
+  const addr = httpServer.address();
+  assert.ok(addr && typeof addr === 'object');
+  baseUrl = `http://127.0.0.1:${addr.port}`;
+});
+
+after(async () => {
+  delete process.env.CRON_SECRET;
+  delete process.env.OMNISENT_ADMIN_TOKEN;
+  delete process.env.OMNISENT_TRADER_TOKEN;
+  delete process.env.OMNISENT_EXCHANGE_TOKEN;
+  securityModule?.clearAllInMemorySessions?.();
+  try {
+    serverModule?.clearAutonomousReplenishmentTimer?.();
+  } catch {
+    // ignore
+  }
+  try {
+    wsHandles?.wss.close();
+    wsHandles?.liveVoiceWss.close();
+  } catch {
+    // ignore
+  }
+  await new Promise<void>((resolve) => {
+    httpServer.close(() => resolve());
+  });
+  try {
+    dbModule.db.close();
+  } catch {
+    // ignore
+  }
+  fs.rmSync(tempDataDir, { recursive: true, force: true });
+});
+
+test('1. Pure Cloud Task Engine: dedupe keys, due sorting, exponential backoff + DEAD_LETTER, quota pressure & Web Push SSRF guard', () => {
+  const t0 = Date.UTC(2026, 11, 8, 12, 0, 10);
+  const k1 = buildTaskDedupeKey('task-1', 'WHALE_ONCHAIN_POLL', t0, 60);
+  const k2 = buildTaskDedupeKey('task-1', 'WHALE_ONCHAIN_POLL', t0 + 30_000, 60);
+  const k3 = buildTaskDedupeKey('task-1', 'WHALE_ONCHAIN_POLL', t0 + 70_000, 60);
+  assert.equal(k1, k2);
+  assert.notEqual(k1, k3);
+
+  const tasks: CloudAiTaskDefinition[] = [
+    {
+      id: 't-low',
+      taskType: 'RETENTION_PRUNE',
+      symbol: 'ALL',
+      exchange: 'ALL',
+      marketType: 'SPOT',
+      interval: '1d',
+      scheduleCron: '0 3 * * *',
+      intervalSec: 86400,
+      enabled: true,
+      priority: 8,
+      payloadJson: '{}',
+      nextRunAtUtc: new Date(t0 - 1000).toISOString(),
+      lastRunAtUtc: null,
+      lastStatus: 'IDLE',
+      updatedAtUtc: new Date(t0).toISOString(),
+    },
+    {
+      id: 't-disabled',
+      taskType: 'AI_SIGNAL_PIPELINE',
+      symbol: 'BTC/USDT',
+      exchange: 'Binance',
+      marketType: 'PERPETUAL',
+      interval: '1h',
+      scheduleCron: '*/15 * * * *',
+      intervalSec: 900,
+      enabled: false,
+      priority: 1,
+      payloadJson: '{}',
+      nextRunAtUtc: new Date(t0 - 5000).toISOString(),
+      lastRunAtUtc: null,
+      lastStatus: 'IDLE',
+      updatedAtUtc: new Date(t0).toISOString(),
+    },
+    {
+      id: 't-high',
+      taskType: 'WHALE_ONCHAIN_POLL',
+      symbol: 'ALL',
+      exchange: 'ALL',
+      marketType: 'PERPETUAL',
+      interval: '5m',
+      scheduleCron: '*/5 * * * *',
+      intervalSec: 180,
+      enabled: true,
+      priority: 1,
+      payloadJson: '{}',
+      nextRunAtUtc: new Date(t0 - 2000).toISOString(),
+      lastRunAtUtc: null,
+      lastStatus: 'IDLE',
+      updatedAtUtc: new Date(t0).toISOString(),
+    },
+  ];
+  const due = selectDueScheduledTasks(tasks, t0);
+  assert.deepEqual(
+    due.map((d) => d.id),
+    ['t-high', 't-low'],
+  );
+
+  const retry1 = resolveNextQueueStateOnFailure({ retryCount: 0, maxRetries: 3, nowMs: t0 });
+  assert.equal(retry1.status, 'RETRY');
+  assert.equal(retry1.nextRetryCount, 1);
+  assert.ok(Date.parse(retry1.nextRetryAtUtc) > t0);
+
+  const retryDead = resolveNextQueueStateOnFailure({ retryCount: 3, maxRetries: 3, nowMs: t0 });
+  assert.equal(retryDead.status, 'DEAD_LETTER');
+  assert.equal(retryDead.nextRetryCount, 4);
+
+  const budgetWarn = evaluateFreeTierBudget({
+    usage: {
+      metricDate: '2026-12-08',
+      scope: 'global',
+      aiCallsCount: 86,
+      exchangeProbesCount: 100,
+      pushSentCount: 10,
+      dbWritesCount: 20,
+      estimatedUnits: 50,
+      updatedAtUtc: new Date(t0).toISOString(),
+    },
+    aiCallsDailyLimit: 100,
+    pushDailyLimit: 200,
+  });
+  assert.equal(budgetWarn.quotaPressurePct, 86);
+  assert.equal(budgetWarn.throttleLowPriority, true);
+
+  const budgetMax = evaluateFreeTierBudget({
+    usage: {
+      metricDate: '2026-12-08',
+      scope: 'global',
+      aiCallsCount: 100,
+      exchangeProbesCount: 100,
+      pushSentCount: 10,
+      dbWritesCount: 20,
+      estimatedUnits: 100,
+      updatedAtUtc: new Date(t0).toISOString(),
+    },
+    aiCallsDailyLimit: 100,
+    pushDailyLimit: 200,
+  });
+  assert.equal(budgetMax.quotaPressurePct, 100);
+
+  const keys = makeFakeBrowserPushKeys();
+  assert.equal(
+    validateWebPushSubscriptionInput({
+      endpoint: 'http://fcm.googleapis.com/fcm/send/abc',
+      keys,
+    }).valid,
+    false,
+  );
+  assert.equal(
+    validateWebPushSubscriptionInput({
+      endpoint: 'https://192.168.1.50/push',
+      keys,
+    }).valid,
+    false,
+  );
+  assert.equal(
+    validateWebPushSubscriptionInput({
+      endpoint: 'https://10.0.0.5/push',
+      keys,
+    }).valid,
+    false,
+  );
+  assert.equal(
+    validateWebPushSubscriptionInput({
+      endpoint: 'https://fcm.googleapis.com/fcm/send/valid-endpoint-token',
+      keys,
+    }).valid,
+    true,
+  );
+});
+
+test('2. RFC 8291/8292 Web Push Crypto generates P-256 VAPID keys, signs ES256 JWT, and encrypts aes128gcm payload', () => {
+  const vapidPair = webPushModule.generateVapidKeyPair();
+  assert.ok(vapidPair.publicKey.length >= 80);
+  assert.ok(vapidPair.privateKeyPem.includes('BEGIN PRIVATE KEY'));
+
+  const bundle = {
+    publicKey: vapidPair.publicKey,
+    privateKeyPem: vapidPair.privateKeyPem,
+    subject: 'mailto:ops@omnisent.ai',
+    source: 'PERSISTED_LOCAL' as const,
+  };
+  const authHeader = webPushModule.buildVapidAuthorizationHeader({
+    endpoint: 'https://updates.push.services.mozilla.com/wpush/v2/sample-id',
+    vapid: bundle,
+    ttlSec: 3600,
+  });
+  assert.ok(authHeader.authorization.startsWith('vapid t='));
+  assert.ok(authHeader.authorization.includes(`, k=${vapidPair.publicKey}`));
+
+  const browserKeys = makeFakeBrowserPushKeys();
+  const payload = JSON.stringify({ title: 'OMNISENT AI Alert', body: 'BTC Whale Surge' });
+  const encrypted = webPushModule.encryptWebPushPayload({
+    payloadJson: payload,
+    p256dhBase64Url: browserKeys.p256dh,
+    authBase64Url: browserKeys.auth,
+  });
+
+  // RFC 8188 record header: 16B salt + 4B rs + 1B idlen(65) + 65B AS public key = 86 bytes
+  assert.ok(encrypted.length > 86 + Buffer.byteLength(payload) + 16);
+  assert.equal(encrypted.readUInt32BE(16), 4096);
+  assert.equal(encrypted[20], 65);
+  assert.equal(encrypted[21], 0x04);
+});
+
+test('3. Database v4 Always-On Engine repositories: seeding, queue idempotency, stale-lock recovery, push failure deactivation, TTL pruning, and user_settings', () => {
+  dbModule.seedDefaultCloudTasksIfEmpty();
+  const tasks = dbModule.listCloudTasks();
+  assert.ok(tasks.length >= 5);
+
+  const nowIso = new Date().toISOString();
+  const itemA: CloudAiTaskQueueItem = {
+    id: 'Q-TEST-A',
+    taskId: tasks[0].id,
+    taskType: tasks[0].taskType,
+    idempotencyKey: 'dedupe-key-test-1',
+    status: 'PENDING',
+    priority: 1,
+    payloadJson: '{}',
+    retryCount: 0,
+    maxRetries: 3,
+    nextRetryAtUtc: new Date(Date.now() - 5000).toISOString(),
+    lockedBy: null,
+    lockExpiresAtUtc: null,
+    createdAtUtc: nowIso,
+    startedAtUtc: null,
+    completedAtUtc: null,
+    lastError: null,
+  };
+  const firstEnqueue = dbModule.enqueueCloudQueueItem(itemA);
+  assert.equal(firstEnqueue.enqueued, true);
+  const dupEnqueue = dbModule.enqueueCloudQueueItem({ ...itemA, id: 'Q-TEST-B' });
+  assert.equal(dupEnqueue.enqueued, false);
+  assert.equal(dupEnqueue.item.id, 'Q-TEST-A');
+
+  const claimed = dbModule.claimNextDueCloudQueueItems('RUNNER-1', 4, 25_000);
+  assert.ok(claimed.some((c) => c.id === 'Q-TEST-A' && c.status === 'RUNNING'));
+
+  // Simulate expired lock on RUNNING item -> claimNextDueCloudQueueItems recovers it
+  dbModule.updateCloudQueueItemState({
+    ...itemA,
+    status: 'RUNNING',
+    lockedBy: 'CRASHED-RUNNER',
+    lockExpiresAtUtc: new Date(Date.now() - 10_000).toISOString(),
+  });
+  const recovered = dbModule.claimNextDueCloudQueueItems('RUNNER-2', 4, 25_000);
+  assert.ok(recovered.some((c) => c.id === 'Q-TEST-A' && c.lockedBy === 'RUNNER-2'));
+
+  dbModule.updateCloudQueueItemState({
+    ...itemA,
+    status: 'COMPLETED',
+    lockedBy: null,
+    lockExpiresAtUtc: null,
+    completedAtUtc: nowIso,
+  });
+
+  // Web Push auto-disable after 3 failures
+  const fakeKeys = makeFakeBrowserPushKeys();
+  const endpoint = 'https://fcm.googleapis.com/fcm/send/unit-test-sub-1';
+  dbModule.upsertWebPushSubscription({
+    endpoint,
+    p256dh: fakeKeys.p256dh,
+    authSecret: fakeKeys.auth,
+    platform: 'android',
+    actor: 'TESTER',
+  });
+  assert.ok(dbModule.listActiveWebPushSubscriptions(20).some((s) => s.endpoint === endpoint));
+  dbModule.recordWebPushDeliveryAttempt(endpoint, false);
+  dbModule.recordWebPushDeliveryAttempt(endpoint, false);
+  assert.ok(dbModule.listActiveWebPushSubscriptions(20).some((s) => s.endpoint === endpoint));
+  dbModule.recordWebPushDeliveryAttempt(endpoint, false);
+  assert.equal(
+    dbModule.listActiveWebPushSubscriptions(20).some((s) => s.endpoint === endpoint),
+    false,
+  );
+
+  // User settings round-trip
+  const savedSettings = dbModule.saveUserSettings({
+    id: 'default',
+    actor: 'ANDROID_OPS',
+    locale: 'en',
+    timezone: 'Asia/Ho_Chi_Minh',
+    defaultSymbol: 'ETH/USDT',
+    whaleAlertMinUsd: 500_000,
+    backgroundSyncEnabled: true,
+    lowBandwidthMode: true,
+    updatedAtUtc: nowIso,
+  });
+  assert.equal(savedSettings.locale, 'en');
+  assert.equal(savedSettings.lowBandwidthMode, true);
+  assert.equal(dbModule.getUserSettings('default').defaultSymbol, 'ETH/USDT');
+
+  // Retention pruning removes expired results and old logs
+  const oldIso = new Date(Date.now() - 20 * 86_400_000).toISOString();
+  dbModule.insertCloudResult({
+    id: 'RES-EXPIRED-1',
+    taskId: tasks[0].id,
+    queueId: null,
+    taskType: 'WHALE_ONCHAIN_POLL',
+    symbol: 'BTC/USDT',
+    verdict: 'NOMINAL',
+    confidenceScore: 80,
+    summaryText: 'Expired result fixture',
+    payloadJson: '{}',
+    expiresAtUtc: oldIso,
+    createdAtUtc: oldIso,
+  });
+  const pruned = dbModule.pruneExpiredCloudRecords(7);
+  assert.ok(pruned.deletedResults >= 1);
+});
+
+test('4. HTTP Cloud, Web Push, Health, Settings API routes + Whale Ratio Helper + vi/en Translation Parity', async () => {
+  // 1. /api/health reports cloudEngine diagnostics
+  const healthRes = await fetch(`${baseUrl}/api/health`);
+  assert.equal(healthRes.status, 200);
+  const healthJson = (await healthRes.json()) as {
+    status: string;
+    cloudEngine?: { tasksCount: number; vapidConfigured: boolean; runtimeMode: string };
+  };
+  assert.equal(healthJson.status, 'OK');
+  assert.ok(healthJson.cloudEngine && healthJson.cloudEngine.tasksCount >= 5);
+  assert.equal(healthJson.cloudEngine.vapidConfigured, true);
+
+  // 2. /api/cloud/status returns tasks, queue summary, and free-first quota
+  const statusRes = await fetch(`${baseUrl}/api/cloud/status`);
+  assert.equal(statusRes.status, 200);
+  const statusJson = (await statusRes.json()) as {
+    tasks: CloudAiTaskDefinition[];
+    quota: { aiCallsDailyLimit: number; pushDailyLimit: number };
+    vapidConfigured: boolean;
+  };
+  assert.ok(statusJson.tasks.length >= 5);
+  assert.ok(statusJson.quota.aiCallsDailyLimit >= 10);
+  assert.equal(statusJson.vapidConfigured, true);
+
+  // 3. /api/cloud/cron enforces CRON_SECRET when configured and executes cycle on match
+  process.env.CRON_SECRET = 'cloudflare-vercel-cron-secret-2026';
+  try {
+    const unauthGet = await fetch(`${baseUrl}/api/cloud/cron`);
+    assert.equal(unauthGet.status, 401);
+
+    const badPost = await fetch(`${baseUrl}/api/cloud/cron`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer wrong-cron-secret' },
+    });
+    assert.equal(badPost.status, 401);
+
+    const validCron = await fetch(`${baseUrl}/api/cloud/cron`, {
+      method: 'POST',
+      headers: {
+        'X-Cron-Secret': 'cloudflare-vercel-cron-secret-2026',
+        'X-Cloud-Runner': 'CLOUDFLARE_CRON',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ maxBatch: 1 }),
+    });
+    assert.equal(validCron.status, 200);
+    const cronBody = (await validCron.json()) as {
+      ok: boolean;
+      cycleResult: { ok: boolean; runnerId: string };
+    };
+    assert.equal(cronBody.ok, true);
+    assert.ok(cronBody.cycleResult.runnerId.startsWith('CLOUDFLARE_CRON-'));
+  } finally {
+    delete process.env.CRON_SECRET;
+  }
+
+  // 4. Web Push subscribe / vapid-key / unsubscribe validation
+  const vapidRes = await fetch(`${baseUrl}/api/notifications/push/vapid-key`);
+  assert.equal(vapidRes.status, 200);
+  const vapidJson = (await vapidRes.json()) as { ok: boolean; publicKey: string };
+  assert.equal(vapidJson.ok, true);
+  assert.ok(vapidJson.publicKey.length >= 80);
+
+  const pushKeys = makeFakeBrowserPushKeys();
+  const badSub = await fetch(`${baseUrl}/api/notifications/push/subscribe`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      endpoint: 'https://10.0.0.8/internal-webhook',
+      keys: pushKeys,
+    }),
+  });
+  assert.equal(badSub.status, 400);
+
+  const validEndpoint = 'https://fcm.googleapis.com/fcm/send/http-route-sub-test';
+  const goodSub = await fetch(`${baseUrl}/api/notifications/push/subscribe`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      platform: 'android',
+      subscription: {
+        endpoint: validEndpoint,
+        keys: pushKeys,
+      },
+    }),
+  });
+  assert.equal(goodSub.status, 200);
+  const goodSubJson = (await goodSub.json()) as { ok: boolean; activeSubscriptionsCount: number };
+  assert.equal(goodSubJson.ok, true);
+  assert.ok(goodSubJson.activeSubscriptionsCount >= 1);
+
+  const unsubRes = await fetch(`${baseUrl}/api/notifications/push/unsubscribe`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ endpoint: validEndpoint }),
+  });
+  assert.equal(unsubRes.status, 200);
+
+  // 5. /api/settings/user GET & POST
+  const setPost = await fetch(`${baseUrl}/api/settings/user`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ defaultSymbol: 'SOL/USDT', lowBandwidthMode: false }),
+  });
+  assert.equal(setPost.status, 200);
+  const setGet = await fetch(`${baseUrl}/api/settings/user`);
+  assert.equal(setGet.status, 200);
+  const setJson = (await setGet.json()) as { ok: boolean; settings: { defaultSymbol: string } };
+  assert.equal(setJson.ok, true);
+  assert.equal(setJson.settings.defaultSymbol, 'SOL/USDT');
+
+  // 6. Whale Transfer Ratio Helper & i18n Key Parity
+  assert.equal(computeWhaleBullRatioPct(0, 0), 50);
+  assert.equal(computeWhaleBullRatioPct(750_000, 250_000), 75);
+  assert.equal(computeWhaleBullRatioPct(100, 99_900), 4);
+  assert.equal(computeWhaleBullRatioPct(99_900, 100), 96);
+
+  const viKeys = Object.keys(TRANSLATIONS.vi).sort();
+  const enKeys = Object.keys(TRANSLATIONS.en).sort();
+  assert.deepEqual(enKeys, viKeys);
+});

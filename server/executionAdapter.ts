@@ -15,6 +15,9 @@ import {
 import { evaluateOrderRisk } from '../src/engine/riskEngine.ts';
 import { matchTickerForPosition } from '../src/engine/positionMetrics.ts';
 import type {
+  ExchangeEnvironment,
+  ExchangeInfo,
+  LiveExecutionArmStatus,
   MarketTicker,
   OrderRecord,
   OrderRequest,
@@ -25,12 +28,21 @@ import type {
   RiskContext,
   SmartExecutionRoutePlan,
 } from '../src/engine/types.ts';
+import {
+  sanitizeExchangeErrorText,
+  signBinanceQuery,
+  signBitgetV2,
+  signBybitV5,
+  signOkxV5,
+} from './exchangeAuth.ts';
 
 export interface ExecutionFillResult {
   ok: boolean;
   executionVenue: 'PAPER_SIMULATOR' | 'LIVE_EXCHANGE';
   isSimulated: boolean;
   orderId: string;
+  exchangeOrderId?: string;
+  rawVenueStatus?: string;
   lifecycleState: OrderLifecycleState;
   events: OrderStateEvent[];
   executedPrice: number;
@@ -58,8 +70,162 @@ export interface ExecutionReconciliationReport {
   notes: string[];
 }
 
+export const SUPPORTED_LIVE_EXCHANGES = ['binance', 'bybit', 'okx', 'bitget'] as const;
+
 export function isLiveExecutionEnabled(): boolean {
   return process.env.OMNISENT_LIVE_EXECUTION_ENABLED === 'true';
+}
+
+interface InternalLiveArmState {
+  armed: boolean;
+  exchangeId: string | null;
+  environment: ExchangeEnvironment | null;
+  armedAtMs: number;
+  expiresAtMs: number;
+  armedBy: string | null;
+}
+
+let liveArmState: InternalLiveArmState = {
+  armed: false,
+  exchangeId: null,
+  environment: null,
+  armedAtMs: 0,
+  expiresAtMs: 0,
+  armedBy: null,
+};
+
+function pruneExpiredArmState(nowMs: number = Date.now()): void {
+  if (liveArmState.armed && liveArmState.expiresAtMs > 0 && nowMs >= liveArmState.expiresAtMs) {
+    liveArmState = {
+      armed: false,
+      exchangeId: null,
+      environment: null,
+      armedAtMs: 0,
+      expiresAtMs: 0,
+      armedBy: null,
+    };
+  }
+}
+
+export function getLiveExecutionArmStatus(params: {
+  exchanges: ExchangeInfo[];
+  authEnforced: boolean;
+  nowMs?: number;
+}): LiveExecutionArmStatus {
+  const nowMs = params.nowMs ?? Date.now();
+  pruneExpiredArmState(nowMs);
+  const envEnabled = isLiveExecutionEnabled();
+
+  const supportedConfigured = params.exchanges.filter(
+    (ex) =>
+      SUPPORTED_LIVE_EXCHANGES.includes(ex.id as (typeof SUPPORTED_LIVE_EXCHANGES)[number]) &&
+      ex.hasApiKeyConfigured &&
+      (ex.verificationStatus === 'VERIFIED_LIVE' || ex.verificationStatus === 'VERIFIED_TESTNET'),
+  );
+  const zeroWithdrawalOk =
+    supportedConfigured.length > 0 &&
+    supportedConfigured.every((ex) => ex.permissions.withdrawalBlocked !== false);
+
+  const remainingSeconds =
+    liveArmState.armed && liveArmState.expiresAtMs > nowMs
+      ? Math.max(0, Math.ceil((liveArmState.expiresAtMs - nowMs) / 1000))
+      : 0;
+
+  return {
+    envEnabled,
+    armed: liveArmState.armed && remainingSeconds > 0,
+    armedEnvironment: liveArmState.armed ? liveArmState.environment : null,
+    armedExchangeId: liveArmState.armed ? liveArmState.exchangeId : null,
+    armedAtUtc: liveArmState.armed && liveArmState.armedAtMs > 0 ? new Date(liveArmState.armedAtMs).toISOString() : null,
+    expiresAtUtc:
+      liveArmState.armed && liveArmState.expiresAtMs > 0
+        ? new Date(liveArmState.expiresAtMs).toISOString()
+        : null,
+    remainingSeconds,
+    armedBy: liveArmState.armed ? liveArmState.armedBy : null,
+    supportedExchanges: [...SUPPORTED_LIVE_EXCHANGES],
+    readyChecks: {
+      envMainnetEnabled: envEnabled,
+      vaultHasVerifiedExchange: supportedConfigured.length > 0,
+      zeroWithdrawalVerified: zeroWithdrawalOk,
+      authEnforcedOrOperatorConfirmed: params.authEnforced,
+    },
+  };
+}
+
+export function armLiveExecutionGate(params: {
+  exchangeId: string;
+  exchanges: ExchangeInfo[];
+  actor: string;
+  ttlMinutes?: number;
+  nowMs?: number;
+}): { ok: true; status: LiveExecutionArmStatus } | { ok: false; error: string } {
+  const nowMs = params.nowMs ?? Date.now();
+  const exId = String(params.exchangeId || '').trim().toLowerCase();
+  if (!SUPPORTED_LIVE_EXCHANGES.includes(exId as (typeof SUPPORTED_LIVE_EXCHANGES)[number])) {
+    return {
+      ok: false,
+      error: `Sàn "${exId}" chưa hỗ trợ đặt lệnh Live REST (hỗ trợ: ${SUPPORTED_LIVE_EXCHANGES.join(', ')}).`,
+    };
+  }
+  const ex = params.exchanges.find((e) => e.id === exId);
+  if (!ex || !ex.hasApiKeyConfigured) {
+    return { ok: false, error: `Sàn ${exId.toUpperCase()} chưa nạp API Key vào Security Vault.` };
+  }
+  if (
+    ex.verificationStatus !== 'VERIFIED_LIVE' &&
+    ex.verificationStatus !== 'VERIFIED_TESTNET'
+  ) {
+    return {
+      ok: false,
+      error: `API Key ${exId.toUpperCase()} chưa vượt qua kiểm tra Verify Live thành công.`,
+    };
+  }
+  if (ex.permissions.withdrawalBlocked === false) {
+    return {
+      ok: false,
+      error: `TỪ CHỐI MỞ KHÓA: API Key ${exId.toUpperCase()} có quyền Rút tiền (Withdrawal). Chỉ chấp nhận key tắt Withdrawal.`,
+    };
+  }
+  if (!ex.permissions.spotTrade && !ex.permissions.futuresTrade) {
+    return {
+      ok: false,
+      error: `API Key ${exId.toUpperCase()} chỉ có quyền Read-Only — chưa bật quyền Trade trên sàn.`,
+    };
+  }
+  if (ex.environment === 'MAINNET' && !isLiveExecutionEnabled()) {
+    return {
+      ok: false,
+      error:
+        'OMNISENT_LIVE_EXECUTION_ENABLED=false — Mainnet Live bị khóa bởi biến môi trường. Chỉ cho phép Testnet Sandbox hoặc bật flag trên server.',
+    };
+  }
+
+  const ttlMs = Math.max(5, Math.min(120, Math.round(params.ttlMinutes ?? 30))) * 60_000;
+  liveArmState = {
+    armed: true,
+    exchangeId: ex.id,
+    environment: ex.environment,
+    armedAtMs: nowMs,
+    expiresAtMs: nowMs + ttlMs,
+    armedBy: params.actor,
+  };
+
+  return {
+    ok: true,
+    status: getLiveExecutionArmStatus({ exchanges: params.exchanges, authEnforced: true, nowMs }),
+  };
+}
+
+export function disarmLiveExecutionGate(): void {
+  liveArmState = {
+    armed: false,
+    exchangeId: null,
+    environment: null,
+    armedAtMs: 0,
+    expiresAtMs: 0,
+    armedBy: null,
+  };
 }
 
 export class PaperSimulatedExecutionAdapter {
@@ -332,16 +498,548 @@ export class PaperSimulatedExecutionAdapter {
   }
 }
 
+export interface LiveOrderCredentials {
+  exchangeId: string;
+  environment: ExchangeEnvironment;
+  apiKey: string;
+  apiSecret: string;
+  passphrase?: string;
+  withdrawalBlocked: boolean;
+}
+
+function normalizeExchangeSymbol(symbol: string, exchangeId: string, marketType: OrderRequest['marketType']): string {
+  const [baseRaw, quoteRaw] = symbol.toUpperCase().split('/');
+  const base = baseRaw || 'BTC';
+  const quote = quoteRaw || 'USDT';
+  if (exchangeId === 'okx') {
+    return marketType === 'SPOT' ? `${base}-${quote}` : `${base}-${quote}-SWAP`;
+  }
+  return `${base}${quote}`;
+}
+
 export class LiveExchangeExecutionAdapter {
-  executeOrder(): never {
-    if (!isLiveExecutionEnabled()) {
-      throw new Error(
-        'LIVE EXCHANGE EXECUTION DISABLED: OMNISENT_LIVE_EXECUTION_ENABLED=false. Chỉ cho phép khớp lệnh mô phỏng PAPER.',
-      );
+  validateGate(params: {
+    exchangeId: string;
+    environment: ExchangeEnvironment;
+    withdrawalBlocked: boolean;
+    nowMs?: number;
+  }): { allowed: boolean; reason?: string } {
+    const nowMs = params.nowMs ?? Date.now();
+    pruneExpiredArmState(nowMs);
+    if (!params.withdrawalBlocked) {
+      return {
+        allowed: false,
+        reason: 'LIVE_BLOCKED_WITHDRAWAL_PERMISSION: API Key có quyền Rút tiền bị từ chối tuyệt đối.',
+      };
     }
-    throw new Error(
-      'LIVE EXCHANGE EXECUTION BLOCKED: Real-money order transmission is intentionally locked pending institutional exchange custody sign-off.',
+    if (params.environment === 'MAINNET' && !isLiveExecutionEnabled()) {
+      return {
+        allowed: false,
+        reason: 'LIVE_BLOCKED_ENV_FLAG: OMNISENT_LIVE_EXECUTION_ENABLED=false cho Mainnet.',
+      };
+    }
+    if (!liveArmState.armed || liveArmState.expiresAtMs <= nowMs) {
+      return {
+        allowed: false,
+        reason: 'LIVE_BLOCKED_NOT_ARMED: Chưa mở khóa cổng 2 lớp (2-Step Live Arm Gate).',
+      };
+    }
+    if (liveArmState.exchangeId && liveArmState.exchangeId !== params.exchangeId.toLowerCase()) {
+      return {
+        allowed: false,
+        reason: `LIVE_BLOCKED_EXCHANGE_MISMATCH: Cổng đang arm cho ${liveArmState.exchangeId.toUpperCase()}, không phải ${params.exchangeId.toUpperCase()}.`,
+      };
+    }
+    return { allowed: true };
+  }
+
+  async executeOrder(params: {
+    orderRequest: OrderRequest;
+    riskConfig: RiskConfig;
+    riskContext: RiskContext;
+    credentials: LiveOrderCredentials;
+    actor: string;
+    smartPlan?: SmartExecutionRoutePlan;
+  }): Promise<ExecutionFillResult> {
+    const { orderRequest, riskConfig, riskContext, credentials, actor, smartPlan } = params;
+    const nowMs = orderRequest.nowMs ?? Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const orderId = `LIVE-${nowMs}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+    const events: OrderStateEvent[] = [];
+
+    const gateCheck = this.validateGate({
+      exchangeId: credentials.exchangeId,
+      environment: credentials.environment,
+      withdrawalBlocked: credentials.withdrawalBlocked,
+      nowMs,
+    });
+    if (!gateCheck.allowed) {
+      throw new Error(gateCheck.reason || 'Live Execution Gate blocked request.');
+    }
+
+    const riskCheck = evaluateOrderRisk(
+      { ...orderRequest, requireFreshTimestamp: orderRequest.requireFreshTimestamp ?? true, nowMs },
+      riskConfig,
+      riskContext,
     );
+
+    if (!riskCheck.approved || riskCheck.recommendedQuantity <= 0) {
+      events.push(
+        transitionOrderState({
+          orderId,
+          fromState: null,
+          toState: 'CREATED',
+          reason: `Khởi tạo lệnh LIVE (${credentials.exchangeId.toUpperCase()} ${credentials.environment})`,
+          actor,
+          nowIso,
+        }),
+        transitionOrderState({
+          orderId,
+          fromState: 'CREATED',
+          toState: 'RISK_REJECTED',
+          reason: riskCheck.reasons[0] || 'Risk Engine từ chối lệnh Live.',
+          actor: 'RISK_MANAGEMENT',
+          nowIso,
+        }),
+      );
+      return {
+        ok: false,
+        executionVenue: 'LIVE_EXCHANGE',
+        isSimulated: false,
+        orderId,
+        lifecycleState: 'RISK_REJECTED',
+        events,
+        executedPrice: orderRequest.entryPrice,
+        executedQty: riskCheck.recommendedQuantity,
+        feeUsd: 0,
+        slippageUsd: 0,
+        riskCheck,
+        orderRecord: {
+          id: orderId,
+          idempotencyKey: orderRequest.idempotencyKey,
+          symbol: orderRequest.symbol,
+          exchange: credentials.exchangeId,
+          marketType: orderRequest.marketType,
+          side: orderRequest.side,
+          orderType: orderRequest.orderType,
+          quantity: riskCheck.recommendedQuantity,
+          price: orderRequest.entryPrice,
+          stopLoss: orderRequest.stopLoss,
+          takeProfit: orderRequest.takeProfit,
+          leverage: orderRequest.marketType === 'SPOT' ? 1 : Math.max(1, orderRequest.leverage),
+          feesUsd: 0,
+          slippageUsd: 0,
+          status: 'REJECTED',
+          lifecycleState: 'RISK_REJECTED',
+          mode: 'LIVE',
+          strategyName: orderRequest.strategyName ?? 'Live Risk Order',
+          riskDecision: riskCheck.decision,
+          createdAtUtc: nowIso,
+        },
+        error: riskCheck.reasons[0] || 'Risk Engine rejected Live order.',
+      };
+    }
+
+    const filter = inferContractFilter(orderRequest.entryPrice, orderRequest.marketType);
+    const filterCheck = validateContractFilters({
+      price: orderRequest.entryPrice,
+      quantity: riskCheck.recommendedQuantity,
+      filter,
+    });
+    const qty = filterCheck.valid ? filterCheck.normalizedQty : riskCheck.recommendedQuantity;
+    const priceRounded = roundToTick(orderRequest.entryPrice, filter.tickSize) || orderRequest.entryPrice;
+
+    const placed = await this.submitSignedRestOrder({
+      exchangeId: credentials.exchangeId.toLowerCase(),
+      environment: credentials.environment,
+      apiKey: credentials.apiKey,
+      apiSecret: credentials.apiSecret,
+      passphrase: credentials.passphrase,
+      symbol: orderRequest.symbol,
+      marketType: orderRequest.marketType,
+      side: orderRequest.side,
+      orderType: orderRequest.orderType,
+      quantity: qty,
+      price: priceRounded,
+      clientOrderId: orderRequest.idempotencyKey.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32),
+    });
+
+    if (!placed.ok) {
+      throw new Error(placed.error || 'Sàn giao dịch từ chối lệnh Live.');
+    }
+
+    const execPrice = placed.avgFillPrice && placed.avgFillPrice > 0 ? placed.avgFillPrice : priceRounded;
+    const effectiveLeverage =
+      orderRequest.marketType === 'SPOT' ? 1 : Math.max(1, orderRequest.leverage);
+    const costs = computeUnifiedOrderCosts({
+      quantity: qty,
+      price: execPrice,
+      orderType: orderRequest.orderType,
+    });
+    const feeUsd = placed.feeUsd ?? costs.entryFeeUsd;
+
+    events.push(
+      transitionOrderState({
+        orderId,
+        fromState: null,
+        toState: 'CREATED',
+        reason: `Khởi tạo lệnh LIVE (${credentials.exchangeId.toUpperCase()} ${credentials.environment})`,
+        actor,
+        nowIso,
+      }),
+      transitionOrderState({
+        orderId,
+        fromState: 'CREATED',
+        toState: 'SUBMITTED',
+        reason: `Gửi lệnh REST đã ký HMAC lên ${credentials.exchangeId.toUpperCase()} (${credentials.environment})`,
+        actor: 'EXECUTION_AGENT',
+        metadata: { exchangeOrderId: placed.exchangeOrderId, rawVenueStatus: placed.rawStatus },
+        nowIso,
+      }),
+      transitionOrderState({
+        orderId,
+        fromState: 'SUBMITTED',
+        toState: 'FILLED',
+        reason: `Sàn ${credentials.exchangeId.toUpperCase()} xác nhận lệnh #${placed.exchangeOrderId ?? 'LIVE'} (${placed.rawStatus ?? 'SUBMITTED'})`,
+        actor: 'EXECUTION_AGENT',
+        nowIso,
+      }),
+    );
+
+    const notional = roundDecimal(qty * execPrice, 2);
+    const marginUsd = roundDecimal(notional / Math.max(1, effectiveLeverage), 2);
+    const liqEst = buildLiquidationEstimate({
+      side: orderRequest.side,
+      entryPrice: execPrice,
+      leverage: effectiveLeverage,
+      marketType: orderRequest.marketType,
+    });
+
+    const position: Position = {
+      id: `POS-${nowMs}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
+      symbol: orderRequest.symbol,
+      exchange: credentials.exchangeId,
+      marketType: orderRequest.marketType,
+      side: orderRequest.side,
+      quantity: qty,
+      entryPrice: execPrice,
+      markPrice: execPrice,
+      stopLoss: orderRequest.stopLoss,
+      initialStopLoss: orderRequest.stopLoss,
+      takeProfit: orderRequest.takeProfit,
+      leverage: effectiveLeverage,
+      marginUsd,
+      unrealizedPnlUsd: 0,
+      unrealizedPnlPct: 0,
+      liquidationPrice: liqEst.price,
+      liquidationIsEstimate: true,
+      liquidationMarginMode: liqEst.marginMode,
+      fundingPaidUsd: 0,
+      strategyName: `${orderRequest.strategyName ?? 'Live Execution'} [LIVE ${credentials.environment}]`,
+      mode: 'LIVE',
+      openedAtUtc: nowIso,
+    };
+
+    const orderRecord: OrderRecord = {
+      id: orderId,
+      idempotencyKey: orderRequest.idempotencyKey,
+      symbol: orderRequest.symbol,
+      exchange: credentials.exchangeId,
+      marketType: orderRequest.marketType,
+      side: orderRequest.side,
+      orderType: orderRequest.orderType,
+      quantity: qty,
+      price: execPrice,
+      stopLoss: orderRequest.stopLoss,
+      takeProfit: orderRequest.takeProfit,
+      leverage: effectiveLeverage,
+      feesUsd: feeUsd,
+      slippageUsd: 0,
+      status: 'FILLED',
+      lifecycleState: 'FILLED',
+      mode: 'LIVE',
+      strategyName: position.strategyName,
+      riskDecision: riskCheck.decision,
+      createdAtUtc: nowIso,
+      executionRoute: smartPlan?.routeMode ?? orderRequest.executionRoute ?? 'DIRECT',
+      executionSummary: smartPlan,
+    };
+
+    return {
+      ok: true,
+      executionVenue: 'LIVE_EXCHANGE',
+      isSimulated: false,
+      orderId,
+      exchangeOrderId: placed.exchangeOrderId,
+      rawVenueStatus: placed.rawStatus,
+      lifecycleState: 'FILLED',
+      events,
+      executedPrice: execPrice,
+      executedQty: qty,
+      feeUsd,
+      slippageUsd: 0,
+      riskCheck,
+      orderRecord,
+      position,
+      smartPlan,
+    };
+  }
+
+  private async submitSignedRestOrder(params: {
+    exchangeId: string;
+    environment: ExchangeEnvironment;
+    apiKey: string;
+    apiSecret: string;
+    passphrase?: string;
+    symbol: string;
+    marketType: OrderRequest['marketType'];
+    side: OrderRequest['side'];
+    orderType: OrderRequest['orderType'];
+    quantity: number;
+    price: number;
+    clientOrderId: string;
+  }): Promise<{
+    ok: boolean;
+    exchangeOrderId?: string;
+    rawStatus?: string;
+    avgFillPrice?: number;
+    feeUsd?: number;
+    error?: string;
+  }> {
+    const venueSym = normalizeExchangeSymbol(params.symbol, params.exchangeId, params.marketType);
+    const exSide = params.side === 'LONG' ? 'BUY' : 'SELL';
+    const exOrdType = params.orderType === 'LIMIT' ? 'LIMIT' : 'MARKET';
+
+    try {
+      if (params.exchangeId === 'binance') {
+        const isSpot = params.marketType === 'SPOT';
+        const baseHost = isSpot
+          ? params.environment === 'TESTNET'
+            ? 'https://testnet.binance.vision'
+            : 'https://api.binance.com'
+          : params.environment === 'TESTNET'
+            ? 'https://testnet.binancefuture.com'
+            : 'https://fapi.binance.com';
+        const endpointPath = isSpot ? '/api/v3/order' : '/fapi/v1/order';
+        const qsParams = new URLSearchParams({
+          symbol: venueSym,
+          side: exSide,
+          type: exOrdType,
+          quantity: String(params.quantity),
+          newClientOrderId: params.clientOrderId,
+          recvWindow: '5000',
+          timestamp: String(Date.now()),
+        });
+        if (exOrdType === 'LIMIT') {
+          qsParams.set('price', String(params.price));
+          qsParams.set('timeInForce', 'GTC');
+        }
+        const sig = signBinanceQuery(qsParams.toString(), params.apiSecret);
+        const resp = await fetch(`${baseHost}${endpointPath}?${qsParams.toString()}&signature=${sig}`, {
+          method: 'POST',
+          headers: { 'X-MBX-APIKEY': params.apiKey },
+          signal: AbortSignal.timeout(6500),
+        });
+        const data = (await resp.json().catch(() => ({}))) as {
+          orderId?: number | string;
+          status?: string;
+          avgPrice?: string;
+          price?: string;
+          msg?: string;
+        };
+        if (!resp.ok) {
+          return { ok: false, error: sanitizeExchangeErrorText(data.msg || `Binance HTTP ${resp.status}`) };
+        }
+        const avgPx = Number(data.avgPrice || data.price || 0);
+        return {
+          ok: true,
+          exchangeOrderId: data.orderId !== undefined ? String(data.orderId) : undefined,
+          rawStatus: data.status || 'SUBMITTED',
+          avgFillPrice: Number.isFinite(avgPx) && avgPx > 0 ? avgPx : undefined,
+        };
+      }
+
+      if (params.exchangeId === 'bybit') {
+        const baseHost =
+          params.environment === 'TESTNET' ? 'https://api-testnet.bybit.com' : 'https://api.bybit.com';
+        const category = params.marketType === 'SPOT' ? 'spot' : 'linear';
+        const bodyObj: Record<string, string> = {
+          category,
+          symbol: venueSym,
+          side: params.side === 'LONG' ? 'Buy' : 'Sell',
+          orderType: exOrdType === 'LIMIT' ? 'Limit' : 'Market',
+          qty: String(params.quantity),
+          orderLinkId: params.clientOrderId,
+        };
+        if (exOrdType === 'LIMIT') {
+          bodyObj.price = String(params.price);
+        }
+        const bodyStr = JSON.stringify(bodyObj);
+        const ts = String(Date.now());
+        const recv = '5000';
+        const sig = signBybitV5({
+          timestampMs: ts,
+          apiKey: params.apiKey,
+          recvWindow: recv,
+          queryOrBody: bodyStr,
+          apiSecret: params.apiSecret,
+        });
+        const resp = await fetch(`${baseHost}/v5/order/create`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-BAPI-API-KEY': params.apiKey,
+            'X-BAPI-SIGN': sig,
+            'X-BAPI-TIMESTAMP': ts,
+            'X-BAPI-RECV-WINDOW': recv,
+          },
+          body: bodyStr,
+          signal: AbortSignal.timeout(6500),
+        });
+        const data = (await resp.json().catch(() => ({}))) as {
+          retCode?: number;
+          retMsg?: string;
+          result?: { orderId?: string };
+        };
+        if (!resp.ok || (data.retCode !== undefined && data.retCode !== 0)) {
+          return {
+            ok: false,
+            error: sanitizeExchangeErrorText(data.retMsg || `Bybit V5 HTTP ${resp.status}`),
+          };
+        }
+        return {
+          ok: true,
+          exchangeOrderId: data.result?.orderId,
+          rawStatus: 'SUBMITTED',
+        };
+      }
+
+      if (params.exchangeId === 'okx') {
+        const reqPath = '/api/v5/trade/order';
+        const bodyStr = JSON.stringify({
+          instId: venueSym,
+          tdMode: params.marketType === 'SPOT' ? 'cash' : 'cross',
+          side: params.side === 'LONG' ? 'buy' : 'sell',
+          ordType: exOrdType === 'LIMIT' ? 'limit' : 'market',
+          sz: String(params.quantity),
+          ...(exOrdType === 'LIMIT' ? { px: String(params.price) } : {}),
+          clOrdId: params.clientOrderId,
+        });
+        const tsIso = new Date().toISOString();
+        const sig = signOkxV5({
+          timestampIso: tsIso,
+          method: 'POST',
+          requestPath: reqPath,
+          body: bodyStr,
+          apiSecret: params.apiSecret,
+        });
+        const resp = await fetch(`https://www.okx.com${reqPath}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'OK-ACCESS-KEY': params.apiKey,
+            'OK-ACCESS-SIGN': sig,
+            'OK-ACCESS-TIMESTAMP': tsIso,
+            'OK-ACCESS-PASSPHRASE': params.passphrase ?? '',
+            ...(params.environment === 'TESTNET' ? { 'x-simulated-trading': '1' } : {}),
+          },
+          body: bodyStr,
+          signal: AbortSignal.timeout(6500),
+        });
+        const data = (await resp.json().catch(() => ({}))) as {
+          code?: string;
+          msg?: string;
+          data?: Array<{ ordId?: string; sMsg?: string; sCode?: string }>;
+        };
+        if (!resp.ok || (data.code && data.code !== '0')) {
+          return {
+            ok: false,
+            error: sanitizeExchangeErrorText(data.data?.[0]?.sMsg || data.msg || `OKX HTTP ${resp.status}`),
+          };
+        }
+        return {
+          ok: true,
+          exchangeOrderId: data.data?.[0]?.ordId,
+          rawStatus: 'SUBMITTED',
+        };
+      }
+
+      if (params.exchangeId === 'bitget') {
+        const isSpot = params.marketType === 'SPOT';
+        const reqPath = isSpot ? '/api/v2/spot/trade/place-order' : '/api/v2/mix/order/place-order';
+        const bodyStr = JSON.stringify(
+          isSpot
+            ? {
+                symbol: venueSym,
+                side: params.side === 'LONG' ? 'buy' : 'sell',
+                orderType: exOrdType.toLowerCase(),
+                size: String(params.quantity),
+                force: 'gtc',
+                clientOid: params.clientOrderId,
+                ...(exOrdType === 'LIMIT' ? { price: String(params.price) } : {}),
+              }
+            : {
+                symbol: venueSym,
+                productType: 'USDT-FUTURES',
+                marginMode: 'crossed',
+                marginCoin: 'USDT',
+                size: String(params.quantity),
+                side: params.side === 'LONG' ? 'buy' : 'sell',
+                orderType: exOrdType.toLowerCase(),
+                force: 'gtc',
+                clientOid: params.clientOrderId,
+                ...(exOrdType === 'LIMIT' ? { price: String(params.price) } : {}),
+              },
+        );
+        const ts = String(Date.now());
+        const sig = signBitgetV2({
+          timestampMs: ts,
+          method: 'POST',
+          requestPath: reqPath,
+          queryString: '',
+          body: bodyStr,
+          apiSecret: params.apiSecret,
+        });
+        const resp = await fetch(`https://api.bitget.com${reqPath}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'ACCESS-KEY': params.apiKey,
+            'ACCESS-SIGN': sig,
+            'ACCESS-TIMESTAMP': ts,
+            'ACCESS-PASSPHRASE': params.passphrase ?? '',
+            ...(params.environment === 'TESTNET' ? { paptrading: '1' } : {}),
+          },
+          body: bodyStr,
+          signal: AbortSignal.timeout(6500),
+        });
+        const data = (await resp.json().catch(() => ({}))) as {
+          code?: string;
+          msg?: string;
+          data?: { orderId?: string };
+        };
+        if (!resp.ok || (data.code && data.code !== '00000')) {
+          return {
+            ok: false,
+            error: sanitizeExchangeErrorText(data.msg || `Bitget HTTP ${resp.status}`),
+          };
+        }
+        return {
+          ok: true,
+          exchangeOrderId: data.data?.orderId,
+          rawStatus: 'SUBMITTED',
+        };
+      }
+
+      return { ok: false, error: `Unsupported exchange adapter: ${params.exchangeId}` };
+    } catch (err) {
+      return {
+        ok: false,
+        error: sanitizeExchangeErrorText(
+          err instanceof Error ? err.message : 'Lỗi mạng khi gửi lệnh Live lên sàn.',
+        ),
+      };
+    }
   }
 }
 

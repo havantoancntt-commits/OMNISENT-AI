@@ -707,13 +707,13 @@ export const AgentControlCenter: React.FC<AgentControlCenterProps> = ({
     <div className="space-y-6">
       {/* Multi-Agent Decision Pipeline & Gemini Synthesis Panel */}
       <section className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-        <div className="rounded-xl border border-slate-800/90 bg-[#0E1522] p-4 lg:col-span-7">
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div>
+        <div className="rounded-xl border border-slate-800/80 bg-[#0E1522] p-4 sm:p-5 lg:col-span-7">
+          <div className="flex flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
+            <div className="min-w-0">
               <h2 className="font-display text-base font-semibold text-slate-100">
                 {t('agents.engineTitle')}
               </h2>
-              <p className="text-xs text-slate-400">
+              <p className="mt-0.5 text-xs text-slate-400">
                 {activeTicker
                   ? t('agents.syncedLabel', {
                       symbol: activeTicker.symbol,
@@ -723,7 +723,7 @@ export const AgentControlCenter: React.FC<AgentControlCenterProps> = ({
                   : t('agents.defaultDesc')}
               </p>
             </div>
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
               <select
                 value={activeSelectValue}
                 onChange={(e) => {
@@ -733,7 +733,7 @@ export const AgentControlCenter: React.FC<AgentControlCenterProps> = ({
                   }
                 }}
                 aria-label={t('agents.selectPairAria')}
-                className="min-h-[42px] rounded-lg border border-slate-800 bg-[#070B12] px-3 text-xs text-slate-100"
+                className="min-h-[38px] max-w-[240px] truncate rounded-lg border border-slate-800 bg-[#070B12] px-3 text-xs text-slate-100"
               >
                 {uniquePairTickers.map((tkr) => {
                   const val = serializePairSelection(tkr);
@@ -755,7 +755,7 @@ export const AgentControlCenter: React.FC<AgentControlCenterProps> = ({
                     activeTicker.exchange,
                   )
                 }
-                className="flex min-h-[42px] items-center gap-1.5 rounded-lg bg-cyan-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-cyan-500 disabled:opacity-50 whitespace-nowrap"
+                className="flex min-h-[38px] items-center gap-1.5 rounded-lg bg-cyan-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-cyan-500 disabled:opacity-50 whitespace-nowrap"
               >
                 <Play className="h-3.5 w-3.5" />
                 <span>
@@ -788,7 +788,9 @@ export const AgentControlCenter: React.FC<AgentControlCenterProps> = ({
                     {activeSignal.direction}
                   </span>
                   <span className="text-slate-600" aria-hidden="true">·</span>
-                  <span className="text-xs text-slate-400">{activeSignal.marketRegime}</span>
+                  <span className="text-xs text-slate-400">
+                    {t(`regime.${activeSignal.marketRegime}` as Parameters<typeof t>[0]) || activeSignal.marketRegime}
+                  </span>
                 </div>
                 <span className="font-mono text-xs text-slate-300">
                   {t('agents.stateRisk', {
@@ -952,24 +954,24 @@ export const AgentControlCenter: React.FC<AgentControlCenterProps> = ({
         </div>
 
         {/* Gemini 4 XHIGH, Audio Briefing TTS, Live Co-Pilot, Live Voice Desk & Vector RAG */}
-        <div className="rounded-xl border border-slate-800/90 bg-[#0E1522] p-4 lg:col-span-5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="rounded-xl border border-slate-800/80 bg-[#0E1522] p-4 sm:p-5 lg:col-span-5">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
             <div className="min-w-0">
               <h2 className="font-display text-base font-semibold text-slate-100">
                 {t('agents.geminiTitle')}
               </h2>
-              <p className="text-xs text-slate-400">
+              <p className="mt-0.5 text-xs text-slate-400">
                 {t('agents.geminiDesc')}
               </p>
             </div>
             {geminiTab === 'synthesis' && (
-              <div className="flex flex-wrap items-center gap-1.5">
+              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                 <button
                   type="button"
                   data-testid="tts-briefing-btn"
                   disabled={ttsLoading || !activeTicker}
                   onClick={handleToggleBriefingTts}
-                  className="flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-700 bg-[#0A101B] px-3 py-2 text-xs font-medium text-slate-200 hover:border-cyan-500/40 hover:text-cyan-300 disabled:opacity-50 whitespace-nowrap"
+                  className="flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-700 bg-[#0A101B] px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:border-cyan-500/40 hover:text-cyan-300 disabled:opacity-50 whitespace-nowrap"
                 >
                   {ttsPlaying ? (
                     <Square className="h-3.5 w-3.5 text-amber-300" />
@@ -990,7 +992,7 @@ export const AgentControlCenter: React.FC<AgentControlCenterProps> = ({
                   type="button"
                   disabled={geminiLoading}
                   onClick={handleGeminiSynthesize}
-                  className="flex min-h-[40px] items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-3 py-2 text-xs font-medium text-cyan-300 hover:bg-cyan-500/25 disabled:opacity-50 whitespace-nowrap"
+                  className="flex min-h-[36px] items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-1.5 text-xs font-medium text-cyan-300 hover:bg-cyan-500/25 disabled:opacity-50 whitespace-nowrap"
                 >
                   <Sparkles className="h-3.5 w-3.5" />
                   <span>{geminiLoading ? t('agents.geminiRunning') : t('agents.geminiBtn')}</span>
@@ -1025,12 +1027,12 @@ export const AgentControlCenter: React.FC<AgentControlCenterProps> = ({
           )}
 
           {/* 4-Way Intelligence Mode Switcher */}
-          <div className="mt-3 grid grid-cols-2 gap-1.5 rounded-lg border border-slate-800 bg-[#070B12] p-1">
+          <div className="mt-3 grid grid-cols-2 gap-1 rounded-lg border border-slate-800 bg-[#070B12] p-1 sm:grid-cols-4 lg:grid-cols-2 2xl:grid-cols-4">
             <button
               type="button"
               data-testid="ai-tab-synthesis"
               onClick={() => setGeminiTab('synthesis')}
-              className={`min-h-[36px] rounded-md px-2 text-[11px] font-medium transition-colors truncate ${
+              className={`min-h-[34px] rounded-md px-1.5 text-[11px] font-medium transition-colors truncate ${
                 geminiTab === 'synthesis'
                   ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
                   : 'text-slate-400 hover:text-slate-200 border border-transparent'
@@ -1042,7 +1044,7 @@ export const AgentControlCenter: React.FC<AgentControlCenterProps> = ({
               type="button"
               data-testid="ai-tab-copilot"
               onClick={() => setGeminiTab('copilot')}
-              className={`min-h-[36px] rounded-md px-2 text-[11px] font-medium transition-colors truncate ${
+              className={`min-h-[34px] rounded-md px-1.5 text-[11px] font-medium transition-colors truncate ${
                 geminiTab === 'copilot'
                   ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
                   : 'text-slate-400 hover:text-slate-200 border border-transparent'
@@ -1054,7 +1056,7 @@ export const AgentControlCenter: React.FC<AgentControlCenterProps> = ({
               type="button"
               data-testid="ai-tab-voice"
               onClick={() => setGeminiTab('voice')}
-              className={`min-h-[36px] rounded-md px-2 text-[11px] font-medium transition-colors truncate ${
+              className={`min-h-[34px] rounded-md px-1.5 text-[11px] font-medium transition-colors truncate ${
                 geminiTab === 'voice'
                   ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
                   : 'text-slate-400 hover:text-slate-200 border border-transparent'
@@ -1066,7 +1068,7 @@ export const AgentControlCenter: React.FC<AgentControlCenterProps> = ({
               type="button"
               data-testid="ai-tab-memory"
               onClick={() => setGeminiTab('memory')}
-              className={`min-h-[36px] rounded-md px-2 text-[11px] font-medium transition-colors truncate ${
+              className={`min-h-[34px] rounded-md px-1.5 text-[11px] font-medium transition-colors truncate ${
                 geminiTab === 'memory'
                   ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
                   : 'text-slate-400 hover:text-slate-200 border border-transparent'
@@ -1202,17 +1204,13 @@ export const AgentControlCenter: React.FC<AgentControlCenterProps> = ({
                       )}
               </div>
             ) : (
-              <div className="mt-4 rounded-lg border border-slate-800 bg-[#0A101B] p-4 text-xs text-slate-400">
-                {t('agents.geminiPromptBefore')}{' '}
-                <strong className="text-slate-200">{t('agents.geminiBtn')}</strong>{' '}
-                {t('agents.geminiPromptMid')}{' '}
-                <span className="font-mono text-slate-300">gemini-4-hydrogen (XHIGH) + gemini-decision-1</span>{' '}
-                {t('agents.geminiPromptAfter')}{' '}
-                <span className="font-semibold text-slate-200">
-                  {activeTicker
+              <div className="mt-4 rounded-lg border border-slate-800/80 bg-[#0A101B] p-4 text-xs leading-relaxed text-slate-400">
+                {t('agents.geminiCleanPrompt', {
+                  btn: t('agents.geminiBtn'),
+                  pair: activeTicker
                     ? `${activeTicker.symbol} (${activeTicker.exchange} · ${activeTicker.marketType})`
-                    : '--'}
-                </span>.
+                    : '--',
+                })}
               </div>
             )
           )}
@@ -1773,7 +1771,7 @@ export const AgentControlCenter: React.FC<AgentControlCenterProps> = ({
                       {ag.name}
                     </h3>
                     <p className="mt-0.5 text-[11px] text-slate-400">
-                      {ag.category} · {ag.dataSource} · v{ag.version}
+                      {t(AGENT_CATEGORY_KEYS[ag.category])} · {ag.dataSource} · v{ag.version}
                     </p>
                   </div>
                   <span

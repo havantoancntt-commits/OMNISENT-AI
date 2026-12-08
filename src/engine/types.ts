@@ -1382,6 +1382,73 @@ export interface WhaleTransferFeedSnapshot {
   updatedAtUtc: string;
 }
 
+export type CrossAssetSpilloverVerdict =
+  | 'DECOUPLED_ALPHA_LEADER'
+  | 'BTC_TAILWIND_ALIGNED'
+  | 'BTC_HEADWIND_TRAP'
+  | 'CORRELATED_NEUTRAL'
+  | 'BENCHMARK_SELF'
+  | 'INSUFFICIENT_DATA';
+
+export interface CrossAssetRelativeAlpha {
+  benchmarkSymbol: string;
+  betaToBtc: number | null;
+  correlationToBtc: number | null;
+  overlapBars: number;
+  assetReturnWindowPct: number | null;
+  btcReturnWindowPct: number | null;
+  idiosyncraticAlphaPct: number | null;
+  relativeStrengthBps: number | null;
+  btcTrendDirection: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  spilloverVerdict: CrossAssetSpilloverVerdict;
+  leverageCapMultiplier: number;
+  confidenceAdjustment: number;
+  summary: string;
+}
+
+export type InstitutionalPillarId =
+  | 'TREND_HTF'
+  | 'HURST_SQUEEZE'
+  | 'ORDERBOOK_VPIN'
+  | 'SPOT_OI_CVD'
+  | 'WHALE_FLOW'
+  | 'MACRO_BTC_ALPHA'
+  | 'VOLATILITY_CUSUM'
+  | 'CONFORMAL_BASIS';
+
+export interface InstitutionalEdgePillar {
+  id: InstitutionalPillarId;
+  weightPct: number;
+  score: number; // -100 (Strong Bearish) to +100 (Strong Bullish)
+  status: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  metricSummary: string;
+}
+
+export interface OptimalAiTradePlan {
+  side: OrderSide;
+  orderType: OrderType;
+  entryPrice: number;
+  stopLoss: number;
+  takeProfit: number;
+  riskReward: number;
+  recommendedLeverage: number;
+  executionRoute: SmartOrderRouteMode;
+  zeroStopHuntApplied: boolean;
+  rationale: string;
+}
+
+export interface InstitutionalEdgeMatrix {
+  netConvictionScore: number; // -100 to +100
+  pillarAgreementPct: number; // 0 to 100
+  recommendedSide: OrderSide | 'NEUTRAL';
+  recommendedHorizon: '15m-2H Scalp' | '1H-8H Intraday' | '4H-1D Swing';
+  executionUrgency: 'IMMEDIATE' | 'PATIENT_LIMIT' | 'DEFENSIVE_WAIT';
+  effectiveLeverageMultiplier: number;
+  pillars: InstitutionalEdgePillar[];
+  optimalTradePlan: OptimalAiTradePlan | null;
+  riskWarnings: string[];
+}
+
 export interface QuantIntelligenceSnapshot {
   hurst: HurstRegimeResult;
   microstructure: MicrostructureIntel;
@@ -1392,6 +1459,8 @@ export interface QuantIntelligenceSnapshot {
   crossExchangeRadar?: CrossExchangeBasisRadar;
   spotOiDivergence?: SpotOiFundingDivergenceSnapshot;
   whaleFlow?: WhaleCapitalFlowSnapshot;
+  crossAssetAlpha?: CrossAssetRelativeAlpha;
+  edgeMatrix?: InstitutionalEdgeMatrix;
   compositeEdgeScore: number; // 0 - 100
   computedAtUtc: string;
 }
@@ -1654,6 +1723,7 @@ export interface VerifiedTrackRecordResponse {
     sharpeProxy: number | null;
   };
   regimeEdgeBreakdown: VerifiedTrackRecordRegimeBreakdown[];
+  liveCalibration?: LiveCalibrationProfile;
   auditSeal: {
     chainValid: boolean;
     checkedEntries: number;
@@ -1689,6 +1759,8 @@ export interface SystemHealthDiagnosticsResponse {
   adminAuthEnabled: boolean;
   authEnforced: boolean;
   rateLimitBackend: string;
+  connectedDevicesCount?: number;
+  liveArmStatus?: LiveExecutionArmStatus;
   scheduler: {
     state: string;
     workerHeartbeatUtc: string | null;
@@ -1727,4 +1799,269 @@ export interface SystemHealthDiagnosticsResponse {
   };
   timestampUtc: string;
 }
+
+export type NotificationEventType =
+  | 'WHALE_ALERT'
+  | 'HIGH_EV_SIGNAL'
+  | 'ORDER_FILL'
+  | 'EMERGENCY_RISK'
+  | 'SYSTEM_TEST';
+
+export type NotificationPriority = 'ALL' | 'HIGH_ONLY' | 'CRITICAL_ONLY';
+
+export interface NotificationChannelConfig {
+  telegramEnabled: boolean;
+  discordEnabled: boolean;
+  webPushEnabled: boolean;
+  minPriority: NotificationPriority;
+  cooldownSec: number;
+  events: {
+    whaleTransfers: boolean;
+    highEvSignals: boolean;
+    orderFills: boolean;
+    riskEmergency: boolean;
+  };
+  hasTelegramToken: boolean;
+  telegramChatIdMasked: string | null;
+  hasDiscordWebhook: boolean;
+  discordWebhookMasked: string | null;
+  updatedAtUtc: string | null;
+}
+
+export interface NotificationDeliveryReceipt {
+  id: string;
+  channel: 'TELEGRAM' | 'DISCORD' | 'WEB_PUSH';
+  eventType: NotificationEventType;
+  priority: 'CRITICAL' | 'HIGH' | 'INFO';
+  title: string;
+  status: 'DELIVERED' | 'SKIPPED_THROTTLED' | 'FAILED';
+  httpStatus?: number | null;
+  error?: string | null;
+  timestampUtc: string;
+}
+
+export interface LiveExecutionArmStatus {
+  envEnabled: boolean;
+  armed: boolean;
+  armedEnvironment: ExchangeEnvironment | null;
+  armedExchangeId: string | null;
+  armedAtUtc: string | null;
+  expiresAtUtc: string | null;
+  remainingSeconds: number;
+  armedBy: string | null;
+  supportedExchanges: string[];
+  readyChecks: {
+    envMainnetEnabled: boolean;
+    vaultHasVerifiedExchange: boolean;
+    zeroWithdrawalVerified: boolean;
+    authEnforcedOrOperatorConfirmed: boolean;
+  };
+}
+
+export type TradingSessionUtc = 'ASIA' | 'EUROPE' | 'US';
+
+export interface LiveCalibrationBucket {
+  key: string;
+  label: string;
+  tradesCount: number;
+  wins: number;
+  losses: number;
+  rawWinRatePct: number;
+  bayesianWinRatePct: number;
+  avgRMultiple: number;
+  netPnlUsd: number;
+  profitFactor: number | null;
+  edgeVerdict: 'STRONG_EDGE' | 'NEUTRAL' | 'NEGATIVE_DRAG' | 'INSUFFICIENT_SAMPLE';
+}
+
+export interface LiveCalibrationProfile {
+  status: 'COLLECTING' | 'CALIBRATING' | 'CONVERGED';
+  sampleTradesCount: number;
+  overallBayesianWinRatePct: number;
+  adaptiveRiskMultiplier: number; // 0.50 .. 1.25
+  confidenceOffset: number; // -10 .. +8
+  currentSessionUtc: TradingSessionUtc;
+  currentSessionMultiplier: number;
+  blockedUtcSessions: TradingSessionUtc[];
+  sessions: LiveCalibrationBucket[];
+  directions: LiveCalibrationBucket[];
+  topSymbols: LiveCalibrationBucket[];
+  calibrationNotes: string[];
+  generatedAtUtc: string;
+}
+
+export interface MultiDeviceSyncStatus {
+  connectedDevicesCount: number;
+  stateRevision: number;
+  ledgerEpoch: string;
+  postgresConnected: boolean;
+  multiInstanceSafe: boolean;
+  serverUtc: string;
+}
+
+export type CloudTaskType =
+  | 'MARKET_SCAN_DEEP'
+  | 'WHALE_ONCHAIN_POLL'
+  | 'AI_SIGNAL_PIPELINE'
+  | 'PORTFOLIO_RECONCILE'
+  | 'RETENTION_PRUNE';
+
+export type CloudQueueStatus =
+  | 'PENDING'
+  | 'RUNNING'
+  | 'RETRY'
+  | 'COMPLETED'
+  | 'DEAD_LETTER';
+
+export interface CloudUserSettings {
+  id: string;
+  actor: string;
+  locale: 'vi' | 'en';
+  timezone: string;
+  defaultSymbol: string;
+  whaleAlertMinUsd: number;
+  backgroundSyncEnabled: boolean;
+  lowBandwidthMode: boolean;
+  updatedAtUtc: string;
+}
+
+export interface CloudAiTaskDefinition {
+  id: string;
+  taskType: CloudTaskType;
+  symbol: string;
+  exchange: string;
+  marketType: MarketType;
+  interval: string;
+  scheduleCron: string;
+  intervalSec: number;
+  enabled: boolean;
+  priority: number;
+  payloadJson?: string;
+  nextRunAtUtc: string;
+  lastRunAtUtc: string | null;
+  lastStatus: string;
+  updatedAtUtc: string;
+}
+
+export interface CloudAiTaskQueueItem {
+  id: string;
+  taskId: string;
+  taskType: CloudTaskType;
+  idempotencyKey: string;
+  status: CloudQueueStatus;
+  priority: number;
+  payloadJson: string;
+  retryCount: number;
+  maxRetries: number;
+  nextRetryAtUtc: string;
+  lockedBy: string | null;
+  lockExpiresAtUtc: string | null;
+  createdAtUtc: string;
+  startedAtUtc: string | null;
+  completedAtUtc: string | null;
+  lastError: string | null;
+}
+
+export interface CloudAiResultRecord {
+  id: string;
+  taskId: string;
+  queueId: string | null;
+  taskType: CloudTaskType;
+  symbol: string;
+  verdict: string;
+  confidenceScore: number | null;
+  summaryText: string;
+  payloadJson: string;
+  expiresAtUtc: string;
+  createdAtUtc: string;
+}
+
+export interface CloudSystemEventRecord {
+  id: string;
+  eventType: string;
+  severity: 'INFO' | 'WARNING' | 'CRITICAL';
+  source: string;
+  title: string;
+  details: string;
+  payloadJson: string;
+  dedupeKey: string | null;
+  createdAtUtc: string;
+}
+
+export interface CloudExecutionLogRecord {
+  id: string;
+  taskId: string | null;
+  queueId: string | null;
+  runnerId: string;
+  status: 'SUCCESS' | 'FAILED' | 'SKIPPED_QUOTA' | 'LOCK_CONTENDED';
+  durationMs: number;
+  apiCallsUsed: number;
+  message: string;
+  createdAtUtc: string;
+}
+
+export interface CloudUsageMetricRecord {
+  metricDate: string;
+  scope: string;
+  aiCallsCount: number;
+  exchangeProbesCount: number;
+  pushSentCount: number;
+  dbWritesCount: number;
+  estimatedUnits: number;
+  updatedAtUtc: string;
+}
+
+export interface WebPushSubscriptionRecord {
+  id: string;
+  endpoint: string;
+  endpointMasked?: string;
+  p256dh: string;
+  authSecret: string;
+  userAgent: string;
+  platform: string;
+  actor: string;
+  enabled: boolean;
+  failureCount: number;
+  lastDeliveredAtUtc: string | null;
+  createdAtUtc: string;
+  updatedAtUtc: string;
+}
+
+export interface FreeTierQuotaStatus {
+  metricDate: string;
+  aiCallsUsed: number;
+  aiCallsDailyLimit: number;
+  pushSentUsed: number;
+  pushDailyLimit: number;
+  exchangeProbesUsed: number;
+  dbWritesUsed: number;
+  quotaPressurePct: number;
+  throttleLowPriority: boolean;
+  tierNote: string;
+}
+
+export interface AlwaysOnCloudStatusResponse {
+  runtimeMode: 'SERVERLESS_READY' | 'PERSISTENT_NODE_LOOP';
+  isVercelRuntime: boolean;
+  cronSecretConfigured: boolean;
+  vapidConfigured: boolean;
+  vapidSource: 'ENV' | 'PERSISTED_LOCAL';
+  pushSubscriptionsActive: number;
+  tasks: CloudAiTaskDefinition[];
+  queueSummary: {
+    pending: number;
+    running: number;
+    retry: number;
+    completedRecent: number;
+    deadLetter: number;
+  };
+  recentResults: CloudAiResultRecord[];
+  recentEvents: CloudSystemEventRecord[];
+  recentLogs: CloudExecutionLogRecord[];
+  quota: FreeTierQuotaStatus;
+  lastCronRunUtc: string | null;
+  serverUtc: string;
+}
+
+
 

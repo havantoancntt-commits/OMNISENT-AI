@@ -63,6 +63,37 @@ export function computeCandleVwapSeries(candles: Candle[], window = 20): number[
   });
 }
 
+export function computeCandleVwapBands(
+  candles: Candle[],
+  window = 20,
+  sigmaMult = 1.5,
+): { vwap: number[]; upper: number[]; lower: number[] } {
+  if (candles.length === 0) return { vwap: [], upper: [], lower: [] };
+  const vwap = computeCandleVwapSeries(candles, window);
+  const win = Math.max(2, Math.floor(window));
+  const upper: number[] = [];
+  const lower: number[] = [];
+
+  for (let idx = 0; idx < candles.length; idx += 1) {
+    const start = Math.max(0, idx - win + 1);
+    let cumVol = 0;
+    let cumVar = 0;
+    const meanVw = vwap[idx];
+    for (let j = start; j <= idx; j += 1) {
+      const c = candles[j];
+      const typical = (c.high + c.low + c.close) / 3;
+      const vol = Math.max(c.volume || 0, 1e-9);
+      cumVar += vol * (typical - meanVw) ** 2;
+      cumVol += vol;
+    }
+    const std = cumVol > 0 ? Math.sqrt(cumVar / cumVol) : 0;
+    upper.push(meanVw + std * sigmaMult);
+    lower.push(Math.max(0, meanVw - std * sigmaMult));
+  }
+
+  return { vwap, upper, lower };
+}
+
 export function computeNicePriceTicks(
   minVal: number,
   maxVal: number,

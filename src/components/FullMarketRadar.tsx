@@ -380,114 +380,118 @@ export const FullMarketRadar: React.FC<FullMarketRadarProps> = ({
       {expanded && (
         <div className="mt-4 space-y-3">
           {/* Interactive Screener Filter Bar */}
-          <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-800/70 pb-3">
-            <select
-              value={strategyFocus}
-              onChange={(e) => setStrategyFocus(e.target.value as ScannerStrategyFocus)}
-              aria-label={t('radar.filter.focusAria')}
-              className="min-h-[34px] rounded-lg border border-slate-800 bg-[#070B12] px-2 text-[11px] text-slate-100 focus:border-cyan-500 focus:outline-none"
-            >
-              <option value="HIGH_PROFIT_ALPHA">{t('radar.focus.HIGH_PROFIT_ALPHA')}</option>
-              <option value="MOMENTUM_BREAKOUT">{t('radar.focus.MOMENTUM_BREAKOUT')}</option>
-              <option value="MEAN_REVERSION">{t('radar.focus.MEAN_REVERSION')}</option>
-              <option value="FUNDING_SQUEEZE">{t('radar.focus.FUNDING_SQUEEZE')}</option>
-              <option value="ALL">{t('radar.focus.ALL')}</option>
-            </select>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/75 pb-3">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <select
+                value={strategyFocus}
+                onChange={(e) => setStrategyFocus(e.target.value as ScannerStrategyFocus)}
+                aria-label={t('radar.filter.focusAria')}
+                className="min-h-[34px] rounded-lg border border-slate-800 bg-[#070B12] px-2.5 text-[11px] text-slate-100 focus:border-cyan-500 focus:outline-none"
+              >
+                <option value="HIGH_PROFIT_ALPHA">{t('radar.focus.HIGH_PROFIT_ALPHA')}</option>
+                <option value="MOMENTUM_BREAKOUT">{t('radar.focus.MOMENTUM_BREAKOUT')}</option>
+                <option value="MEAN_REVERSION">{t('radar.focus.MEAN_REVERSION')}</option>
+                <option value="FUNDING_SQUEEZE">{t('radar.focus.FUNDING_SQUEEZE')}</option>
+                <option value="ALL">{t('radar.focus.ALL')}</option>
+              </select>
 
-            <div className="flex items-center gap-0.5 rounded-lg bg-[#070B12] p-0.5 border border-slate-800">
-              {(['ALL', 'PERPETUAL', 'SPOT'] as const).map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  onClick={() => setMarketType(m)}
-                  className={`min-h-[28px] rounded-md px-2 text-[11px] font-medium whitespace-nowrap transition-colors ${
-                    marketType === m
-                      ? 'bg-cyan-500/20 text-cyan-300'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  {m === 'ALL' ? t('radar.filter.allMarkets') : m}
-                </button>
-              ))}
+              <div className="flex items-center gap-0.5 rounded-lg border border-slate-800 bg-[#070B12] p-0.5">
+                {(['ALL', 'PERPETUAL', 'SPOT'] as const).map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => setMarketType(m)}
+                    className={`min-h-[28px] rounded-md px-2 text-[11px] font-medium whitespace-nowrap transition-colors ${
+                      marketType === m
+                        ? 'bg-cyan-500/20 text-cyan-300'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {m === 'ALL' ? t('radar.filter.allMarkets') : m === 'PERPETUAL' ? 'PERP' : m}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-0.5 rounded-lg border border-slate-800 bg-[#070B12] p-0.5">
+                {(['ALL', 'LONG', 'SHORT'] as const).map((d) => (
+                  <button
+                    key={d}
+                    type="button"
+                    onClick={() => setDirection(d)}
+                    className={`min-h-[28px] rounded-md px-2 text-[11px] font-medium whitespace-nowrap transition-colors ${
+                      direction === d
+                        ? d === 'SHORT'
+                          ? 'bg-rose-500/20 text-rose-300'
+                          : 'bg-emerald-500/20 text-emerald-300'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {d === 'ALL' ? t('radar.filter.allSides') : d}
+                  </button>
+                ))}
+              </div>
+
+              <select
+                value={exchange}
+                onChange={(e) => setExchange(e.target.value)}
+                aria-label={t('radar.filter.exchangeAria')}
+                className="min-h-[34px] rounded-lg border border-slate-800 bg-[#070B12] px-2 text-[11px] text-slate-200 focus:border-cyan-500 focus:outline-none"
+              >
+                <option value="ALL">{t('radar.filter.allExchanges')}</option>
+                <option value="Binance">Binance</option>
+                <option value="Bybit">Bybit</option>
+                <option value="OKX">OKX</option>
+                <option value="Kraken">Kraken</option>
+                <option value="Coinbase Advanced">Coinbase Advanced</option>
+              </select>
             </div>
 
-            <div className="flex items-center gap-0.5 rounded-lg bg-[#070B12] p-0.5 border border-slate-800">
-              {(['ALL', 'LONG', 'SHORT'] as const).map((d) => (
-                <button
-                  key={d}
-                  type="button"
-                  onClick={() => setDirection(d)}
-                  className={`min-h-[28px] rounded-md px-2 text-[11px] font-medium whitespace-nowrap transition-colors ${
-                    direction === d
-                      ? d === 'SHORT'
-                        ? 'bg-rose-500/20 text-rose-300'
-                        : 'bg-emerald-500/20 text-emerald-300'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  {d === 'ALL' ? t('radar.filter.allSides') : d}
-                </button>
-              ))}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <div className="flex items-center gap-0.5 rounded-lg border border-slate-800 bg-[#070B12] p-0.5">
+                {(['CRYPTO', 'ALL'] as const).map((u) => (
+                  <button
+                    key={u}
+                    type="button"
+                    onClick={() => setAssetUniverse(u)}
+                    className={`min-h-[28px] rounded-md px-2 text-[11px] font-medium whitespace-nowrap transition-colors ${
+                      assetUniverse === u
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {u === 'CRYPTO' ? t('radar.filter.cryptoOnly') : t('radar.filter.allAssets')}
+                  </button>
+                ))}
+              </div>
+
+              <select
+                value={minVolumeUsd}
+                onChange={(e) => setMinVolumeUsd(Number(e.target.value))}
+                aria-label={t('radar.filter.minVolAria')}
+                className="min-h-[34px] rounded-lg border border-slate-800 bg-[#070B12] px-2 text-[11px] text-slate-200 focus:border-cyan-500 focus:outline-none"
+              >
+                <option value={500_000}>Vol ≥ $500K</option>
+                <option value={1_000_000}>Vol ≥ $1M</option>
+                <option value={5_000_000}>Vol ≥ $5M</option>
+                <option value={25_000_000}>Vol ≥ $25M</option>
+                <option value={100_000_000}>Vol ≥ $100M</option>
+              </select>
+
+              <button
+                type="button"
+                onClick={() => setOnlyApproved((v) => !v)}
+                aria-pressed={onlyApproved}
+                data-testid="radar-only-approved-btn"
+                className={`flex min-h-[34px] items-center gap-1 rounded-lg border px-2.5 text-[11px] font-medium whitespace-nowrap transition-colors ${
+                  onlyApproved
+                    ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'
+                    : 'border-slate-800 bg-[#070B12] text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                <span>{t('radar.filter.onlyApproved')}</span>
+              </button>
             </div>
-
-            <select
-              value={exchange}
-              onChange={(e) => setExchange(e.target.value)}
-              aria-label={t('radar.filter.exchangeAria')}
-              className="min-h-[34px] rounded-lg border border-slate-800 bg-[#070B12] px-2 text-[11px] text-slate-200 focus:border-cyan-500 focus:outline-none"
-            >
-              <option value="ALL">{t('radar.filter.allExchanges')}</option>
-              <option value="Binance">Binance</option>
-              <option value="Bybit">Bybit</option>
-              <option value="OKX">OKX</option>
-              <option value="Kraken">Kraken</option>
-              <option value="Coinbase Advanced">Coinbase Advanced</option>
-            </select>
-
-            <div className="flex items-center gap-0.5 rounded-lg bg-[#070B12] p-0.5 border border-slate-800">
-              {(['CRYPTO', 'ALL'] as const).map((u) => (
-                <button
-                  key={u}
-                  type="button"
-                  onClick={() => setAssetUniverse(u)}
-                  className={`min-h-[28px] rounded-md px-2 text-[11px] font-medium whitespace-nowrap transition-colors ${
-                    assetUniverse === u
-                      ? 'bg-emerald-500/20 text-emerald-300'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  {u === 'CRYPTO' ? t('radar.filter.cryptoOnly') : t('radar.filter.allAssets')}
-                </button>
-              ))}
-            </div>
-
-            <select
-              value={minVolumeUsd}
-              onChange={(e) => setMinVolumeUsd(Number(e.target.value))}
-              aria-label={t('radar.filter.minVolAria')}
-              className="min-h-[34px] rounded-lg border border-slate-800 bg-[#070B12] px-2 text-[11px] text-slate-200 focus:border-cyan-500 focus:outline-none"
-            >
-              <option value={500_000}>Vol ≥ $500K</option>
-              <option value={1_000_000}>Vol ≥ $1M</option>
-              <option value={5_000_000}>Vol ≥ $5M</option>
-              <option value={25_000_000}>Vol ≥ $25M</option>
-              <option value={100_000_000}>Vol ≥ $100M</option>
-            </select>
-
-            <button
-              type="button"
-              onClick={() => setOnlyApproved((v) => !v)}
-              aria-pressed={onlyApproved}
-              data-testid="radar-only-approved-btn"
-              className={`flex min-h-[34px] items-center gap-1 rounded-lg border px-2.5 text-[11px] font-medium whitespace-nowrap transition-colors ${
-                onlyApproved
-                  ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'
-                  : 'border-slate-800 bg-[#070B12] text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              <CheckCircle2 className="h-3.5 w-3.5" />
-              <span>{t('radar.filter.onlyApproved')}</span>
-            </button>
           </div>
 
           {errorMsg && (
@@ -584,19 +588,25 @@ export const FullMarketRadar: React.FC<FullMarketRadarProps> = ({
                         <td className="py-2.5 pr-3 font-sans">
                           <div className="flex items-center gap-1.5">
                             <span
-                              className={`font-mono font-semibold ${
+                              className={`font-mono text-[11px] font-semibold ${
                                 opp.deepVerified
                                   ? opp.signalState === 'APPROVED' && opp.direction !== 'NO_TRADE'
                                     ? opp.direction === 'LONG'
                                       ? 'text-emerald-400'
                                       : 'text-rose-400'
                                     : 'text-slate-300'
-                                  : 'text-cyan-300'
+                                  : opp.direction === 'NO_TRADE'
+                                    ? 'font-sans font-medium text-slate-400'
+                                    : 'text-cyan-300'
                               }`}
                             >
                               {opp.deepVerified
-                                ? `${opp.direction} · ${opp.signalState}`
-                                : `Est. ${opp.direction}`}
+                                ? opp.direction === 'NO_TRADE'
+                                  ? t('radar.estStandby')
+                                  : `${opp.direction} · ${opp.signalState}`
+                                : opp.direction === 'NO_TRADE'
+                                  ? t('radar.estStandby')
+                                  : t('radar.estDir', { dir: opp.direction })}
                             </span>
                             {(() => {
                               const tierTag = formatQualityTierTag(opp.qualityTier);
@@ -626,7 +636,7 @@ export const FullMarketRadar: React.FC<FullMarketRadarProps> = ({
                           >
                             {opp.deepVerified
                               ? `${opp.expectedValueR >= 0 ? '+' : ''}${opp.expectedValueR.toFixed(2)}R · R:R ${opp.riskReward}`
-                              : t('radar.row.waitDeep')}
+                              : '—'}
                           </div>
                           {(opp.divergenceSignal && opp.divergenceSignal !== 'NONE') ||
                           (opp.sweepSignal && opp.sweepSignal !== 'NONE') ||

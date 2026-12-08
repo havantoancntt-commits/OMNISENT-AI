@@ -6,6 +6,10 @@ import {
   type ClosedTradeOutcome,
 } from './institutionalAlphaV3.ts';
 import { computeLiquidationRadar } from './liquidationRadar.ts';
+import {
+  computeCrossAssetRelativeAlpha,
+  computeInstitutionalEdgeMatrix,
+} from './macroAlphaMoat.ts';
 import { computeQuantAlgorithmsV2Snapshot } from './quantAlgorithms.ts';
 import { computeSpotOiFundingDivergence } from './spotOiDivergence.ts';
 import { computeWhaleCapitalFlow } from './whaleCapitalFlow.ts';
@@ -14,6 +18,7 @@ import type {
   CorrelationPairEntry,
   DerivativeOiPoint,
   ExchangeTradePrint,
+  HtfAlignment,
   HurstRegimeClass,
   HurstRegimeResult,
   KellyAllocationResult,
@@ -321,6 +326,9 @@ export function computeQuantIntelligenceSnapshot(params: {
   derivCandles?: Candle[];
   derivTicker?: MarketTicker | null;
   oiHistory?: DerivativeOiPoint[];
+  btcCandles?: Candle[];
+  btcTicker?: MarketTicker | null;
+  htfAlignment?: HtfAlignment;
   closedOutcomes?: ClosedTradeOutcome[];
   winProbability: number;
   riskReward: number;
@@ -367,8 +375,25 @@ export function computeQuantIntelligenceSnapshot(params: {
     ticker: params.ticker,
   });
 
+  const safeWinProb =
+    typeof params.winProbability === 'number' && Number.isFinite(params.winProbability)
+      ? clamp(params.winProbability, 0.05, 0.95)
+      : 0.55;
+  const safeRiskReward =
+    typeof params.riskReward === 'number' &&
+    Number.isFinite(params.riskReward) &&
+    params.riskReward > 0
+      ? params.riskReward
+      : 2.0;
+  const safeEquityUsd =
+    typeof params.accountEquityUsd === 'number' &&
+    Number.isFinite(params.accountEquityUsd) &&
+    params.accountEquityUsd > 0
+      ? params.accountEquityUsd
+      : 100_000;
+
   const conformal = computeConformalCalibration({
-    rawWinProb: params.winProbability,
+    rawWinProb: safeWinProb,
     candles: params.candles,
     quantV2,
     hurst,
@@ -393,10 +418,10 @@ export function computeQuantIntelligenceSnapshot(params: {
 
   const kelly = computeKellyAllocation({
     winProbability: conformal.calibratedWinProbPct / 100,
-    riskReward: params.riskReward,
+    riskReward: safeRiskReward,
     volatility24hPct: effectiveVol24hPct,
     riskConfig: params.riskConfig,
-    accountEquityUsd: params.accountEquityUsd,
+    accountEquityUsd: safeEquityUsd,
   });
 
   if (kelly.positiveEdge) score += Math.min(12, Math.round(kelly.quarterKellyPct * 4));
@@ -428,7 +453,44 @@ export function computeQuantIntelligenceSnapshot(params: {
     spotOiDivergence,
   });
 
-  score += quantV2.edgeDeltaScore + spotOiDivergence.confidenceAdjustment + Math.round(whaleFlow.confidenceAdjustment * 0.65);
+  const resolvedBtcTicker =
+    params.btcTicker ??
+    params.allTickers?.find(
+      (tk) => tk.baseAsset === 'BTC' && tk.marketType === (params.ticker?.marketType ?? 'PERPETUAL'),
+    ) ??
+    params.allTickers?.find((tk) => tk.baseAsset === 'BTC') ??
+    null;
+
+  const crossAssetAlpha = computeCrossAssetRelativeAlpha({
+    symbol: params.ticker?.symbol ?? '',
+    candles: params.candles,
+    btcCandles: params.btcCandles,
+    ticker: params.ticker,
+    btcTicker: resolvedBtcTicker,
+    spotOiDivergence,
+  });
+
+  const edgeMatrix = computeInstitutionalEdgeMatrix({
+    ticker: params.ticker,
+    candles: params.candles,
+    htfAlignment: params.htfAlignment ?? 'NEUTRAL',
+    hurst,
+    microstructure,
+    quantV2,
+    conformal,
+    crossExchangeRadar,
+    spotOiDivergence,
+    whaleFlow,
+    crossAssetAlpha,
+    liquidationRadar,
+    riskConfig: params.riskConfig,
+  });
+
+  score +=
+    quantV2.edgeDeltaScore +
+    spotOiDivergence.confidenceAdjustment +
+    Math.round(whaleFlow.confidenceAdjustment * 0.65) +
+    Math.round(crossAssetAlpha.confidenceAdjustment * 0.6);
   if (crossExchangeRadar?.singleVenueOutlier) score -= 10;
 
   return {
@@ -441,6 +503,8 @@ export function computeQuantIntelligenceSnapshot(params: {
     crossExchangeRadar,
     spotOiDivergence,
     whaleFlow,
+    crossAssetAlpha,
+    edgeMatrix,
     compositeEdgeScore: Math.round(clamp(score, 5, 98)),
     computedAtUtc: new Date().toISOString(),
   };
