@@ -1,10 +1,19 @@
 import { clientsClaim } from 'workbox-core';
-import { cleanupOutdatedCaches, precacheAndRoute } from 'workbox-precaching';
+import { cleanupOutdatedCaches, matchPrecache, precacheAndRoute } from 'workbox-precaching';
 import { registerRoute } from 'workbox-routing';
 import { CacheFirst, NetworkFirst, NetworkOnly } from 'workbox-strategies';
 import { ExpirationPlugin } from 'workbox-expiration';
 import { CacheableResponsePlugin } from 'workbox-cacheable-response';
 import { flushOfflineOutbox, OFFLINE_SYNC_TAG } from './pwa/indexedDbStore';
+
+function sanitizeNotificationTargetUrl(rawUrl: unknown): string {
+  if (typeof rawUrl !== 'string') return '/?tab=command';
+  const trimmed = rawUrl.trim();
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//')) {
+    return '/?tab=command';
+  }
+  return trimmed.slice(0, 256);
+}
 
 interface SwPushEvent extends Event {
   data?: {
@@ -56,20 +65,33 @@ registerRoute(
   new NetworkOnly(),
 );
 
-// App shell navigation fallback (NetworkFirst with 4s timeout -> cached shell offline)
+// App shell navigation fallback (NetworkFirst -> cached navigation -> precached index.html offline)
+const appShellStrategy = new NetworkFirst({
+  cacheName: 'app-shell-navigation',
+  networkTimeoutSeconds: 4,
+  plugins: [
+    new CacheableResponsePlugin({ statuses: [200] }),
+    new ExpirationPlugin({ maxEntries: 8, maxAgeSeconds: 60 * 60 * 24 * 7 }),
+  ],
+});
+
 registerRoute(
   ({ request, url }) =>
     request.mode === 'navigate' &&
     !url.pathname.startsWith('/api/') &&
     !url.pathname.startsWith('/ws'),
-  new NetworkFirst({
-    cacheName: 'app-shell-navigation',
-    networkTimeoutSeconds: 4,
-    plugins: [
-      new CacheableResponsePlugin({ statuses: [200] }),
-      new ExpirationPlugin({ maxEntries: 8, maxAgeSeconds: 60 * 60 * 24 * 7 }),
-    ],
-  }),
+  async (context) => {
+    try {
+      const response = await appShellStrategy.handle(context);
+      if (response) return response;
+    } catch {
+      // Fall through to precached offline shell
+    }
+    const precached =
+      (await matchPrecache('/index.html')) ??
+      (await matchPrecache('index.html'));
+    return precached ?? Response.error();
+  },
 );
 
 registerRoute(
@@ -122,7 +144,7 @@ sw.addEventListener('push', (event: Event) => {
       if (parsed.title) title = parsed.title;
       if (parsed.body) body = parsed.body;
       if (parsed.tag) tag = parsed.tag;
-      if (parsed.url) url = parsed.url;
+      if (parsed.url) url = sanitizeNotificationTargetUrl(parsed.url);
       if (parsed.priority) priority = parsed.priority;
     } catch {
       const text = pushEvent.data.text();
@@ -145,7 +167,7 @@ sw.addEventListener('push', (event: Event) => {
 sw.addEventListener('notificationclick', (event: Event) => {
   const notifEvent = event as SwNotificationClickEvent;
   notifEvent.notification.close();
-  const targetUrl = notifEvent.notification.data?.url || '/?tab=command';
+  const targetUrl = sanitizeNotificationTargetUrl(notifEvent.notification.data?.url);
 
   notifEvent.waitUntil(
     (async () => {

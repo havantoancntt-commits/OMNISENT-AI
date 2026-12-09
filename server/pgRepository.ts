@@ -11,7 +11,9 @@ import type {
   CloudAiTaskDefinition,
   CloudAiTaskQueueItem,
   CloudExecutionLogRecord,
+  CloudQueueStatus,
   CloudSystemEventRecord,
+  CloudTaskType,
   CloudUsageMetricRecord,
   CloudUserSettings,
   PnlHistoryPoint,
@@ -1338,11 +1340,178 @@ export async function pushSqliteSnapshotToPostgres(
       });
       rowsSynced += 1;
     }
+
+    const userSettingsRows = sqliteDb
+      .prepare('SELECT id, actor, preferences_json, updated_at_utc FROM user_settings')
+      .all() as Array<{
+      id: string;
+      actor: string;
+      preferences_json: string;
+      updated_at_utc: string;
+    }>;
+    for (const s of userSettingsRows) {
+      const parsed = JSON.parse(s.preferences_json) as Partial<CloudUserSettings>;
+      await upsertUserSettingsInPg(q, {
+        id: s.id,
+        actor: s.actor,
+        locale: parsed.locale === 'en' ? 'en' : 'vi',
+        timezone: parsed.timezone ?? 'UTC',
+        defaultSymbol: parsed.defaultSymbol ?? 'BTC/USDT',
+        whaleAlertMinUsd: Number(parsed.whaleAlertMinUsd ?? 250_000),
+        backgroundSyncEnabled: parsed.backgroundSyncEnabled !== false,
+        lowBandwidthMode: Boolean(parsed.lowBandwidthMode),
+        updatedAtUtc: s.updated_at_utc,
+      });
+      rowsSynced += 1;
+    }
+
+    const taskRows = sqliteDb
+      .prepare('SELECT * FROM ai_tasks ORDER BY priority ASC, id ASC')
+      .all() as Array<Record<string, unknown>>;
+    for (const t of taskRows) {
+      await upsertCloudTaskInPg(q, {
+        id: String(t.id),
+        taskType: String(t.task_type) as CloudTaskType,
+        symbol: String(t.symbol),
+        exchange: String(t.exchange),
+        marketType: (String(t.market_type) as CloudAiTaskDefinition['marketType']) || 'PERPETUAL',
+        interval: String(t.interval),
+        scheduleCron: String(t.schedule_cron),
+        intervalSec: Number(t.interval_sec),
+        enabled: Number(t.enabled) === 1,
+        priority: Number(t.priority),
+        payloadJson: String(t.payload_json ?? '{}'),
+        nextRunAtUtc: String(t.next_run_at_utc),
+        lastRunAtUtc: t.last_run_at_utc ? String(t.last_run_at_utc) : null,
+        lastStatus: String(t.last_status),
+        updatedAtUtc: String(t.updated_at_utc),
+      });
+      rowsSynced += 1;
+    }
+
+    const queueRows = sqliteDb
+      .prepare('SELECT * FROM ai_task_queue ORDER BY created_at_utc DESC LIMIT 300')
+      .all() as Array<Record<string, unknown>>;
+    for (const qi of queueRows) {
+      await upsertCloudQueueItemInPg(q, {
+        id: String(qi.id),
+        taskId: String(qi.task_id),
+        taskType: String(qi.task_type) as CloudTaskType,
+        idempotencyKey: String(qi.idempotency_key),
+        status: String(qi.status) as CloudQueueStatus,
+        priority: Number(qi.priority),
+        payloadJson: String(qi.payload_json ?? '{}'),
+        retryCount: Number(qi.retry_count),
+        maxRetries: Number(qi.max_retries),
+        nextRetryAtUtc: String(qi.next_retry_at_utc),
+        lockedBy: qi.locked_by ? String(qi.locked_by) : null,
+        lockExpiresAtUtc: qi.lock_expires_at_utc ? String(qi.lock_expires_at_utc) : null,
+        createdAtUtc: String(qi.created_at_utc),
+        startedAtUtc: qi.started_at_utc ? String(qi.started_at_utc) : null,
+        completedAtUtc: qi.completed_at_utc ? String(qi.completed_at_utc) : null,
+        lastError: qi.last_error ? String(qi.last_error) : null,
+      });
+      rowsSynced += 1;
+    }
+
+    const resultRows = sqliteDb
+      .prepare('SELECT * FROM ai_results ORDER BY created_at_utc DESC LIMIT 200')
+      .all() as Array<Record<string, unknown>>;
+    for (const rr of resultRows) {
+      await insertCloudResultInPg(q, {
+        id: String(rr.id),
+        taskId: String(rr.task_id),
+        queueId: rr.queue_id ? String(rr.queue_id) : null,
+        taskType: String(rr.task_type) as CloudTaskType,
+        symbol: String(rr.symbol),
+        verdict: String(rr.verdict),
+        confidenceScore: rr.confidence_score != null ? Number(rr.confidence_score) : null,
+        summaryText: String(rr.summary_text),
+        payloadJson: String(rr.payload_json ?? '{}'),
+        expiresAtUtc: String(rr.expires_at_utc),
+        createdAtUtc: String(rr.created_at_utc),
+      });
+      rowsSynced += 1;
+    }
+
+    const sysEventRows = sqliteDb
+      .prepare('SELECT * FROM system_events ORDER BY created_at_utc DESC LIMIT 200')
+      .all() as Array<Record<string, unknown>>;
+    for (const ev of sysEventRows) {
+      await insertSystemEventInPg(q, {
+        id: String(ev.id),
+        eventType: String(ev.event_type),
+        severity: (String(ev.severity) as CloudSystemEventRecord['severity']) || 'INFO',
+        source: String(ev.source),
+        title: String(ev.title),
+        details: String(ev.details),
+        payloadJson: String(ev.payload_json ?? '{}'),
+        dedupeKey: ev.dedupe_key ? String(ev.dedupe_key) : null,
+        createdAtUtc: String(ev.created_at_utc),
+      });
+      rowsSynced += 1;
+    }
+
+    const execLogRows = sqliteDb
+      .prepare('SELECT * FROM execution_logs ORDER BY created_at_utc DESC LIMIT 200')
+      .all() as Array<Record<string, unknown>>;
+    for (const lg of execLogRows) {
+      await insertExecutionLogInPg(q, {
+        id: String(lg.id),
+        taskId: lg.task_id ? String(lg.task_id) : null,
+        queueId: lg.queue_id ? String(lg.queue_id) : null,
+        runnerId: String(lg.runner_id),
+        status: (String(lg.status) as CloudExecutionLogRecord['status']) || 'SUCCESS',
+        durationMs: Number(lg.duration_ms),
+        apiCallsUsed: Number(lg.api_calls_used),
+        message: String(lg.message),
+        createdAtUtc: String(lg.created_at_utc),
+      });
+      rowsSynced += 1;
+    }
+
+    const usageRows = sqliteDb
+      .prepare('SELECT * FROM usage_metrics ORDER BY metric_date DESC LIMIT 30')
+      .all() as Array<Record<string, unknown>>;
+    for (const u of usageRows) {
+      await upsertUsageMetricInPg(q, {
+        metricDate: String(u.metric_date),
+        scope: String(u.scope),
+        aiCallsCount: Number(u.ai_calls_count),
+        exchangeProbesCount: Number(u.exchange_probes_count),
+        pushSentCount: Number(u.push_sent_count),
+        dbWritesCount: Number(u.db_writes_count),
+        estimatedUnits: Number(u.estimated_units),
+        updatedAtUtc: String(u.updated_at_utc),
+      });
+      rowsSynced += 1;
+    }
+
+    const pushRows = sqliteDb
+      .prepare('SELECT * FROM web_push_subscriptions ORDER BY updated_at_utc DESC LIMIT 200')
+      .all() as Array<Record<string, unknown>>;
+    for (const sub of pushRows) {
+      await upsertWebPushSubscriptionInPg(q, {
+        id: String(sub.id),
+        endpoint: String(sub.endpoint),
+        p256dh: String(sub.p256dh),
+        authSecret: String(sub.auth_secret),
+        userAgent: String(sub.user_agent ?? ''),
+        platform: String(sub.platform ?? 'web'),
+        actor: String(sub.actor ?? 'OPERATOR'),
+        enabled: Number(sub.enabled) === 1,
+        failureCount: Number(sub.failure_count),
+        lastDeliveredAtUtc: sub.last_delivered_at_utc ? String(sub.last_delivered_at_utc) : null,
+        createdAtUtc: String(sub.created_at_utc),
+        updatedAtUtc: String(sub.updated_at_utc),
+      });
+      rowsSynced += 1;
+    }
   });
 
   syncStats.lastSyncUtc = new Date().toISOString();
   syncStats.lastSyncError = null;
-  return { tablesSynced: 9, rowsSynced };
+  return { tablesSynced: 17, rowsSynced };
 }
 
 export async function hydrateSqliteFromPostgres(
@@ -1392,6 +1561,14 @@ export async function hydrateSqliteFromPostgres(
       credsRes,
       sessionsRes,
       memoriesRes,
+      userSettingsRes,
+      aiTasksRes,
+      aiQueueRes,
+      aiResultsRes,
+      systemEventsRes,
+      executionLogsRes,
+      usageMetricsRes,
+      pushSubsRes,
     ] = await Promise.all([
       target.query<Record<string, unknown>>('SELECT * FROM exchange_registry'),
       target.query<Record<string, unknown>>('SELECT * FROM positions ORDER BY opened_at_utc DESC'),
@@ -1406,6 +1583,14 @@ export async function hydrateSqliteFromPostgres(
       target.query<Record<string, unknown>>('SELECT * FROM auth_credentials'),
       target.query<Record<string, unknown>>('SELECT * FROM auth_sessions WHERE expires_at_ms > $1', [Date.now()]),
       target.query<Record<string, unknown>>('SELECT * FROM regime_memories ORDER BY created_at_utc DESC LIMIT 400'),
+      target.query<Record<string, unknown>>('SELECT * FROM user_settings'),
+      target.query<Record<string, unknown>>('SELECT * FROM ai_tasks ORDER BY priority ASC, id ASC'),
+      target.query<Record<string, unknown>>('SELECT * FROM ai_task_queue ORDER BY created_at_utc DESC LIMIT 300'),
+      target.query<Record<string, unknown>>('SELECT * FROM ai_results ORDER BY created_at_utc DESC LIMIT 200'),
+      target.query<Record<string, unknown>>('SELECT * FROM system_events ORDER BY created_at_utc DESC LIMIT 200'),
+      target.query<Record<string, unknown>>('SELECT * FROM execution_logs ORDER BY created_at_utc DESC LIMIT 200'),
+      target.query<Record<string, unknown>>('SELECT * FROM usage_metrics ORDER BY metric_date DESC LIMIT 30'),
+      target.query<Record<string, unknown>>('SELECT * FROM web_push_subscriptions ORDER BY updated_at_utc DESC LIMIT 200'),
     ]);
 
     sqliteDb.exec('BEGIN IMMEDIATE;');
@@ -1698,6 +1883,192 @@ export async function hydrateSqliteFromPostgres(
             String(r.summary_text),
             typeof r.embedding_json === 'string' ? r.embedding_json : JSON.stringify(r.embedding_json),
             toIsoTimestamp(r.created_at_utc),
+          );
+        }
+      }
+
+      if (userSettingsRes.rows.length > 0) {
+        const insUs = sqliteDb.prepare(
+          'INSERT OR REPLACE INTO user_settings (id, actor, preferences_json, updated_at_utc) VALUES (?, ?, ?, ?)',
+        );
+        for (const r of userSettingsRes.rows) {
+          insUs.run(
+            String(r.id),
+            String(r.actor),
+            typeof r.preferences_json === 'string'
+              ? r.preferences_json
+              : JSON.stringify(r.preferences_json),
+            toIsoTimestamp(r.updated_at_utc),
+          );
+        }
+      }
+
+      if (aiTasksRes.rows.length > 0) {
+        const insTask = sqliteDb.prepare(`
+          INSERT OR REPLACE INTO ai_tasks (
+            id, task_type, symbol, exchange, market_type, interval, schedule_cron, interval_sec,
+            enabled, priority, payload_json, next_run_at_utc, last_run_at_utc, last_status, updated_at_utc
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        for (const r of aiTasksRes.rows) {
+          insTask.run(
+            String(r.id),
+            String(r.task_type),
+            String(r.symbol),
+            String(r.exchange),
+            String(r.market_type),
+            String(r.interval),
+            String(r.schedule_cron),
+            Number(r.interval_sec),
+            r.enabled ? 1 : 0,
+            Number(r.priority),
+            typeof r.payload_json === 'string' ? r.payload_json : JSON.stringify(r.payload_json ?? {}),
+            toIsoTimestamp(r.next_run_at_utc),
+            r.last_run_at_utc ? toIsoTimestamp(r.last_run_at_utc) : null,
+            String(r.last_status),
+            toIsoTimestamp(r.updated_at_utc),
+          );
+        }
+      }
+
+      if (aiQueueRes.rows.length > 0) {
+        const insQueue = sqliteDb.prepare(`
+          INSERT OR REPLACE INTO ai_task_queue (
+            id, task_id, task_type, idempotency_key, status, priority, payload_json,
+            retry_count, max_retries, next_retry_at_utc, locked_by, lock_expires_at_utc,
+            created_at_utc, started_at_utc, completed_at_utc, last_error
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        for (const r of aiQueueRes.rows) {
+          insQueue.run(
+            String(r.id),
+            String(r.task_id),
+            String(r.task_type),
+            String(r.idempotency_key),
+            String(r.status),
+            Number(r.priority),
+            typeof r.payload_json === 'string' ? r.payload_json : JSON.stringify(r.payload_json ?? {}),
+            Number(r.retry_count),
+            Number(r.max_retries),
+            toIsoTimestamp(r.next_retry_at_utc),
+            r.locked_by ? String(r.locked_by) : null,
+            r.lock_expires_at_utc ? toIsoTimestamp(r.lock_expires_at_utc) : null,
+            toIsoTimestamp(r.created_at_utc),
+            r.started_at_utc ? toIsoTimestamp(r.started_at_utc) : null,
+            r.completed_at_utc ? toIsoTimestamp(r.completed_at_utc) : null,
+            r.last_error ? String(r.last_error) : null,
+          );
+        }
+      }
+
+      if (aiResultsRes.rows.length > 0) {
+        const insRes = sqliteDb.prepare(`
+          INSERT OR REPLACE INTO ai_results (
+            id, task_id, queue_id, task_type, symbol, verdict, confidence_score,
+            summary_text, payload_json, expires_at_utc, created_at_utc
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        for (const r of aiResultsRes.rows) {
+          insRes.run(
+            String(r.id),
+            String(r.task_id),
+            r.queue_id ? String(r.queue_id) : null,
+            String(r.task_type),
+            String(r.symbol),
+            String(r.verdict),
+            r.confidence_score != null ? Number(r.confidence_score) : null,
+            String(r.summary_text),
+            typeof r.payload_json === 'string' ? r.payload_json : JSON.stringify(r.payload_json ?? {}),
+            toIsoTimestamp(r.expires_at_utc),
+            toIsoTimestamp(r.created_at_utc),
+          );
+        }
+      }
+
+      if (systemEventsRes.rows.length > 0) {
+        const insEv = sqliteDb.prepare(`
+          INSERT OR REPLACE INTO system_events (
+            id, event_type, severity, source, title, details, payload_json, dedupe_key, created_at_utc
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        for (const r of systemEventsRes.rows) {
+          insEv.run(
+            String(r.id),
+            String(r.event_type),
+            String(r.severity),
+            String(r.source),
+            String(r.title),
+            String(r.details),
+            typeof r.payload_json === 'string' ? r.payload_json : JSON.stringify(r.payload_json ?? {}),
+            r.dedupe_key ? String(r.dedupe_key) : null,
+            toIsoTimestamp(r.created_at_utc),
+          );
+        }
+      }
+
+      if (executionLogsRes.rows.length > 0) {
+        const insLog = sqliteDb.prepare(`
+          INSERT OR REPLACE INTO execution_logs (
+            id, task_id, queue_id, runner_id, status, duration_ms, api_calls_used, message, created_at_utc
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        for (const r of executionLogsRes.rows) {
+          insLog.run(
+            String(r.id),
+            r.task_id ? String(r.task_id) : null,
+            r.queue_id ? String(r.queue_id) : null,
+            String(r.runner_id),
+            String(r.status),
+            Number(r.duration_ms),
+            Number(r.api_calls_used),
+            String(r.message),
+            toIsoTimestamp(r.created_at_utc),
+          );
+        }
+      }
+
+      if (usageMetricsRes.rows.length > 0) {
+        const insUsage = sqliteDb.prepare(`
+          INSERT OR REPLACE INTO usage_metrics (
+            metric_date, scope, ai_calls_count, exchange_probes_count,
+            push_sent_count, db_writes_count, estimated_units, updated_at_utc
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        for (const r of usageMetricsRes.rows) {
+          insUsage.run(
+            String(r.metric_date),
+            String(r.scope),
+            Number(r.ai_calls_count),
+            Number(r.exchange_probes_count),
+            Number(r.push_sent_count),
+            Number(r.db_writes_count),
+            Number(r.estimated_units),
+            toIsoTimestamp(r.updated_at_utc),
+          );
+        }
+      }
+
+      if (pushSubsRes.rows.length > 0) {
+        const insPush = sqliteDb.prepare(`
+          INSERT OR REPLACE INTO web_push_subscriptions (
+            id, endpoint, p256dh, auth_secret, user_agent, platform, actor,
+            enabled, failure_count, last_delivered_at_utc, created_at_utc, updated_at_utc
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        for (const r of pushSubsRes.rows) {
+          insPush.run(
+            String(r.id),
+            String(r.endpoint),
+            String(r.p256dh),
+            String(r.auth_secret),
+            String(r.user_agent ?? ''),
+            String(r.platform ?? 'web'),
+            String(r.actor ?? 'OPERATOR'),
+            r.enabled ? 1 : 0,
+            Number(r.failure_count),
+            r.last_delivered_at_utc ? toIsoTimestamp(r.last_delivered_at_utc) : null,
+            toIsoTimestamp(r.created_at_utc),
+            toIsoTimestamp(r.updated_at_utc),
           );
         }
       }

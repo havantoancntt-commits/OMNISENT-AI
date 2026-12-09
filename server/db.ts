@@ -4110,11 +4110,43 @@ export function upsertWebPushSubscription(params: {
   return record;
 }
 
+function mapWebPushRow(r: Record<string, unknown>): WebPushSubscriptionRecord {
+  return {
+    id: String(r.id),
+    endpoint: String(r.endpoint),
+    p256dh: String(r.p256dh),
+    authSecret: String(r.auth_secret),
+    userAgent: String(r.user_agent ?? ''),
+    platform: String(r.platform ?? 'web'),
+    actor: String(r.actor ?? 'OPERATOR'),
+    enabled: Number(r.enabled) === 1,
+    failureCount: Number(r.failure_count),
+    lastDeliveredAtUtc: r.last_delivered_at_utc ? String(r.last_delivered_at_utc) : null,
+    createdAtUtc: String(r.created_at_utc),
+    updatedAtUtc: String(r.updated_at_utc),
+  };
+}
+
 export function deactivateWebPushSubscription(endpoint: string): boolean {
+  const nowIso = new Date().toISOString();
   const info = db
     .prepare('UPDATE web_push_subscriptions SET enabled = 0, updated_at_utc = ? WHERE endpoint = ?')
-    .run(new Date().toISOString(), endpoint);
-  return Number(info.changes ?? 0) > 0;
+    .run(nowIso, endpoint);
+  const changed = Number(info.changes ?? 0) > 0;
+  if (changed && suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    const row = db
+      .prepare('SELECT * FROM web_push_subscriptions WHERE endpoint = ?')
+      .get(endpoint) as Record<string, unknown> | undefined;
+    if (row) {
+      const mapped = mapWebPushRow(row);
+      enqueuePgSync(
+        `deactivateWebPush:${mapped.id}`,
+        (q) => upsertWebPushSubscriptionInPg(q, mapped),
+        { critical: true },
+      );
+    }
+  }
+  return changed;
 }
 
 export function recordWebPushDeliveryAttempt(endpoint: string, ok: boolean): void {
@@ -4132,26 +4164,26 @@ export function recordWebPushDeliveryAttempt(endpoint: string, ok: boolean): voi
        WHERE endpoint = ?`,
     ).run(nowIso, endpoint);
   }
+  if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    const row = db
+      .prepare('SELECT * FROM web_push_subscriptions WHERE endpoint = ?')
+      .get(endpoint) as Record<string, unknown> | undefined;
+    if (row) {
+      const mapped = mapWebPushRow(row);
+      enqueuePgSync(
+        `recordWebPushAttempt:${mapped.id}`,
+        (q) => upsertWebPushSubscriptionInPg(q, mapped),
+        { critical: false },
+      );
+    }
+  }
 }
 
 export function listActiveWebPushSubscriptions(limit = 50): WebPushSubscriptionRecord[] {
   const rows = db
     .prepare('SELECT * FROM web_push_subscriptions WHERE enabled = 1 ORDER BY updated_at_utc DESC LIMIT ?')
     .all(Math.max(1, Math.min(200, limit))) as Array<Record<string, unknown>>;
-  return rows.map((r) => ({
-    id: String(r.id),
-    endpoint: String(r.endpoint),
-    p256dh: String(r.p256dh),
-    authSecret: String(r.auth_secret),
-    userAgent: String(r.user_agent ?? ''),
-    platform: String(r.platform ?? 'web'),
-    actor: String(r.actor ?? 'OPERATOR'),
-    enabled: Number(r.enabled) === 1,
-    failureCount: Number(r.failure_count),
-    lastDeliveredAtUtc: r.last_delivered_at_utc ? String(r.last_delivered_at_utc) : null,
-    createdAtUtc: String(r.created_at_utc),
-    updatedAtUtc: String(r.updated_at_utc),
-  }));
+  return rows.map(mapWebPushRow);
 }
 
 export function pruneExpiredCloudRecords(retentionDays = 7): {

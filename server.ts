@@ -148,6 +148,7 @@ import {
   ensureColdStartHydratedOnce,
   flushPgSyncQueue,
   getPgSyncDiagnostics,
+  isPostgresReplicationEnabled,
   pushSqliteSnapshotToPostgres,
 } from './server/pgRepository.ts';
 import {
@@ -350,7 +351,12 @@ app.use('/api/exchanges/connect', exchangeRateLimiter, requireExchangeAdmin);
 app.use('/api/exchanges/:id/verify', exchangeRateLimiter, requireExchangeAdmin);
 app.use('/api/exchanges/verify-all', exchangeRateLimiter, requireExchangeAdmin);
 app.use('/api/exchanges/:id/disconnect', exchangeRateLimiter, requireExchangeAdmin);
-app.use('/api/notifications', exchangeRateLimiter, requireExchangeAdmin);
+app.use('/api/notifications/config', exchangeRateLimiter, requireExchangeAdmin);
+app.use('/api/notifications/test', exchangeRateLimiter, requireExchangeAdmin);
+app.use('/api/notifications/push/subscribe', exchangeRateLimiter, requireTrader);
+app.use('/api/notifications/push/unsubscribe', exchangeRateLimiter, requireTrader);
+app.use('/api/notifications/push/subscriptions', exchangeRateLimiter, requireTrader);
+app.use('/api/notifications/push/vapid-key', exchangeRateLimiter);
 app.use('/api/execution/live-status', requireTrader);
 app.use('/api/execution/live-arm', authRateLimiter, requireSystemAdmin);
 app.use('/api/execution/live-disarm', requireRiskOfficer);
@@ -440,6 +446,28 @@ app.use('/api', async (req, res, next) => {
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('Expires', '0');
     res.setHeader('Vary', 'Accept-Encoding, Authorization');
+  }
+
+  // On Vercel serverless, drain queued PostgreSQL writes before sending mutating JSON responses
+  if (
+    (process.env.VERCEL || process.env.VERCEL_ENV) &&
+    req.method !== 'GET' &&
+    req.method !== 'OPTIONS' &&
+    req.path !== '/ai/copilot/stream' &&
+    isPostgresReplicationEnabled()
+  ) {
+    const prevJson = res.json.bind(res);
+    res.json = ((body: unknown) => {
+      if (res.headersSent) return prevJson(body);
+      void flushPgSyncQueue(2500)
+        .catch(() => null)
+        .finally(() => {
+          if (!res.headersSent) {
+            prevJson(body);
+          }
+        });
+      return res;
+    }) as typeof res.json;
   }
 
   // Fast gzip compression for JSON payloads >= 1536 bytes on Node runtimes when client accepts gzip
@@ -4079,6 +4107,9 @@ app.post('/api/auto-trade/cron', async (req, res) => {
   }
 
   const status = await runAutonomousExecutionCycle('CRON_TRIGGER');
+  if (isPostgresReplicationEnabled()) {
+    await flushPgSyncQueue(2500).catch(() => null);
+  }
   res.json({
     ok: true,
     schedulerState: status.schedulerState,
@@ -6416,13 +6447,37 @@ app.post('/api/notifications/test', async (req, res) => {
 
 // --- Web Push (VAPID RFC 8291/8292) & Zero-VPS Always-On Cloud Engine API ---
 
-app.get('/api/notifications/push/vapid-key', (_req, res) => {
+app.get('/api/notifications/push/vapid-key', (req, res) => {
   const vapid = getOrCreateVapidKeys();
+  const auth = resolveAuthFromHeaders(req.headers, hasClaimedAuthCredential);
+  if (!auth.authenticated) {
+    res.json({
+      ok: true,
+      publicKey: vapid.publicKey,
+      source: vapid.source,
+    });
+    return;
+  }
   const activeSubs = listActiveWebPushSubscriptions(200);
   res.json({
     ok: true,
     publicKey: vapid.publicKey,
     source: vapid.source,
+    activeSubscriptionsCount: activeSubs.length,
+    subscriptions: activeSubs.map((s) => ({
+      id: s.id,
+      platform: s.platform,
+      actor: s.actor,
+      lastDeliveredAtUtc: s.lastDeliveredAtUtc,
+      updatedAtUtc: s.updatedAtUtc,
+    })),
+  });
+});
+
+app.get('/api/notifications/push/subscriptions', (_req, res) => {
+  const activeSubs = listActiveWebPushSubscriptions(200);
+  res.json({
+    ok: true,
     activeSubscriptionsCount: activeSubs.length,
     subscriptions: activeSubs.map((s) => ({
       id: s.id,
@@ -6570,6 +6625,10 @@ async function handleCloudCronRequest(req: express.Request, res: express.Respons
     autoCycleTriggered = true;
   }
 
+  if (isPostgresReplicationEnabled()) {
+    await flushPgSyncQueue(2500).catch(() => null);
+  }
+
   res.json({
     ok: true,
     cycleResult,
@@ -6591,18 +6650,43 @@ app.get('/api/settings/user', (_req, res) => {
   res.json({ ok: true, settings: getUserSettings('default') });
 });
 
-app.post('/api/settings/user', (req, res) => {
+function handleUpdateUserSettings(req: express.Request, res: express.Response): void {
   const actor = (req as AuthenticatedRequest).auth?.actor ?? 'OPERATOR';
   const prev = getUserSettings('default');
+  const raw = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+  const nextLocale = raw.locale === 'en' || raw.locale === 'vi' ? raw.locale : prev.locale;
+  const nextTimezone =
+    typeof raw.timezone === 'string' && raw.timezone.trim()
+      ? raw.timezone.trim().slice(0, 64)
+      : prev.timezone;
+  const nextSymbol =
+    typeof raw.defaultSymbol === 'string' && /^[A-Z0-9/-]{3,24}$/i.test(raw.defaultSymbol.trim())
+      ? raw.defaultSymbol.trim().toUpperCase()
+      : prev.defaultSymbol;
+  const nextWhaleMin = clampFinite(raw.whaleAlertMinUsd, 50_000, 100_000_000, prev.whaleAlertMinUsd);
+  const nextBgSync =
+    typeof raw.backgroundSyncEnabled === 'boolean'
+      ? raw.backgroundSyncEnabled
+      : prev.backgroundSyncEnabled;
+  const nextLowBw =
+    typeof raw.lowBandwidthMode === 'boolean' ? raw.lowBandwidthMode : prev.lowBandwidthMode;
+
   const next = saveUserSettings({
-    ...prev,
-    ...(req.body && typeof req.body === 'object' ? req.body : {}),
     id: 'default',
     actor,
+    locale: nextLocale,
+    timezone: nextTimezone,
+    defaultSymbol: nextSymbol,
+    whaleAlertMinUsd: nextWhaleMin,
+    backgroundSyncEnabled: nextBgSync,
+    lowBandwidthMode: nextLowBw,
     updatedAtUtc: new Date().toISOString(),
   });
   res.json({ ok: true, settings: next, stateRevision: getStateRevision() });
-});
+}
+
+app.post('/api/settings/user', handleUpdateUserSettings);
+app.put('/api/settings/user', handleUpdateUserSettings);
 
 // --- Live Execution 2-Step Passphrase Arming Gate ---
 

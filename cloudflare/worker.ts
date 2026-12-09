@@ -156,6 +156,126 @@ async function recordEdgeTelemetry(
       )
         .bind(metricDate, nowIso)
         .run();
+
+      const cloudStatus = (outcome.body?.cloudStatus ?? null) as {
+        tasks?: Array<{
+          id?: string;
+          taskType?: string;
+          symbol?: string;
+          exchange?: string;
+          scheduleCron?: string;
+          enabled?: boolean;
+          lastRunAtUtc?: string | null;
+          lastStatus?: string;
+          updatedAtUtc?: string;
+        }>;
+        recentResults?: Array<{
+          id?: string;
+          taskId?: string;
+          taskType?: string;
+          symbol?: string;
+          verdict?: string;
+          confidenceScore?: number | null;
+          summaryText?: string;
+          expiresAtUtc?: string;
+          createdAtUtc?: string;
+        }>;
+        recentEvents?: Array<{
+          id?: string;
+          eventType?: string;
+          severity?: string;
+          source?: string;
+          title?: string;
+          details?: string;
+          dedupeKey?: string | null;
+          createdAtUtc?: string;
+        }>;
+      } | null;
+
+      if (cloudStatus && Array.isArray(cloudStatus.tasks)) {
+        for (const t of cloudStatus.tasks.slice(0, 8)) {
+          if (!t.id || !t.taskType) continue;
+          await env.OMNISENT_D1.prepare(
+            `INSERT OR REPLACE INTO ai_tasks (
+               id, task_type, symbol, exchange, schedule_cron, enabled, last_run_at_utc, last_status, updated_at_utc
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+            .bind(
+              t.id,
+              t.taskType,
+              t.symbol ?? 'BTC/USDT',
+              t.exchange ?? 'Binance',
+              t.scheduleCron ?? '*/5 * * * *',
+              t.enabled ? 1 : 0,
+              t.lastRunAtUtc ?? null,
+              t.lastStatus ?? 'IDLE',
+              t.updatedAtUtc ?? nowIso,
+            )
+            .run();
+        }
+      }
+
+      if (cloudStatus && Array.isArray(cloudStatus.recentResults)) {
+        for (const r of cloudStatus.recentResults.slice(0, 5)) {
+          if (!r.id || !r.taskId || !r.taskType) continue;
+          await env.OMNISENT_D1.prepare(
+            `INSERT OR IGNORE INTO ai_results (
+               id, task_id, task_type, symbol, verdict, confidence_score, summary_text, expires_at_utc, created_at_utc
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+            .bind(
+              r.id,
+              r.taskId,
+              r.taskType,
+              r.symbol ?? 'BTC/USDT',
+              r.verdict ?? 'NOMINAL',
+              r.confidenceScore ?? null,
+              (r.summaryText ?? '').slice(0, 400),
+              r.expiresAtUtc ?? nowIso,
+              r.createdAtUtc ?? nowIso,
+            )
+            .run();
+        }
+      }
+
+      if (cloudStatus && Array.isArray(cloudStatus.recentEvents)) {
+        for (const ev of cloudStatus.recentEvents.slice(0, 5)) {
+          if (!ev.id || !ev.eventType) continue;
+          await env.OMNISENT_D1.prepare(
+            `INSERT OR IGNORE INTO system_events (
+               id, event_type, severity, source, title, details, dedupe_key, created_at_utc
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+            .bind(
+              ev.id,
+              ev.eventType,
+              ev.severity ?? 'INFO',
+              ev.source ?? 'CLOUDFLARE_CRON',
+              (ev.title ?? '').slice(0, 200),
+              (ev.details ?? '').slice(0, 400),
+              ev.dedupeKey ?? null,
+              ev.createdAtUtc ?? nowIso,
+            )
+            .run();
+        }
+      }
+
+      if (!outcome.ok) {
+        const failEvId = `CF-EV-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+        await env.OMNISENT_D1.prepare(
+          `INSERT OR IGNORE INTO system_events (
+             id, event_type, severity, source, title, details, dedupe_key, created_at_utc
+           ) VALUES (?, 'CLOUD_CRON_DISPATCH_FAILED', 'CRITICAL', 'CLOUDFLARE_CRON', ?, ?, ?, ?)`,
+        )
+          .bind(
+            failEvId,
+            `Cloudflare Cron dispatch failed (HTTP ${outcome.httpStatus})`,
+            msg.slice(0, 220),
+            `CF-FAIL-${metricDate}-${outcome.httpStatus}`,
+            nowIso,
+          )
+          .run();
+      }
     } catch {
       // Non-fatal D1 failure
     }

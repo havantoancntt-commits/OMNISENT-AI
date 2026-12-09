@@ -149,7 +149,7 @@ export const NextExecutionCountdown: React.FC<NextExecutionCountdownProps> = ({
       data-testid="smart-run-next-exec-timer"
       aria-label={`${t('smartRun.nextExecTitle')}: ${statusLabel}`}
       title={`${t('smartRun.nextExecTitle')}: ${statusLabel}`}
-      className={`flex min-h-[38px] shrink-0 items-center gap-1 rounded-lg border px-1.5 sm:gap-1.5 sm:px-2.5 transition-colors hover:border-cyan-400/60 ${containerCls}`}
+      className={`flex min-h-[36px] sm:min-h-[38px] shrink-0 items-center gap-1 rounded-lg border px-1.5 sm:gap-1.5 sm:px-2.5 transition-colors hover:border-cyan-400/60 ${containerCls}`}
     >
       <svg
         width="16"
@@ -185,7 +185,7 @@ export const NextExecutionCountdown: React.FC<NextExecutionCountdownProps> = ({
       </span>
       <span
         data-testid="smart-run-next-exec-value"
-        className="font-mono text-[10px] font-semibold tabular-nums sm:text-[11px] whitespace-nowrap"
+        className="font-mono text-[9px] font-semibold tabular-nums min-[390px]:text-[10px] sm:text-[11px] whitespace-nowrap"
       >
         {statusLabel}
       </span>
@@ -364,7 +364,7 @@ export const SmartRunControl: React.FC<SmartRunControlProps> = ({
           onClick={() => onExecuteRun()}
           aria-label={t('smartRun.ariaExecute')}
           data-testid="smart-run-execute-btn"
-          className="flex min-h-[38px] items-center gap-1 bg-gradient-to-r from-cyan-500 to-emerald-500 px-2 py-1.5 text-xs font-bold tracking-wide text-slate-950 transition-opacity hover:opacity-95 disabled:opacity-50 sm:gap-1.5 sm:px-3 whitespace-nowrap"
+          className="flex min-h-[36px] sm:min-h-[38px] items-center gap-1 bg-gradient-to-r from-cyan-500 to-emerald-500 px-2 py-1.5 text-[11px] sm:text-xs font-bold tracking-wide text-slate-950 transition-opacity hover:opacity-95 disabled:opacity-50 sm:gap-1.5 sm:px-3 whitespace-nowrap"
         >
           {running ? (
             <>
@@ -395,7 +395,7 @@ export const SmartRunControl: React.FC<SmartRunControlProps> = ({
           aria-expanded={open}
           aria-label={t('smartRun.ariaConfig')}
           data-testid="smart-run-dropdown-btn"
-          className="flex min-h-[38px] items-center gap-1 border-l border-slate-800 bg-[#0E182B] px-1.5 text-cyan-300 transition-colors hover:bg-slate-800 sm:gap-1.5 sm:px-2.5 whitespace-nowrap"
+          className="flex min-h-[36px] sm:min-h-[38px] items-center gap-1 border-l border-slate-800 bg-[#0E182B] px-1.5 text-cyan-300 transition-colors hover:bg-slate-800 sm:gap-1.5 sm:px-2.5 whitespace-nowrap"
         >
           {autoExecutionStatus && (
             <span
@@ -412,7 +412,7 @@ export const SmartRunControl: React.FC<SmartRunControlProps> = ({
                       : 'bg-slate-500'
                 }`}
               />
-              <span className={isAutoArmed ? 'text-emerald-300' : 'text-slate-400'}>
+              <span className={`hidden min-[390px]:inline ${isAutoArmed ? 'text-emerald-300' : 'text-slate-400'}`}>
                 {isAutoArmed ? t('smartRun.autoActiveBadge') : t('smartRun.autoStandbyBadge')}
               </span>
               {pendingProposals.length > 0 && (

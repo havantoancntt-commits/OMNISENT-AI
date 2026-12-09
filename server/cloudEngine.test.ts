@@ -489,3 +489,177 @@ test('4. HTTP Cloud, Web Push, Health, Settings API routes + Whale Ratio Helper 
   const enKeys = Object.keys(TRANSLATIONS.en).sort();
   assert.deepEqual(enKeys, viKeys);
 });
+
+test('5. Regression Guards: v4 PG snapshot sync (17 tables) + Notification RBAC split + /vapid-key privacy + PUT settings & CORS', async () => {
+  const { pushSqliteSnapshotToPostgres, hydrateSqliteFromPostgres } = await import('../server/pgRepository.ts');
+
+  // Ensure v4 tables have representative rows before snapshot sync
+  dbModule.insertSystemEvent({
+    id: 'EV-SYNC-TEST-1',
+    eventType: 'CLOUD_TEST_EVENT',
+    severity: 'INFO',
+    source: 'REGRESSION_TEST',
+    title: 'Sync Snapshot Event',
+    details: 'Verify v4 table sync',
+    payloadJson: '{}',
+    dedupeKey: 'EV-SYNC-DEDUPE-1',
+    createdAtUtc: new Date().toISOString(),
+  });
+  dbModule.incrementUsageMetric({ aiCalls: 1, exchangeProbes: 2, pushSent: 1, dbWrites: 3 });
+
+  const capturedSql: string[] = [];
+  const mockQueryable = {
+    async query<T>(sql: string): Promise<{ rows: T[]; rowCount?: number | null }> {
+      capturedSql.push(sql);
+      if (sql.includes('SELECT COUNT(*)::int AS c FROM auth_credentials')) {
+        return { rows: [{ c: 1 } as unknown as T], rowCount: 1 };
+      }
+      if (sql.includes('FROM app_state')) {
+        return {
+          rows: [{ key: 'ledger_epoch', value: '"epoch-1"', updated_at: new Date().toISOString() } as unknown as T],
+          rowCount: 1,
+        };
+      }
+      if (sql.includes('FROM user_settings')) {
+        return {
+          rows: [
+            {
+              id: 'default',
+              actor: 'PG_HYDRATE_ACTOR',
+              preferences_json: JSON.stringify({
+                id: 'default',
+                actor: 'PG_HYDRATE_ACTOR',
+                locale: 'en',
+                timezone: 'UTC',
+                defaultSymbol: 'BTC/USDT',
+                whaleAlertMinUsd: 750000,
+                backgroundSyncEnabled: true,
+                lowBandwidthMode: true,
+                updatedAtUtc: new Date().toISOString(),
+              }),
+              updated_at_utc: new Date().toISOString(),
+            } as unknown as T,
+          ],
+          rowCount: 1,
+        };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+  };
+
+  const syncResult = await pushSqliteSnapshotToPostgres(dbModule.db, mockQueryable);
+  assert.equal(syncResult.tablesSynced, 17);
+  assert.ok(syncResult.rowsSynced >= 8);
+  assert.ok(capturedSql.some((s) => s.includes('INSERT INTO user_settings')));
+  assert.ok(capturedSql.some((s) => s.includes('INSERT INTO ai_tasks')));
+  assert.ok(capturedSql.some((s) => s.includes('INSERT INTO system_events')));
+  assert.ok(capturedSql.some((s) => s.includes('INSERT INTO usage_metrics')));
+  assert.ok(capturedSql.some((s) => s.includes('INSERT INTO web_push_subscriptions')));
+
+  const hydRes = await hydrateSqliteFromPostgres(dbModule.db, {
+    pool: mockQueryable,
+    skipMigrations: true,
+  });
+  assert.equal(hydRes.hydrated, true);
+  assert.equal(dbModule.getUserSettings('default').whaleAlertMinUsd, 750000);
+
+  // Notification RBAC boundary + /vapid-key unauth redaction
+  process.env.OMNISENT_ADMIN_TOKEN = 'admin-reg-token-2026';
+  process.env.OMNISENT_TRADER_TOKEN = 'trader-reg-token-2026';
+  process.env.OMNISENT_EXCHANGE_TOKEN = 'exchange-reg-token-2026';
+  try {
+    const pubVapid = await fetch(`${baseUrl}/api/notifications/push/vapid-key`);
+    assert.equal(pubVapid.status, 200);
+    const pubJson = (await pubVapid.json()) as Record<string, unknown>;
+    assert.equal(pubJson.ok, true);
+    assert.ok(typeof pubJson.publicKey === 'string');
+    assert.equal(pubJson.subscriptions, undefined);
+    assert.equal(pubJson.activeSubscriptionsCount, undefined);
+
+    const traderNotifCfg = await fetch(`${baseUrl}/api/notifications/config`, {
+      headers: { Authorization: 'Bearer trader-reg-token-2026' },
+    });
+    assert.equal(traderNotifCfg.status, 403);
+
+    const traderNotifTest = await fetch(`${baseUrl}/api/notifications/test`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer trader-reg-token-2026' },
+    });
+    assert.equal(traderNotifTest.status, 403);
+
+    const keys = makeFakeBrowserPushKeys();
+    const traderPushSub = await fetch(`${baseUrl}/api/notifications/push/subscribe`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer trader-reg-token-2026',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        platform: 'android',
+        subscription: {
+          endpoint: 'https://fcm.googleapis.com/fcm/send/trader-rbac-ok',
+          keys,
+        },
+      }),
+    });
+    assert.equal(traderPushSub.status, 200);
+
+    const traderListSubs = await fetch(`${baseUrl}/api/notifications/push/subscriptions`, {
+      headers: { Authorization: 'Bearer trader-reg-token-2026' },
+    });
+    assert.equal(traderListSubs.status, 200);
+    const listJson = (await traderListSubs.json()) as {
+      ok: boolean;
+      subscriptions: Array<{ id: string }>;
+    };
+    assert.equal(listJson.ok, true);
+    assert.ok(listJson.subscriptions.length >= 1);
+
+    const unsub = await fetch(`${baseUrl}/api/notifications/push/unsubscribe`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer trader-reg-token-2026',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ endpoint: 'https://fcm.googleapis.com/fcm/send/trader-rbac-ok' }),
+    });
+    assert.equal(unsub.status, 200);
+
+    // CORS preflight allows PUT and custom headers; PUT /api/settings/user validates fields
+    const preflight = await fetch(`${baseUrl}/api/settings/user`, {
+      method: 'OPTIONS',
+      headers: { Origin: 'http://localhost:3000' },
+    });
+    assert.equal(preflight.status, 204);
+    assert.ok((preflight.headers.get('access-control-allow-methods') || '').includes('PUT'));
+    assert.ok((preflight.headers.get('access-control-allow-headers') || '').includes('X-Cron-Secret'));
+
+    const putSettings = await fetch(`${baseUrl}/api/settings/user`, {
+      method: 'PUT',
+      headers: {
+        Authorization: 'Bearer trader-reg-token-2026',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        locale: 'vi',
+        defaultSymbol: 'ETH/USDT',
+        whaleAlertMinUsd: 1_200_000,
+        lowBandwidthMode: false,
+      }),
+    });
+    assert.equal(putSettings.status, 200);
+    const putJson = (await putSettings.json()) as {
+      ok: boolean;
+      settings: { locale: string; defaultSymbol: string; whaleAlertMinUsd: number };
+    };
+    assert.equal(putJson.ok, true);
+    assert.equal(putJson.settings.locale, 'vi');
+    assert.equal(putJson.settings.defaultSymbol, 'ETH/USDT');
+    assert.equal(putJson.settings.whaleAlertMinUsd, 1_200_000);
+  } finally {
+    delete process.env.OMNISENT_ADMIN_TOKEN;
+    delete process.env.OMNISENT_TRADER_TOKEN;
+    delete process.env.OMNISENT_EXCHANGE_TOKEN;
+  }
+});
+

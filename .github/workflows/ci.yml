@@ -36,9 +36,22 @@ jobs:
           grep -q "VAULT_ENCRYPTION_KEY" .env.example
           grep -q "OMNISENT_ADMIN_TOKEN" .env.example
           grep -q "OMNISENT_LIVE_EXECUTION_ENABLED" .env.example
+          grep -q "CRON_SECRET" .env.example
+          grep -q "VAPID_PUBLIC_KEY" .env.example
 
-      - name: Run deterministic unit, audit & security test suites
-        run: npx tsx --test src/engine/engine.test.ts server/audit.test.ts server/security.test.ts
+      - name: Production dependency vulnerability audit
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Run deterministic unit, cloud, audit & security test suites
+        run: npx tsx --test src/engine/engine.test.ts server/cloudEngine.test.ts server/audit.test.ts server/security.test.ts
 
       - name: Build production client and PWA service worker
         run: npm run build
+
+      - name: Verify built PWA artifacts and offline index.html precache
+        run: |
+          test -f dist/index.html
+          test -f dist/sw.js
+          test -f dist/manifest.webmanifest
+          grep -q "index.html" dist/sw.js
+

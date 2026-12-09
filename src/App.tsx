@@ -2244,12 +2244,12 @@ export default function App() {
     <div className="min-h-screen bg-[#070B12] text-slate-100">
       {/* Top Bar Contract: [Brand] — [5 single-line nav links] — [1 Primary CTA] */}
       <header className="sticky top-0 z-30 border-b border-slate-800/75 bg-[#070B12]/90 backdrop-blur-md pt-safe">
-        <div className="mx-auto flex h-12 max-w-[1440px] items-center justify-between gap-2 px-3 sm:h-14 sm:gap-4 sm:px-6 lg:gap-8">
+        <div className="mx-auto flex h-12 max-w-[1440px] items-center justify-between gap-1.5 px-2.5 sm:h-14 sm:gap-4 sm:px-6 lg:gap-8">
           {/* Zone 1: Single text element wordmark */}
           <button
             type="button"
             onClick={() => setActiveTab('command')}
-            className="font-display text-sm font-bold tracking-tight text-slate-50 whitespace-nowrap shrink-0 sm:text-lg"
+            className="font-display text-[13px] font-bold tracking-tight text-slate-50 whitespace-nowrap shrink-0 sm:text-lg"
           >
             OMNISENT AI
           </button>
@@ -2310,13 +2310,13 @@ export default function App() {
                   ? t('app.emergency.ariaStopped')
                   : t('app.emergencyStop')
               }
-              className={`flex min-h-[38px] items-center gap-1 sm:gap-1.5 rounded-lg px-2 sm:px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+              className={`flex min-h-[36px] sm:min-h-[38px] items-center gap-1 sm:gap-1.5 rounded-lg px-2 sm:px-3 py-1.5 text-[11px] sm:text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
                 tradingMode === 'EMERGENCY_STOP'
                   ? 'bg-rose-600 text-white'
                   : 'border border-rose-500/40 bg-rose-500/15 text-rose-300 hover:bg-rose-500/25'
               }`}
             >
-              <OctagonAlert className="h-3.5 w-3.5" />
+              <OctagonAlert className="h-3.5 w-3.5 shrink-0" />
               <span className="hidden sm:inline">
                 {tradingMode === 'EMERGENCY_STOP'
                   ? t('app.emergency.stoppedLabel')
