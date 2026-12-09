@@ -26,7 +26,11 @@ import {
   upsertCloudTask,
   getCloudQueueSummary,
 } from './db.ts';
-import { acquireDistributedLock, releaseDistributedLock } from './dbAdapter.ts';
+import {
+  acquireDistributedLock,
+  inspectCloudInfraReadiness,
+  releaseDistributedLock,
+} from './dbAdapter.ts';
 import { marketFeed } from './marketFeed.ts';
 import { whaleTransferCollector } from './whaleTransferCollector.ts';
 import { dispatchNotificationEvent, notifyHighEvSignalAsync, notifyWhaleAlertsAsync } from './notificationHub.ts';
@@ -651,13 +655,23 @@ export function getAlwaysOnCloudStatus(): AlwaysOnCloudStatusResponse {
   const recentEvents = listSystemEvents(15);
   const recentLogs = listExecutionLogs(15);
 
+  const infra = inspectCloudInfraReadiness();
+  const runtimeMode: AlwaysOnCloudStatusResponse['runtimeMode'] = isVercelRuntime
+    ? infra.zeroVpsReadiness === 'READY'
+      ? 'SERVERLESS_READY'
+      : 'SERVERLESS_BLOCKED'
+    : 'PERSISTENT_NODE_LOOP';
+
   return {
-    runtimeMode: isVercelRuntime ? 'SERVERLESS_READY' : 'PERSISTENT_NODE_LOOP',
+    runtimeMode,
     isVercelRuntime,
     cronSecretConfigured: Boolean(process.env.CRON_SECRET?.trim()),
     vapidConfigured: Boolean(vapid.publicKey),
     vapidSource: vapid.source,
     pushSubscriptionsActive: activeSubs.length,
+    zeroVpsReadiness: infra.zeroVpsReadiness,
+    cloudBindings: infra.cloudBindings,
+    zeroVpsBlockers: infra.zeroVpsBlockers,
     tasks,
     queueSummary,
     recentResults,

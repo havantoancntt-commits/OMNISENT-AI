@@ -41,6 +41,12 @@ import {
   getOutboxCount,
   OFFLINE_SYNC_TAG,
 } from './indexedDbStore';
+import { getAuthToken } from '../lib/apiClient';
+
+function getDynamicOutboxAuthHeaders(): Record<string, string> | undefined {
+  const token = getAuthToken();
+  return token ? { Authorization: `Bearer ${token}` } : undefined;
+}
 
 export interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -505,7 +511,7 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const handleOnline = () => {
       setIsOnline(true);
-      void flushOfflineOutbox()
+      void flushOfflineOutbox(undefined, getDynamicOutboxAuthHeaders)
         .then(async (res) => {
           setOutboxCount(res.remaining);
           if (res.synced > 0) {
@@ -730,7 +736,7 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
     try {
       const flushPromise = navigator.onLine
-        ? flushOfflineOutbox().then((res) => {
+        ? flushOfflineOutbox(undefined, getDynamicOutboxAuthHeaders).then((res) => {
             setOutboxCount(res.remaining);
             return res;
           })

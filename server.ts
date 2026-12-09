@@ -329,6 +329,14 @@ app.use(securityHeadersMiddleware());
 app.use('/api', apiCorsMiddleware());
 app.use(express.json({ limit: '512kb' }));
 
+// Hydrate SQLite from PostgreSQL on serverless cold start BEFORE RBAC auth checks run
+app.use('/api', async (req, _res, next) => {
+  if (getPostgresPool() && req.path !== '/health' && !req.path.startsWith('/admin/db/')) {
+    await ensureColdStartHydratedOnce(db, 2000);
+  }
+  next();
+});
+
 const rateLimitBackend = resolveRateLimitStore();
 const aiRateLimiter = createRateLimiter({ maxRequests: 24, windowMs: 60_000, namespace: 'ai', store: rateLimitBackend.store });
 const exchangeRateLimiter = createRateLimiter({ maxRequests: 30, windowMs: 60_000, namespace: 'exchange', store: rateLimitBackend.store });
@@ -496,10 +504,6 @@ app.use('/api', async (req, res, next) => {
         return originalJson(body);
       }
     }) as typeof res.json;
-  }
-
-  if (getPostgresPool() && req.path !== '/health' && !req.path.startsWith('/admin/db/')) {
-    await ensureColdStartHydratedOnce(db, 2000);
   }
 
   const skipFeedWait =
@@ -1068,6 +1072,9 @@ app.get('/api/health', async (req, res) => {
       const st = getAlwaysOnCloudStatus();
       return {
         runtimeMode: st.runtimeMode,
+        zeroVpsReadiness: st.zeroVpsReadiness,
+        cloudBindings: st.cloudBindings,
+        zeroVpsBlockers: st.zeroVpsBlockers,
         tasksCount: st.tasks.length,
         queuePending: st.queueSummary.pending + st.queueSummary.retry,
         deadLetter: st.queueSummary.deadLetter,
@@ -6447,8 +6454,11 @@ app.post('/api/notifications/test', async (req, res) => {
 
 // --- Web Push (VAPID RFC 8291/8292) & Zero-VPS Always-On Cloud Engine API ---
 
-app.get('/api/notifications/push/vapid-key', (req, res) => {
+app.get('/api/notifications/push/vapid-key', async (req, res) => {
   const vapid = getOrCreateVapidKeys();
+  if (isPostgresReplicationEnabled() && getPgSyncDiagnostics().pendingJobs > 0) {
+    await flushPgSyncQueue(1500).catch(() => null);
+  }
   const auth = resolveAuthFromHeaders(req.headers, hasClaimedAuthCredential);
   if (!auth.authenticated) {
     res.json({
@@ -6489,7 +6499,7 @@ app.get('/api/notifications/push/subscriptions', (_req, res) => {
   });
 });
 
-app.post('/api/notifications/push/subscribe', (req, res) => {
+app.post('/api/notifications/push/subscribe', async (req, res) => {
   const actor = (req as AuthenticatedRequest).auth?.actor ?? 'OPERATOR';
   const check = validateWebPushSubscriptionInput(req.body?.subscription ?? req.body);
   if (!check.valid || !check.endpoint || !check.p256dh || !check.authSecret) {
@@ -6518,6 +6528,9 @@ app.post('/api/notifications/push/subscribe', (req, res) => {
     action: 'WEB_PUSH_SUBSCRIBED',
     details: `Đăng ký thiết bị Web Push (${record.id} · ${record.platform}).`,
   });
+  if (isPostgresReplicationEnabled()) {
+    await flushPgSyncQueue(2000).catch(() => null);
+  }
   res.json({
     ok: true,
     subscriptionId: record.id,
@@ -6526,13 +6539,16 @@ app.post('/api/notifications/push/subscribe', (req, res) => {
   });
 });
 
-app.post('/api/notifications/push/unsubscribe', (req, res) => {
+app.post('/api/notifications/push/unsubscribe', async (req, res) => {
   const endpoint = typeof req.body?.endpoint === 'string' ? req.body.endpoint.trim() : '';
   if (!endpoint) {
     res.status(400).json({ ok: false, error: 'Missing subscription endpoint.' });
     return;
   }
   const removed = deactivateWebPushSubscription(endpoint);
+  if (removed && isPostgresReplicationEnabled()) {
+    await flushPgSyncQueue(2000).catch(() => null);
+  }
   const activeCount = listActiveWebPushSubscriptions(200).length;
   res.json({ ok: true, removed, activeSubscriptionsCount: activeCount });
 });
@@ -6805,12 +6821,35 @@ app.get('/api/sync/workspace-export', (_req, res) => {
 app.post('/api/sync/workspace-import', (req, res) => {
   const actor = (req as AuthenticatedRequest).auth?.actor ?? 'SYSTEM_ADMIN';
   const body = req.body as Partial<{
+    schemaVersion: number;
+    exportedAtUtc: string;
+    ledgerEpoch: string;
+    stateRevision: number;
+    tradingMode: TradingMode;
     riskConfig: Partial<RiskConfig>;
     autoExecutionConfig: Partial<AutoExecutionConfig>;
+    notificationPreferences: unknown;
+    integrityHash: string;
   }>;
   if (!body || (typeof body.riskConfig !== 'object' && typeof body.autoExecutionConfig !== 'object')) {
     res.status(400).json({ ok: false, error: 'Snapshot đồng bộ workspace không hợp lệ.' });
     return;
+  }
+
+  if (typeof body.integrityHash === 'string' && body.integrityHash.trim().length > 0) {
+    const { integrityHash: providedHash, ...unsignedPayload } = body;
+    const expectedHash = crypto
+      .createHash('sha256')
+      .update(JSON.stringify(unsignedPayload), 'utf8')
+      .digest('hex');
+    if (providedHash.trim().toLowerCase() !== expectedHash) {
+      res.status(400).json({
+        ok: false,
+        code: 'INTEGRITY_MISMATCH',
+        error: 'Chữ ký SHA-256 của Workspace Snapshot không khớp — từ chối khôi phục.',
+      });
+      return;
+    }
   }
 
   if (body.riskConfig && typeof body.riskConfig === 'object') {

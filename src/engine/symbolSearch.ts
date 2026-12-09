@@ -123,7 +123,7 @@ export function formatCompactUsd(usd: number): string {
 export function parseMarketSearchQuery(rawQuery: string): ParsedSearchQuery {
   const trimmed = rawQuery.trim();
   const upper = trimmed.toUpperCase();
-  const tokens = upper.split(/[\s,/_\-]+/).filter(Boolean);
+  const tokens = upper.split(/[\s,/_-]+/).filter(Boolean);
 
   let marketTypeHint: MarketType | null = null;
   let exchangeHint: string | null = null;

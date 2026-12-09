@@ -109,6 +109,29 @@ export async function loadTelemetrySnapshotIdb<T = unknown>(id = 'latest_telemet
   }
 }
 
+const SENSITIVE_OUTBOX_HEADER_NAMES = new Set([
+  'authorization',
+  'x-admin-token',
+  'cookie',
+  'set-cookie',
+  'x-api-key',
+]);
+
+export function sanitizeOutboxHeaders(
+  headers?: Record<string, string>,
+): Record<string, string> {
+  const out: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (!headers) return out;
+  for (const [k, v] of Object.entries(headers)) {
+    if (!k) continue;
+    if (SENSITIVE_OUTBOX_HEADER_NAMES.has(k.trim().toLowerCase())) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
 export async function enqueueOfflineMutation(params: {
   url: string;
   method?: 'POST' | 'PUT' | 'DELETE';
@@ -123,10 +146,7 @@ export async function enqueueOfflineMutation(params: {
     id: idempotencyKey,
     url: params.url,
     method: params.method ?? 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(params.headers ?? {}),
-    },
+    headers: sanitizeOutboxHeaders(params.headers),
     bodyJson: typeof params.body === 'string' ? params.body : JSON.stringify(params.body ?? {}),
     idempotencyKey,
     retryCount: 0,
@@ -218,8 +238,11 @@ export async function updateOfflineMutationRetry(item: OfflineOutboxItem): Promi
   }
 }
 
+export const MAX_OUTBOX_RETRIES = 8;
+
 export async function flushOfflineOutbox(
   fetcher: typeof fetch = (...args) => fetch(...args),
+  getDynamicHeaders?: () => Record<string, string> | undefined,
 ): Promise<{
   attempted: number;
   synced: number;
@@ -233,15 +256,27 @@ export async function flushOfflineOutbox(
   let synced = 0;
   for (const item of queue) {
     try {
+      const dynamicHeaders = getDynamicHeaders?.() ?? {};
+      const replayHeaders: Record<string, string> = {
+        ...sanitizeOutboxHeaders(item.headers),
+        ...dynamicHeaders,
+        'X-Idempotency-Key': item.idempotencyKey,
+      };
       const resp = await fetcher(item.url, {
         method: item.method,
-        headers: item.headers,
+        headers: replayHeaders,
         body: item.bodyJson,
       });
-      // Treat 2xx and deterministic 4xx client rejections (400/404/409/422) as terminal so queue never loops infinitely
-      if (resp.ok || (resp.status >= 400 && resp.status < 500 && resp.status !== 429 && resp.status !== 408)) {
+      const isDeterministicClientReject =
+        resp.status >= 400 &&
+        resp.status < 500 &&
+        resp.status !== 401 &&
+        resp.status !== 403 &&
+        resp.status !== 408 &&
+        resp.status !== 429;
+      if (resp.ok || isDeterministicClientReject || item.retryCount + 1 >= MAX_OUTBOX_RETRIES) {
         await markOfflineMutationCompleted(item.id);
-        synced += 1;
+        if (resp.ok) synced += 1;
       } else {
         await updateOfflineMutationRetry({
           ...item,
@@ -250,11 +285,15 @@ export async function flushOfflineOutbox(
         });
       }
     } catch (err) {
-      await updateOfflineMutationRetry({
-        ...item,
-        retryCount: item.retryCount + 1,
-        lastError: err instanceof Error ? err.message.slice(0, 120) : 'Network offline',
-      });
+      if (item.retryCount + 1 >= MAX_OUTBOX_RETRIES) {
+        await markOfflineMutationCompleted(item.id);
+      } else {
+        await updateOfflineMutationRetry({
+          ...item,
+          retryCount: item.retryCount + 1,
+          lastError: err instanceof Error ? err.message.slice(0, 120) : 'Network offline',
+        });
+      }
     }
   }
 

@@ -259,6 +259,14 @@ export async function withPostgresTransaction<T>(fn: (client: PoolClient) => Pro
   }
 }
 
+export function listPostgresMigrationFiles(migDir = path.resolve(process.cwd(), 'server/migrations/postgres')): string[] {
+  if (!fs.existsSync(migDir)) return [];
+  return fs
+    .readdirSync(migDir)
+    .filter((f) => /^\d+_.*\.sql$/i.test(f) && !/_rollback\.sql$/i.test(f))
+    .sort();
+}
+
 export async function applyPostgresMigrations(): Promise<{
   appliedVersions: number[];
   currentVersion: number;
@@ -268,12 +276,7 @@ export async function applyPostgresMigrations(): Promise<{
     throw new Error('Cannot apply PostgreSQL migrations: DATABASE_URL is not configured.');
   }
   const migDir = path.resolve(process.cwd(), 'server/migrations/postgres');
-  const files = fs.existsSync(migDir)
-    ? fs
-        .readdirSync(migDir)
-        .filter((f) => /^\d+_.*\.sql$/i.test(f))
-        .sort()
-    : [];
+  const files = listPostgresMigrationFiles(migDir);
 
   const appliedVersions: number[] = [];
   let currentVersion = 0;
@@ -303,6 +306,7 @@ export async function applyPostgresMigrations(): Promise<{
         'INSERT INTO schema_migrations (version, name) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING',
         [version, file.replace(/\.sql$/i, '')],
       );
+      appliedSet.add(version);
       appliedVersions.push(version);
       if (version > currentVersion) currentVersion = version;
     }
@@ -476,3 +480,86 @@ export function resolveStorageBackendStatus(): StorageBackendStatus {
     notes: `Local persistent SQLite WAL active (${redisMode}). Provision DATABASE_URL + UPSTASH_REDIS_REST_URL for multi-instance distributed mode.`,
   };
 }
+
+export interface CloudInfraReadinessReport {
+  zeroVpsReadiness: 'READY' | 'BLOCKED' | 'LOCAL_DEV_ONLY';
+  isServerlessRuntime: boolean;
+  cloudBindings: {
+    postgres: 'CONFIGURED' | 'BLOCKED';
+    redis: 'CONFIGURED' | 'BLOCKED';
+    cronSecret: 'CONFIGURED' | 'BLOCKED';
+    vapidEnvKeys: 'CONFIGURED' | 'BLOCKED';
+    cloudflareWrangler: 'CONFIGURED' | 'BLOCKED';
+  };
+  zeroVpsBlockers: string[];
+}
+
+export function inspectCloudInfraReadiness(
+  rootDir = process.cwd(),
+): CloudInfraReadinessReport {
+  const isServerlessRuntime = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
+  const pgConfigured = isPostgresConfigured();
+  const { redisConfigured } = resolveRedisMode();
+  const cronSecretConfigured = Boolean(process.env.CRON_SECRET?.trim());
+  const vapidEnvConfigured = Boolean(
+    process.env.VAPID_PUBLIC_KEY?.trim() && process.env.VAPID_PRIVATE_KEY?.trim(),
+  );
+
+  let wranglerOk = false;
+  const blockers: string[] = [];
+  if (!pgConfigured) {
+    blockers.push('DATABASE_URL/POSTGRES_URL not provisioned (BLOCKED for multi-instance serverless persistence)');
+  }
+  if (!redisConfigured) {
+    blockers.push('UPSTASH_REDIS_REST_URL/TOKEN not provisioned (BLOCKED for distributed lock & rate-limit)');
+  }
+  if (!cronSecretConfigured) {
+    blockers.push('CRON_SECRET not set (BLOCKED for authenticated external Cloudflare/Vercel Cron triggers)');
+  }
+  if (!vapidEnvConfigured) {
+    blockers.push('VAPID_PUBLIC_KEY/VAPID_PRIVATE_KEY env keys not set (falling back to DB/local keys)');
+  }
+
+  const wranglerPath = path.resolve(rootDir, 'cloudflare/wrangler.toml');
+  if (fs.existsSync(wranglerPath)) {
+    const raw = fs.readFileSync(wranglerPath, 'utf8');
+    const hasPlaceholderOrigin = /your-omnisent-app\.vercel\.app/i.test(raw);
+    const hasPlaceholderD1 = /REPLACE_WITH_D1_DATABASE_ID/i.test(raw);
+    const hasPlaceholderKv = /REPLACE_WITH_KV_NAMESPACE_ID/i.test(raw);
+    if (hasPlaceholderOrigin) {
+      blockers.push('cloudflare/wrangler.toml contains placeholder APP_ORIGIN');
+    }
+    if (hasPlaceholderD1) {
+      blockers.push('cloudflare/wrangler.toml contains REPLACE_WITH_D1_DATABASE_ID');
+    }
+    if (hasPlaceholderKv) {
+      blockers.push('cloudflare/wrangler.toml contains REPLACE_WITH_KV_NAMESPACE_ID');
+    }
+    wranglerOk = !hasPlaceholderOrigin && !hasPlaceholderD1 && !hasPlaceholderKv;
+  } else {
+    blockers.push('cloudflare/wrangler.toml is missing');
+  }
+
+  const allCloudBindingsConfigured =
+    pgConfigured && redisConfigured && cronSecretConfigured && vapidEnvConfigured && wranglerOk;
+
+  const zeroVpsReadiness: CloudInfraReadinessReport['zeroVpsReadiness'] = allCloudBindingsConfigured
+    ? 'READY'
+    : isServerlessRuntime
+      ? 'BLOCKED'
+      : 'LOCAL_DEV_ONLY';
+
+  return {
+    zeroVpsReadiness,
+    isServerlessRuntime,
+    cloudBindings: {
+      postgres: pgConfigured ? 'CONFIGURED' : 'BLOCKED',
+      redis: redisConfigured ? 'CONFIGURED' : 'BLOCKED',
+      cronSecret: cronSecretConfigured ? 'CONFIGURED' : 'BLOCKED',
+      vapidEnvKeys: vapidEnvConfigured ? 'CONFIGURED' : 'BLOCKED',
+      cloudflareWrangler: wranglerOk ? 'CONFIGURED' : 'BLOCKED',
+    },
+    zeroVpsBlockers: blockers,
+  };
+}
+

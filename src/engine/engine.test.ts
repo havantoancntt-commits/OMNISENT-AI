@@ -9581,6 +9581,91 @@ test('Live Calibration Engine computes Bayesian shrinkage win rates, bounded ris
   assert.ok(duringUs.adaptiveRiskMultiplier >= 1.0 && duringUs.adaptiveRiskMultiplier <= 1.25);
 });
 
+test('IndexedDB Offline Outbox strips sensitive auth headers and forwards X-Idempotency-Key + dynamic Bearer token on replay', async () => {
+  const {
+    enqueueOfflineMutation,
+    flushOfflineOutbox,
+    listPendingOfflineMutations,
+    sanitizeOutboxHeaders,
+  } = await import('../pwa/indexedDbStore.ts');
+
+  const sanitized = sanitizeOutboxHeaders({
+    Authorization: 'Bearer secret-token',
+    'x-admin-token': 'admin-secret',
+    Cookie: 'sid=123',
+    'x-api-key': 'k-1',
+    'X-Custom-Header': 'keep-me',
+  });
+  assert.equal(sanitized['Content-Type'], 'application/json');
+  assert.equal(sanitized['X-Custom-Header'], 'keep-me');
+  assert.equal(sanitized.Authorization, undefined);
+  assert.equal(sanitized['x-admin-token'], undefined);
+  assert.equal(sanitized.Cookie, undefined);
+  assert.equal(sanitized['x-api-key'], undefined);
+
+  const memStore = new Map<string, string>();
+  const g = globalThis as unknown as {
+    window?: {
+      localStorage: {
+        getItem: (k: string) => string | null;
+        setItem: (k: string, v: string) => void;
+      };
+    };
+  };
+  const prevWindow = g.window;
+  g.window = {
+    localStorage: {
+      getItem: (k) => memStore.get(k) ?? null,
+      setItem: (k, v) => {
+        memStore.set(k, v);
+      },
+    },
+  };
+
+  try {
+    const queued = await enqueueOfflineMutation({
+      url: '/api/settings',
+      method: 'PUT',
+      headers: {
+        Authorization: 'Bearer leaked-token-must-be-stripped',
+        'X-Custom-Client': 'pwa-1',
+      },
+      body: { locale: 'en' },
+      idempotencyKey: 'IDB-TEST-SYNC-1',
+    });
+
+    assert.equal(queued.headers.Authorization, undefined);
+    const persisted = await listPendingOfflineMutations();
+    assert.equal(persisted.length, 1);
+    assert.equal(persisted[0].headers.Authorization, undefined);
+    assert.equal(persisted[0].headers['X-Custom-Client'], 'pwa-1');
+
+    // Simulate unauthenticated SW replay returning 401 -> item must remain queued
+    const swFlush = await flushOfflineOutbox(async () => new Response('Unauthorized', { status: 401 }));
+    assert.equal(swFlush.synced, 0);
+    assert.equal(swFlush.remaining, 1);
+
+    // Simulate foreground replay with dynamic in-memory auth header -> succeeds with X-Idempotency-Key
+    let observedHeaders: Record<string, string> = {};
+    const fgFlush = await flushOfflineOutbox(
+      async (_url, init) => {
+        observedHeaders = (init?.headers ?? {}) as Record<string, string>;
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+      () => ({ Authorization: 'Bearer live-session-jwt' }),
+    );
+    assert.equal(fgFlush.synced, 1);
+    assert.equal(fgFlush.remaining, 0);
+    assert.equal(observedHeaders['X-Idempotency-Key'], 'IDB-TEST-SYNC-1');
+    assert.equal(observedHeaders.Authorization, 'Bearer live-session-jwt');
+    assert.equal(observedHeaders['X-Custom-Client'], 'pwa-1');
+  } finally {
+    if (prevWindow === undefined) delete g.window;
+    else g.window = prevWindow;
+  }
+});
+
+
 
 
 

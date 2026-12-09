@@ -2041,12 +2041,21 @@ export interface FreeTierQuotaStatus {
 }
 
 export interface AlwaysOnCloudStatusResponse {
-  runtimeMode: 'SERVERLESS_READY' | 'PERSISTENT_NODE_LOOP';
+  runtimeMode: 'SERVERLESS_READY' | 'SERVERLESS_BLOCKED' | 'PERSISTENT_NODE_LOOP';
   isVercelRuntime: boolean;
   cronSecretConfigured: boolean;
   vapidConfigured: boolean;
   vapidSource: 'ENV' | 'PERSISTED_LOCAL';
   pushSubscriptionsActive: number;
+  zeroVpsReadiness?: 'READY' | 'BLOCKED' | 'LOCAL_DEV_ONLY';
+  cloudBindings?: {
+    postgres: 'CONFIGURED' | 'BLOCKED';
+    redis: 'CONFIGURED' | 'BLOCKED';
+    cronSecret: 'CONFIGURED' | 'BLOCKED';
+    vapidEnvKeys: 'CONFIGURED' | 'BLOCKED';
+    cloudflareWrangler: 'CONFIGURED' | 'BLOCKED';
+  };
+  zeroVpsBlockers?: string[];
   tasks: CloudAiTaskDefinition[];
   queueSummary: {
     pending: number;

@@ -119,7 +119,7 @@ export function getOrCreateVapidKeys(): VapidKeyBundle {
   }
 
   const generated = generateVapidKeyPair();
-  setAppStateJson(VAPID_KEYS_STORAGE_KEY, generated);
+  setAppStateJson(VAPID_KEYS_STORAGE_KEY, generated, true);
   return {
     publicKey: generated.publicKey,
     privateKeyPem: generated.privateKeyPem,

@@ -663,3 +663,176 @@ test('5. Regression Guards: v4 PG snapshot sync (17 tables) + Notification RBAC 
   }
 });
 
+test('10. PostgreSQL migration list excludes *_rollback.sql files and preserves forward order', async () => {
+  const { listPostgresMigrationFiles } = await import('../server/dbAdapter.ts');
+  const files = listPostgresMigrationFiles();
+  assert.deepEqual(files, [
+    '001_initial.sql',
+    '002_sessions_and_audit_immutability.sql',
+    '003_audit_hash_chain_and_sync.sql',
+    '004_always_on_cloud_engine.sql',
+  ]);
+  for (const f of files) {
+    assert.ok(!f.includes('rollback'), `Migration list must exclude rollback script ${f}`);
+  }
+  const rollbackFiles = ['001_rollback.sql', '002_rollback.sql', '003_rollback.sql', '004_rollback.sql'];
+  for (const rb of rollbackFiles) {
+    assert.ok(
+      fs.existsSync(path.resolve(process.cwd(), 'server/migrations/postgres', rb)),
+      `Expected rollback script ${rb} to exist`,
+    );
+  }
+});
+
+test('11. Placeholder detector and Zero-VPS readiness truthfully surface unconfigured blockers', async () => {
+  const { inspectCloudInfraReadiness } = await import('../server/dbAdapter.ts');
+  const { scanProductionPlaceholders } = await import('../scripts/verify-prod-config.mjs');
+
+  const configScan = scanProductionPlaceholders(process.cwd());
+  assert.equal(configScan.ok, false);
+  const blockerIds = configScan.blockers.map((b) => b.id);
+  assert.ok(blockerIds.includes('CF_PLACEHOLDER_APP_ORIGIN'));
+  assert.ok(blockerIds.includes('CF_PLACEHOLDER_D1_ID'));
+  assert.ok(blockerIds.includes('CF_PLACEHOLDER_KV_ID'));
+
+  const prevVercel = process.env.VERCEL;
+  const prevDbUrl = process.env.DATABASE_URL;
+  const prevRedisUrl = process.env.UPSTASH_REDIS_REST_URL;
+  const prevCronSecret = process.env.CRON_SECRET;
+  try {
+    process.env.VERCEL = '1';
+    delete process.env.DATABASE_URL;
+    delete process.env.UPSTASH_REDIS_REST_URL;
+    delete process.env.CRON_SECRET;
+
+    const readiness = inspectCloudInfraReadiness();
+    assert.equal(readiness.zeroVpsReadiness, 'BLOCKED');
+    assert.equal(readiness.cloudBindings.postgres, 'BLOCKED');
+    assert.equal(readiness.cloudBindings.redis, 'BLOCKED');
+    assert.equal(readiness.cloudBindings.cronSecret, 'BLOCKED');
+    assert.equal(readiness.cloudBindings.cloudflareWrangler, 'BLOCKED');
+    assert.ok(readiness.zeroVpsBlockers.length >= 4);
+
+    const statusRes = await fetch(`${baseUrl}/api/cloud/status`);
+    assert.equal(statusRes.status, 200);
+    const statusJson = (await statusRes.json()) as {
+      runtimeMode: string;
+      zeroVpsReadiness: string;
+      zeroVpsBlockers: string[];
+    };
+    assert.equal(statusJson.runtimeMode, 'SERVERLESS_BLOCKED');
+    assert.equal(statusJson.zeroVpsReadiness, 'BLOCKED');
+    assert.ok(statusJson.zeroVpsBlockers.length >= 3);
+
+    const healthRes = await fetch(`${baseUrl}/api/health`);
+    assert.equal(healthRes.status, 200);
+    const healthJson = (await healthRes.json()) as {
+      cloudEngine: { zeroVpsReadiness: string; zeroVpsBlockers: string[] };
+    };
+    assert.equal(healthJson.cloudEngine.zeroVpsReadiness, 'BLOCKED');
+  } finally {
+    if (prevVercel === undefined) delete process.env.VERCEL;
+    else process.env.VERCEL = prevVercel;
+    if (prevDbUrl !== undefined) process.env.DATABASE_URL = prevDbUrl;
+    if (prevRedisUrl !== undefined) process.env.UPSTASH_REDIS_REST_URL = prevRedisUrl;
+    if (prevCronSecret !== undefined) process.env.CRON_SECRET = prevCronSecret;
+  }
+});
+
+test('12. Workspace import validates SHA-256 integrityHash and rejects tampered snapshots', async () => {
+  const prevAdmin = process.env.OMNISENT_ADMIN_TOKEN;
+  process.env.OMNISENT_ADMIN_TOKEN = 'test-admin-sync-secret';
+  try {
+    const exportRes = await fetch(`${baseUrl}/api/sync/workspace-export`, {
+      headers: { 'x-admin-token': 'test-admin-sync-secret' },
+    });
+    assert.equal(exportRes.status, 200);
+    const exportJson = (await exportRes.json()) as {
+      schemaVersion: number;
+      exportedAtUtc: string;
+      integrityHash: string;
+      riskConfig: Record<string, unknown>;
+      autoExecutionConfig: Record<string, unknown>;
+    };
+    assert.equal(exportJson.schemaVersion, 1);
+    assert.equal(exportJson.integrityHash.length, 64);
+
+    // Tampered integrityHash must fail with 400 INTEGRITY_MISMATCH
+    const tamperedRes = await fetch(`${baseUrl}/api/sync/workspace-import`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-admin-token': 'test-admin-sync-secret',
+      },
+      body: JSON.stringify({
+        ...exportJson,
+        integrityHash: '0'.repeat(64),
+      }),
+    });
+    assert.equal(tamperedRes.status, 400);
+    const tamperedJson = (await tamperedRes.json()) as { code: string };
+    assert.equal(tamperedJson.code, 'INTEGRITY_MISMATCH');
+
+    // Valid exported payload + matching hash succeeds
+    const validRes = await fetch(`${baseUrl}/api/sync/workspace-import`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-admin-token': 'test-admin-sync-secret',
+      },
+      body: JSON.stringify(exportJson),
+    });
+    assert.equal(validRes.status, 200);
+    const validJson = (await validRes.json()) as { ok: boolean };
+    assert.equal(validJson.ok, true);
+  } finally {
+    if (prevAdmin === undefined) delete process.env.OMNISENT_ADMIN_TOKEN;
+    else process.env.OMNISENT_ADMIN_TOKEN = prevAdmin;
+  }
+});
+
+test('13. Cloudflare Worker reports BLOCKED when unconfigured and refuses placeholder APP_ORIGIN cron dispatch', async () => {
+  const workerMod = await import('../cloudflare/worker.ts');
+  const worker = workerMod.default;
+  const ctx = { waitUntil: () => {} };
+
+  const blockedHealth = await worker.fetch(
+    new Request('https://worker.example.com/health'),
+    {
+      APP_ORIGIN: 'https://your-omnisent-app.vercel.app',
+      CRON_SECRET: 'cron-secret-test',
+    },
+    ctx,
+  );
+  assert.equal(blockedHealth.status, 200);
+  const blockedBody = (await blockedHealth.json()) as {
+    status: string;
+    zeroVpsReadiness: string;
+    appOriginConfigured: boolean;
+    d1Bound: boolean;
+    kvBound: boolean;
+  };
+  assert.equal(blockedBody.status, 'BLOCKED');
+  assert.equal(blockedBody.zeroVpsReadiness, 'BLOCKED');
+  assert.equal(blockedBody.appOriginConfigured, false);
+  assert.equal(blockedBody.d1Bound, false);
+  assert.equal(blockedBody.kvBound, false);
+
+  const rejectedCron = await worker.fetch(
+    new Request('https://worker.example.com/cron', {
+      method: 'POST',
+      headers: { 'x-cron-secret': 'cron-secret-test' },
+    }),
+    {
+      APP_ORIGIN: 'https://your-omnisent-app.vercel.app',
+      CRON_SECRET: 'cron-secret-test',
+    },
+    ctx,
+  );
+  assert.equal(rejectedCron.status, 502);
+  const cronJson = (await rejectedCron.json()) as { ok: boolean; error: string };
+  assert.equal(cronJson.ok, false);
+  assert.ok(cronJson.error.includes('BLOCKED'));
+});
+
+

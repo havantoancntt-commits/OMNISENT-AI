@@ -47,13 +47,22 @@ async function dispatchCloudCronWithRetry(env: Env, triggerLabel: string): Promi
   error: string | null;
 }> {
   const origin = (env.APP_ORIGIN || '').replace(/\/+$/g, '');
-  if (!origin || !origin.startsWith('https://')) {
+  if (!origin || !origin.startsWith('https://') || origin.includes('your-omnisent-app')) {
     return {
       ok: false,
       httpStatus: 0,
       durationMs: 0,
       body: null,
-      error: 'APP_ORIGIN must be configured with an HTTPS backend URL.',
+      error: 'BLOCKED: APP_ORIGIN must be configured with a real deployed HTTPS backend URL (non-placeholder).',
+    };
+  }
+  if (!env.CRON_SECRET || !env.CRON_SECRET.trim()) {
+    return {
+      ok: false,
+      httpStatus: 0,
+      durationMs: 0,
+      body: null,
+      error: 'BLOCKED: CRON_SECRET secret is missing from Cloudflare Worker environment.',
     };
   }
 
@@ -293,13 +302,22 @@ export default {
     const url = new URL(request.url);
 
     if (url.pathname === '/health') {
+      const origin = (env.APP_ORIGIN || '').trim();
+      const appOriginConfigured = Boolean(
+        origin && origin.startsWith('https://') && !origin.includes('your-omnisent-app'),
+      );
+      const cronSecretConfigured = Boolean(env.CRON_SECRET && env.CRON_SECRET.trim());
+      const d1Bound = Boolean(env.OMNISENT_D1);
+      const kvBound = Boolean(env.CACHE_KV);
+      const allBound = appOriginConfigured && cronSecretConfigured && d1Bound && kvBound;
       return Response.json({
-        status: 'OK',
+        status: allBound ? 'OK' : 'BLOCKED',
+        zeroVpsReadiness: allBound ? 'READY' : 'BLOCKED',
         worker: 'omnisent-ai-cron-worker',
-        appOriginConfigured: Boolean(env.APP_ORIGIN && env.APP_ORIGIN.startsWith('https://')),
-        cronSecretConfigured: Boolean(env.CRON_SECRET),
-        d1Bound: Boolean(env.OMNISENT_D1),
-        kvBound: Boolean(env.CACHE_KV),
+        appOriginConfigured,
+        cronSecretConfigured,
+        d1Bound,
+        kvBound,
         utc: new Date().toISOString(),
       });
     }

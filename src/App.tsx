@@ -66,6 +66,10 @@ import {
   serializeTelemetrySnapshot,
 } from './pwa/pwaHelpers';
 import {
+  loadTelemetrySnapshotIdb,
+  saveTelemetrySnapshotIdb,
+} from './pwa/indexedDbStore';
+import {
   applyDirectExchangeWsTick,
   buildOkxSubscriptionArgs,
   hasAnyLiveTickerPrice,
@@ -387,30 +391,66 @@ export default function App() {
       if (!meta.force && now - lastSnapshotPersistMsRef.current < 2500) return;
       lastSnapshotPersistMsRef.current = now;
       try {
-        window.localStorage.setItem(
-          PWA_DATA_SNAPSHOT_STORAGE_KEY,
-          serializeTelemetrySnapshot({
-            nowMs: now,
-            stateRevision: meta.stateRevision ?? syncTrackerRef.current.lastKnownRevision,
-            ledgerEpoch: meta.ledgerEpoch ?? syncTrackerRef.current.lastKnownEpoch,
-            tradingMode: meta.tradingMode,
-            serverUtc: meta.serverUtc,
-            tickers: meta.tickers,
-            portfolio: meta.portfolio as unknown as Record<string, unknown>,
-            positions: meta.positions,
-            agents: meta.agents ?? agentsRef.current,
-            selectedPair: selectedPairRef.current,
-            autoExecutionStatus: autoExecutionStatusRef.current
-              ? (autoExecutionStatusRef.current as unknown as Record<string, unknown>)
-              : null,
-          }),
-        );
+        const serialized = serializeTelemetrySnapshot({
+          nowMs: now,
+          stateRevision: meta.stateRevision ?? syncTrackerRef.current.lastKnownRevision,
+          ledgerEpoch: meta.ledgerEpoch ?? syncTrackerRef.current.lastKnownEpoch,
+          tradingMode: meta.tradingMode,
+          serverUtc: meta.serverUtc,
+          tickers: meta.tickers,
+          portfolio: meta.portfolio as unknown as Record<string, unknown>,
+          positions: meta.positions,
+          agents: meta.agents ?? agentsRef.current,
+          selectedPair: selectedPairRef.current,
+          autoExecutionStatus: autoExecutionStatusRef.current
+            ? (autoExecutionStatusRef.current as unknown as Record<string, unknown>)
+            : null,
+        });
+        window.localStorage.setItem(PWA_DATA_SNAPSHOT_STORAGE_KEY, serialized);
+        void saveTelemetrySnapshotIdb(serialized, 'latest_telemetry');
       } catch {
         // ignore storage quota errors
       }
     },
     [],
   );
+
+  useEffect(() => {
+    if (cachedHydration) return;
+    let cancelled = false;
+    void loadTelemetrySnapshotIdb<string>('latest_telemetry')
+      .then((raw) => {
+        if (cancelled || !raw) return;
+        const parsed = parseTelemetrySnapshot(raw);
+        if (!parsed) return;
+        if (hasAnyLiveTickerPrice(tickersRef.current)) return;
+        setTickers(parsed.tickers as MarketTicker[]);
+        if (parsed.portfolio) {
+          setPortfolio(parsed.portfolio as unknown as PortfolioSummary);
+        }
+        if (Array.isArray(parsed.positions)) {
+          setPositions(parsed.positions as Position[]);
+        }
+        if (Array.isArray(parsed.agents)) {
+          setAgents(parsed.agents as AgentState[]);
+        }
+        if (parsed.serverUtc) {
+          setServerUtc(parsed.serverUtc);
+        }
+        if (parsed.tradingMode) {
+          setTradingMode(parsed.tradingMode as TradingMode);
+        }
+        if (parsed.selectedPair) {
+          setSelectedSymbol(parsed.selectedPair.symbol);
+          setSelectedMarketType(parsed.selectedPair.marketType as MarketType);
+          setSelectedExchange(parsed.selectedPair.exchange);
+        }
+      })
+      .catch(() => null);
+    return () => {
+      cancelled = true;
+    };
+  }, [cachedHydration]);
 
   const reconcileMarketPortfolioPositions = useCallback(
     (params: {

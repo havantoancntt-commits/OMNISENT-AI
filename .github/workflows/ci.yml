@@ -28,6 +28,9 @@ jobs:
         run: npm ci
 
       - name: Verify TypeScript type safety
+        run: npm run typecheck
+
+      - name: Run ESLint code quality and React Hooks checks
         run: npm run lint
 
       - name: Verify environment template completeness
@@ -39,8 +42,14 @@ jobs:
           grep -q "CRON_SECRET" .env.example
           grep -q "VAPID_PUBLIC_KEY" .env.example
 
+      - name: Inspect Cloudflare & production placeholder config status
+        run: node scripts/verify-prod-config.mjs
+
       - name: Production dependency vulnerability audit
         run: npm audit --omit=dev --audit-level=high
+
+      - name: Dev dependency vulnerability visibility check
+        run: npm audit --audit-level=critical || echo "::warning::Dev toolchain vulnerabilities detected (non-runtime)"
 
       - name: Run deterministic unit, cloud, audit & security test suites
         run: npx tsx --test src/engine/engine.test.ts server/cloudEngine.test.ts server/audit.test.ts server/security.test.ts
@@ -54,4 +63,5 @@ jobs:
           test -f dist/sw.js
           test -f dist/manifest.webmanifest
           grep -q "index.html" dist/sw.js
+
 

@@ -4105,7 +4105,7 @@ export function upsertWebPushSubscription(params: {
     record.updatedAtUtc,
   );
   if (suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
-    enqueuePgSync('upsertWebPushSubscription', (q) => upsertWebPushSubscriptionInPg(q, record), { critical: false });
+    enqueuePgSync('upsertWebPushSubscription', (q) => upsertWebPushSubscriptionInPg(q, record), { critical: true });
   }
   return record;
 }
