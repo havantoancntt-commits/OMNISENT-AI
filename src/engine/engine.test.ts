@@ -9665,6 +9665,169 @@ test('IndexedDB Offline Outbox strips sensitive auth headers and forwards X-Idem
   }
 });
 
+test('Stage B Offline Outbox: 7-state FSM, Retry-After/backoff, 401 resume, 409 conflict, dedupe, reload persistence & concurrency lock', async () => {
+  const {
+    enqueueOfflineMutation,
+    flushOfflineOutbox,
+    getOutboxStateSnapshot,
+    retryOutboxItem,
+    dismissOutboxItem,
+    resumeRequiresLoginOutbox,
+    parseRetryAfterMs,
+    computeBackoffDelayMs,
+  } = await import('../pwa/indexedDbStore.ts');
+
+  const memStore = new Map<string, string>();
+  const g = globalThis as unknown as {
+    window?: {
+      localStorage: {
+        getItem: (k: string) => string | null;
+        setItem: (k: string, v: string) => void;
+      };
+    };
+  };
+  const prevWindow = g.window;
+  g.window = {
+    localStorage: {
+      getItem: (k) => memStore.get(k) ?? null,
+      setItem: (k, v) => {
+        memStore.set(k, v);
+      },
+    },
+  };
+
+  try {
+    // Retry-After & backoff unit math
+    assert.equal(parseRetryAfterMs('12'), 12_000);
+    assert.equal(parseRetryAfterMs('invalid'), null);
+    assert.equal(computeBackoffDelayMs(0, null, () => 0), 1000);
+    assert.equal(computeBackoffDelayMs(2, null, () => 0.5), 4250);
+    assert.equal(computeBackoffDelayMs(1, '7', () => 0.5), 7000);
+
+    // 1 + 8. Enqueue deduplication + body secret scrubbing
+    const q1 = await enqueueOfflineMutation({
+      operationType: 'USER_PREFERENCE_LOCALE',
+      url: '/api/settings/user',
+      method: 'PUT',
+      body: { locale: 'en', apiSecret: 'MUST_SCRUB', nested: { passphrase: 'NOPE' } },
+      idempotencyKey: 'SB-DUP-KEY-1',
+    });
+    const qDup = await enqueueOfflineMutation({
+      operationType: 'USER_PREFERENCE_LOCALE',
+      url: '/api/settings/user',
+      method: 'PUT',
+      body: { locale: 'vi' },
+      idempotencyKey: 'SB-DUP-KEY-1',
+    });
+    assert.equal(q1.id, qDup.id);
+    assert.ok(!q1.bodyJson.includes('MUST_SCRUB'));
+    assert.ok(!q1.bodyJson.includes('NOPE'));
+
+    // 3. Reload/restart persistence recovery (simulate fresh read from localStorage)
+    const snapReload = await getOutboxStateSnapshot();
+    assert.equal(snapReload.summary.pending, 1);
+    assert.equal(snapReload.items[0].status, 'PENDING');
+
+    // 5. 401 -> REQUIRES_LOGIN without consuming retry budget, then resumeRequiresLoginOutbox() on login
+    const flush401 = await flushOfflineOutbox(async () => new Response('Unauthorized', { status: 401 }));
+    assert.equal(flush401.requiresLogin, 1);
+    let snap = await getOutboxStateSnapshot();
+    assert.equal(snap.items[0].status, 'REQUIRES_LOGIN');
+    assert.equal(snap.items[0].retryCount, 0);
+
+    const resumed = await resumeRequiresLoginOutbox();
+    assert.equal(resumed, 1);
+
+    // 6. 429 honoring Retry-After header schedules future nextAttemptAtMs
+    const baseMs = 1_700_000_000_000;
+    const flush429 = await flushOfflineOutbox(
+      async () =>
+        new Response('Rate limited', {
+          status: 429,
+          headers: { 'Retry-After': '15' },
+        }),
+      () => ({ Authorization: 'Bearer sess-1' }),
+      { nowMs: baseMs },
+    );
+    assert.equal(flush429.synced, 0);
+    snap = await getOutboxStateSnapshot();
+    assert.equal(snap.items[0].status, 'PENDING');
+    assert.equal(snap.items[0].retryCount, 1);
+    assert.ok(snap.items[0].nextAttemptAtMs >= Date.now() + 14_000);
+
+    // 9. Concurrent flushes serialize via lock & succeed cleanly with forceRetry
+    let sendCount = 0;
+    const [c1, c2] = await Promise.all([
+      flushOfflineOutbox(
+        async () => {
+          sendCount += 1;
+          await new Promise((r) => setTimeout(r, 20));
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        },
+        () => ({ Authorization: 'Bearer sess-1' }),
+        { forceRetry: true },
+      ),
+      flushOfflineOutbox(
+        async () => {
+          sendCount += 1;
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        },
+        () => ({ Authorization: 'Bearer sess-1' }),
+        { forceRetry: true },
+      ),
+    ]);
+    assert.equal(sendCount, 1);
+    assert.equal(c1.synced + c2.synced, 1);
+    await dismissOutboxItem('SB-DUP-KEY-1');
+
+    // 2 + 4 + 7. Mid-request network error / 500 exponential backoff up to DEAD_LETTER + manual retry
+    await enqueueOfflineMutation({
+      operationType: 'ALERT_CONFIG_SYNC',
+      url: '/api/notifications/config',
+      method: 'POST',
+      body: { cooldownSec: 60 },
+      idempotencyKey: 'SB-DLQ-1',
+      maxRetries: 3,
+    });
+
+    const f500 = await flushOfflineOutbox(
+      async () => new Response('Server error', { status: 500 }),
+      undefined,
+      { forceRetry: true },
+    );
+    assert.equal(f500.deadLetter, 0);
+    await flushOfflineOutbox(
+      async () => {
+        throw new TypeError('Failed to fetch');
+      },
+      undefined,
+      { forceRetry: true },
+    );
+    const fDlq = await flushOfflineOutbox(
+      async () => {
+        throw new TypeError('Failed to fetch');
+      },
+      undefined,
+      { forceRetry: true },
+    );
+    assert.equal(fDlq.deadLetter, 1);
+    snap = await getOutboxStateSnapshot();
+    const dlqItem = snap.items.find((i) => i.id === 'SB-DLQ-1');
+    assert.equal(dlqItem?.status, 'DEAD_LETTER');
+
+    // Manual retry moves DEAD_LETTER back to PENDING with reset retryCount
+    const retried = await retryOutboxItem('SB-DLQ-1');
+    assert.equal(retried, true);
+    const f409 = await flushOfflineOutbox(async () => new Response('Conflict', { status: 409 }));
+    assert.equal(f409.conflict, 1);
+    await dismissOutboxItem('SB-DLQ-1');
+  } finally {
+    if (prevWindow === undefined) delete g.window;
+    else g.window = prevWindow;
+  }
+});
+
+
 
 
 

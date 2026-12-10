@@ -89,6 +89,21 @@ export function subscribeAuthRequired(
   };
 }
 
+export function requestAuthPrompt(detail: Partial<AuthRequiredEventDetail> = {}): void {
+  const payload: AuthRequiredEventDetail = {
+    endpoint: detail.endpoint ?? '/api/settings/user',
+    status: detail.status ?? 401,
+    message: detail.message,
+  };
+  for (const listener of authRequiredListeners) {
+    try {
+      listener(payload);
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
 export function buildAuthenticatedWsUrl(baseWsUrl: string): string {
   try {
     const parsed = new URL(baseWsUrl, typeof window !== 'undefined' ? window.location.origin : 'http://localhost');

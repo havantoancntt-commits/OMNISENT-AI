@@ -302,22 +302,107 @@ export default {
     const url = new URL(request.url);
 
     if (url.pathname === '/health') {
-      const origin = (env.APP_ORIGIN || '').trim();
+      const origin = (env.APP_ORIGIN || '').trim().replace(/\/+$/g, '');
       const appOriginConfigured = Boolean(
         origin && origin.startsWith('https://') && !origin.includes('your-omnisent-app'),
       );
       const cronSecretConfigured = Boolean(env.CRON_SECRET && env.CRON_SECRET.trim());
       const d1Bound = Boolean(env.OMNISENT_D1);
       const kvBound = Boolean(env.CACHE_KV);
+
+      const d1Probe: { ok: boolean; latencyMs: number | null; error: string | null } = {
+        ok: false,
+        latencyMs: null,
+        error: d1Bound ? null : 'D1 binding not configured',
+      };
+      if (env.OMNISENT_D1) {
+        const t0 = Date.now();
+        try {
+          const res = await env.OMNISENT_D1.prepare('SELECT 1 AS ok').all();
+          d1Probe.latencyMs = Math.max(1, Date.now() - t0);
+          d1Probe.ok = Boolean(res?.success !== false);
+          if (!d1Probe.ok) d1Probe.error = 'D1 SELECT 1 returned unsuccessful status';
+        } catch (err) {
+          d1Probe.latencyMs = Math.max(1, Date.now() - t0);
+          d1Probe.error = err instanceof Error ? err.message.slice(0, 140) : 'D1 probe failed';
+        }
+      }
+
+      const kvProbe: { ok: boolean; latencyMs: number | null; error: string | null } = {
+        ok: false,
+        latencyMs: null,
+        error: kvBound ? null : 'KV binding not configured',
+      };
+      if (env.CACHE_KV) {
+        const t0 = Date.now();
+        const probeToken = `ok:${Date.now()}`;
+        try {
+          await env.CACHE_KV.put('omnisent:health_probe', probeToken, { expirationTtl: 120 });
+          const readBack = await env.CACHE_KV.get('omnisent:health_probe');
+          kvProbe.latencyMs = Math.max(1, Date.now() - t0);
+          kvProbe.ok = readBack === probeToken;
+          if (!kvProbe.ok) kvProbe.error = 'KV read-after-write mismatch';
+        } catch (err) {
+          kvProbe.latencyMs = Math.max(1, Date.now() - t0);
+          kvProbe.error = err instanceof Error ? err.message.slice(0, 140) : 'KV probe failed';
+        }
+      }
+
+      const backendProbe: {
+        ok: boolean;
+        httpStatus: number | null;
+        latencyMs: number | null;
+        backendStatus: string | null;
+        error: string | null;
+      } = {
+        ok: false,
+        httpStatus: null,
+        latencyMs: null,
+        backendStatus: null,
+        error: appOriginConfigured ? null : 'APP_ORIGIN placeholder or non-HTTPS',
+      };
+      if (appOriginConfigured) {
+        const t0 = Date.now();
+        try {
+          const resp = await fetch(`${origin}/api/health`, {
+            method: 'GET',
+            signal: AbortSignal.timeout(4000),
+          });
+          backendProbe.httpStatus = resp.status;
+          backendProbe.latencyMs = Math.max(1, Date.now() - t0);
+          const payload = (await resp.json().catch(() => null)) as { status?: string } | null;
+          backendProbe.backendStatus = typeof payload?.status === 'string' ? payload.status : null;
+          backendProbe.ok = resp.ok && Boolean(payload && payload.status === 'OK');
+          if (!backendProbe.ok) {
+            backendProbe.error = `Backend /api/health HTTP ${resp.status}`;
+          }
+        } catch (err) {
+          backendProbe.latencyMs = Math.max(1, Date.now() - t0);
+          backendProbe.error = err instanceof Error ? err.message.slice(0, 140) : 'Backend /api/health unreachable';
+        }
+      }
+
       const allBound = appOriginConfigured && cronSecretConfigured && d1Bound && kvBound;
+      const allProbesHealthy = d1Probe.ok && kvProbe.ok && backendProbe.ok;
+      const readiness: 'READY' | 'DEGRADED' | 'BLOCKED' = !allBound
+        ? 'BLOCKED'
+        : allProbesHealthy
+          ? 'READY'
+          : 'DEGRADED';
+
       return Response.json({
-        status: allBound ? 'OK' : 'BLOCKED',
-        zeroVpsReadiness: allBound ? 'READY' : 'BLOCKED',
+        status: readiness,
+        zeroVpsReadiness: readiness,
         worker: 'omnisent-ai-cron-worker',
         appOriginConfigured,
         cronSecretConfigured,
         d1Bound,
         kvBound,
+        probes: {
+          d1: d1Probe,
+          kv: kvProbe,
+          backend: backendProbe,
+        },
         utc: new Date().toISOString(),
       });
     }

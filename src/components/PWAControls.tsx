@@ -18,10 +18,38 @@ import {
   X,
 } from 'lucide-react';
 import { useI18n } from '../i18n/I18nContext';
+import { requestAuthPrompt } from '../lib/apiClient';
 import type { PWAGuideTab } from '../pwa/pwaHelpers';
+import type { OfflineOutboxItem, OfflineOutboxStatus } from '../pwa/indexedDbStore';
 import { usePWA } from '../pwa/PWAContext';
 import { formatFreshnessDuration } from '../pwa/syncReconciliation';
 import { useOnlineStatus } from '../pwa/useOnlineStatus';
+
+function outboxStatusTone(status: OfflineOutboxStatus): string {
+  switch (status) {
+    case 'SYNCED':
+      return 'text-emerald-300 border-emerald-500/30 bg-emerald-500/10';
+    case 'SYNCING':
+      return 'text-cyan-300 border-cyan-500/30 bg-cyan-500/10';
+    case 'PENDING':
+      return 'text-amber-300 border-amber-500/30 bg-amber-500/10';
+    case 'REQUIRES_LOGIN':
+      return 'text-sky-300 border-sky-500/30 bg-sky-500/10';
+    case 'CONFLICT':
+    case 'FAILED':
+    case 'DEAD_LETTER':
+      return 'text-rose-300 border-rose-500/30 bg-rose-500/10';
+    default:
+      return 'text-slate-300 border-slate-700 bg-slate-800/60';
+  }
+}
+
+function summarizeOutboxOperation(item: OfflineOutboxItem): string {
+  if (item.operationType && item.operationType !== 'API_MUTATION') {
+    return item.operationType.replace(/_/g, ' ');
+  }
+  return item.url.replace(/^\/api\//, '');
+}
 
 interface PWAInstallControlProps {
   variant: 'sidebar' | 'drawer';
@@ -45,11 +73,18 @@ export const PWAInstallControl: React.FC<PWAInstallControlProps> = ({
     backgroundSyncPulsing,
     dataFreshness,
     outboxCount,
+    outboxSummary,
+    outboxItems,
+    retryOutboxMutation,
+    dismissOutboxMutation,
     openModal,
     install,
     applyUpdate,
     syncNow,
   } = usePWA();
+
+  const visibleOutboxItems = outboxItems.filter((item) => item.status !== 'SYNCED');
+  const recentSyncedCount = outboxSummary.synced;
 
   const syncTransportLabel =
     dataSyncTransport === 'WS_LIVE'
@@ -248,14 +283,77 @@ export const PWAInstallControl: React.FC<PWAInstallControlProps> = ({
               </span>
             </div>
           )}
-          {outboxCount > 0 && (
+          {(outboxCount > 0 || visibleOutboxItems.length > 0 || recentSyncedCount > 0) && (
             <div
               data-testid="pwa-outbox-row"
-              className="flex items-center justify-between gap-1.5 text-amber-300"
+              className="mt-1.5 space-y-1.5 rounded-lg border border-slate-800/90 bg-[#070B12] p-2 text-[10px]"
             >
-              <span className="truncate font-mono tabular-nums">
-                {t('pwa.outboxQueued', { count: outboxCount })}
-              </span>
+              <div className="flex flex-wrap items-center justify-between gap-1">
+                <span className="font-semibold text-slate-200">
+                  {t('pwa.outboxTitle')}
+                </span>
+                <span className="shrink-0 font-mono tabular-nums text-amber-300">
+                  {outboxCount > 0
+                    ? t('pwa.outboxQueued', { count: outboxCount })
+                    : `${recentSyncedCount} ${t('pwa.outboxStatus.SYNCED')}`}
+                </span>
+              </div>
+              {visibleOutboxItems.slice(0, 3).map((item) => (
+                <div
+                  key={item.id}
+                  data-testid={`pwa-outbox-item-${item.id}`}
+                  className="rounded border border-slate-800/80 bg-[#0B121E] px-1.5 py-1"
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="truncate font-mono text-slate-300">
+                      {summarizeOutboxOperation(item)}
+                    </span>
+                    <span
+                      className={`shrink-0 rounded border px-1 py-0.5 font-mono text-[9px] ${outboxStatusTone(item.status)}`}
+                    >
+                      {t(`pwa.outboxStatus.${item.status}`)}
+                    </span>
+                  </div>
+                  {item.lastError && (
+                    <p className="mt-0.5 truncate text-[9px] text-rose-300/90" title={item.lastError}>
+                      {item.lastError}
+                    </p>
+                  )}
+                  <div className="mt-1 flex items-center justify-end gap-1">
+                    {item.status === 'REQUIRES_LOGIN' && (
+                      <button
+                        type="button"
+                        onClick={() => requestAuthPrompt({ endpoint: item.url, status: 401 })}
+                        data-testid={`pwa-outbox-login-${item.id}`}
+                        className="rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-sky-200 hover:bg-sky-500/25"
+                      >
+                        {t('pwa.outboxLoginBtn')}
+                      </button>
+                    )}
+                    {(item.status === 'FAILED' ||
+                      item.status === 'CONFLICT' ||
+                      item.status === 'DEAD_LETTER' ||
+                      item.status === 'PENDING') && (
+                      <button
+                        type="button"
+                        onClick={() => void retryOutboxMutation(item.id)}
+                        data-testid={`pwa-outbox-retry-${item.id}`}
+                        className="rounded border border-cyan-500/40 bg-cyan-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-cyan-200 hover:bg-cyan-500/25"
+                      >
+                        {t('pwa.outboxRetryBtn')}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void dismissOutboxMutation(item.id)}
+                      data-testid={`pwa-outbox-dismiss-${item.id}`}
+                      className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[9px] text-slate-400 hover:text-slate-200"
+                    >
+                      {t('pwa.outboxDismissBtn')}
+                    </button>
+                  </div>
+                </div>
+              ))}
             </div>
           )}
           <button
@@ -395,6 +493,81 @@ export const PWAInstallControl: React.FC<PWAInstallControlProps> = ({
               ? ` · Δ ${formatFreshnessDuration(dataFreshness.cacheToLiveDeltaMs)}`
               : ''}
           </span>
+        </div>
+      )}
+      {(outboxCount > 0 || visibleOutboxItems.length > 0 || recentSyncedCount > 0) && (
+        <div
+          data-testid="pwa-outbox-drawer-panel"
+          className="mt-2 space-y-1.5 border-t border-slate-800/60 pt-2 text-[11px]"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-semibold text-slate-200">{t('pwa.outboxTitle')}</span>
+            <span className="font-mono text-[10px] tabular-nums text-amber-300">
+              {outboxCount > 0
+                ? t('pwa.outboxQueued', { count: outboxCount })
+                : `${recentSyncedCount} ${t('pwa.outboxStatus.SYNCED')}`}
+            </span>
+          </div>
+          {visibleOutboxItems.slice(0, 5).map((item) => (
+            <div
+              key={item.id}
+              data-testid={`pwa-outbox-drawer-item-${item.id}`}
+              className="rounded-lg border border-slate-800 bg-[#0B121E] p-2"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="truncate font-mono text-[10px] text-slate-300">
+                  {summarizeOutboxOperation(item)}
+                </span>
+                <span
+                  className={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[10px] ${outboxStatusTone(item.status)}`}
+                >
+                  {t(`pwa.outboxStatus.${item.status}`)}
+                </span>
+              </div>
+              {item.lastError && (
+                <p className="mt-1 text-[10px] text-rose-300">{item.lastError}</p>
+              )}
+              {item.status === 'REQUIRES_LOGIN' && (
+                <p className="mt-0.5 text-[10px] text-sky-300/90">{t('pwa.outboxAuthHint')}</p>
+              )}
+              {item.status === 'CONFLICT' && (
+                <p className="mt-0.5 text-[10px] text-amber-300/90">{t('pwa.outboxConflictHint')}</p>
+              )}
+              <div className="mt-1.5 flex items-center justify-end gap-1.5">
+                {item.status === 'REQUIRES_LOGIN' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      requestAuthPrompt({ endpoint: item.url, status: 401 });
+                      onActionStart?.();
+                    }}
+                    className="min-h-[28px] rounded border border-sky-500/40 bg-sky-500/15 px-2 text-[10px] font-semibold text-sky-200"
+                  >
+                    {t('pwa.outboxLoginBtn')}
+                  </button>
+                )}
+                {(item.status === 'FAILED' ||
+                  item.status === 'CONFLICT' ||
+                  item.status === 'DEAD_LETTER' ||
+                  item.status === 'PENDING') && (
+                  <button
+                    type="button"
+                    onClick={() => void retryOutboxMutation(item.id)}
+                    className="min-h-[28px] rounded border border-cyan-500/40 bg-cyan-500/15 px-2 text-[10px] font-semibold text-cyan-200"
+                  >
+                    {t('pwa.outboxRetryBtn')}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void dismissOutboxMutation(item.id)}
+                  className="min-h-[28px] rounded border border-slate-700 bg-slate-900 px-2 text-[10px] text-slate-300"
+                >
+                  {t('pwa.outboxDismissBtn')}
+                </button>
+              </div>
+            </div>
+          ))}
         </div>
       )}
     </div>

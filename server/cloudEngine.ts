@@ -34,7 +34,7 @@ import {
 import { marketFeed } from './marketFeed.ts';
 import { whaleTransferCollector } from './whaleTransferCollector.ts';
 import { dispatchNotificationEvent, notifyHighEvSignalAsync, notifyWhaleAlertsAsync } from './notificationHub.ts';
-import { getOrCreateVapidKeys } from './webPushCrypto.ts';
+import { getVapidKeyState } from './webPushCrypto.ts';
 import { redactSecrets } from './security.ts';
 import {
   buildTaskDedupeKey,
@@ -647,7 +647,7 @@ export function getAlwaysOnCloudStatus(): AlwaysOnCloudStatusResponse {
     aiCallsDailyLimit: limits.aiDailyLimit,
     pushDailyLimit: limits.pushDailyLimit,
   });
-  const vapid = getOrCreateVapidKeys();
+  const vapidState = getVapidKeyState();
   const activeSubs = listActiveWebPushSubscriptions(200);
   const tasks = listCloudTasks();
   const queueSummary = getCloudQueueSummary();
@@ -666,8 +666,8 @@ export function getAlwaysOnCloudStatus(): AlwaysOnCloudStatusResponse {
     runtimeMode,
     isVercelRuntime,
     cronSecretConfigured: Boolean(process.env.CRON_SECRET?.trim()),
-    vapidConfigured: Boolean(vapid.publicKey),
-    vapidSource: vapid.source,
+    vapidConfigured: vapidState.available,
+    vapidSource: vapidState.source,
     pushSubscriptionsActive: activeSubs.length,
     zeroVpsReadiness: infra.zeroVpsReadiness,
     cloudBindings: infra.cloudBindings,

@@ -31,7 +31,7 @@ import {
   DEFAULT_FREE_TIER_LIMITS,
   evaluateFreeTierBudget,
 } from '../src/engine/cloudTaskEngine.ts';
-import { getOrCreateVapidKeys, sendEncryptedWebPush } from './webPushCrypto.ts';
+import { getVapidKeyState, sendEncryptedWebPush } from './webPushCrypto.ts';
 import { redactSecrets } from './security.ts';
 
 const NOTIFICATION_STATE_KEY = 'notification_channels_v1';
@@ -508,7 +508,22 @@ export async function dispatchNotificationEvent(params: {
           return;
         }
 
-        const vapid = getOrCreateVapidKeys();
+        const vapidState = getVapidKeyState();
+        if (!vapidState.available || !vapidState.bundle) {
+          const msg = vapidState.error || 'PUSH_VAPID_NOT_CONFIGURED';
+          recordReceipt({
+            channel: 'WEB_PUSH',
+            eventType: params.eventType,
+            priority: params.priority,
+            title: params.title,
+            status: 'FAILED',
+            httpStatus: 503,
+            error: msg,
+          });
+          results.push({ channel: 'WEB_PUSH', ok: false, httpStatus: 503, error: msg });
+          return;
+        }
+        const vapid = vapidState.bundle;
         const deliveries = await Promise.all(
           subs.map(async (sub) => {
             const res = await sendEncryptedWebPush(

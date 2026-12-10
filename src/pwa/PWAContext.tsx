@@ -36,17 +36,34 @@ import {
   type SyncPulseState,
 } from './syncReconciliation';
 import {
+  dismissOutboxItem,
   enqueueOfflineMutation,
   flushOfflineOutbox,
-  getOutboxCount,
+  getOutboxStateSnapshot,
   OFFLINE_SYNC_TAG,
+  resumeRequiresLoginOutbox,
+  retryOutboxItem,
+  type OfflineOutboxItem,
+  type OfflineOutboxSummary,
 } from './indexedDbStore';
-import { getAuthToken } from '../lib/apiClient';
+import { getAuthToken, subscribeAuthSession } from '../lib/apiClient';
 
 function getDynamicOutboxAuthHeaders(): Record<string, string> | undefined {
   const token = getAuthToken();
   return token ? { Authorization: `Bearer ${token}` } : undefined;
 }
+
+const EMPTY_OUTBOX_SUMMARY: OfflineOutboxSummary = {
+  pending: 0,
+  syncing: 0,
+  synced: 0,
+  failed: 0,
+  requiresLogin: 0,
+  conflict: 0,
+  deadLetter: 0,
+  activeCount: 0,
+  totalCount: 0,
+};
 
 export interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -161,8 +178,9 @@ export function initPWABootstrapListeners(): void {
       syncChannel = new BroadcastChannel('omnisent-pwa-sync-v1');
       syncChannel.addEventListener('message', (event: MessageEvent) => {
         const type = (event.data as { type?: string } | null)?.type;
-        if (type === 'DATA_MUTATED' || type === 'FORCE_SYNC') {
+        if (type === 'DATA_MUTATED' || type === 'FORCE_SYNC' || type === 'OUTBOX_UPDATED') {
           void triggerRegisteredDataSyncHandlers();
+          notifySubscribers();
         }
       });
     } catch {
@@ -331,20 +349,26 @@ export interface PWAContextValue {
   dataFreshness: DataFreshnessMetrics | null;
   isOnline: boolean;
   outboxCount: number;
+  outboxSummary: OfflineOutboxSummary;
+  outboxItems: OfflineOutboxItem[];
   queueOfflineAction: (params: {
     url: string;
     method?: 'POST' | 'PUT' | 'DELETE';
     headers?: Record<string, string>;
     body: unknown;
     idempotencyKey?: string;
+    operationType?: string;
   }) => Promise<void>;
+  retryOutboxMutation: (id: string) => Promise<void>;
+  dismissOutboxMutation: (id: string) => Promise<void>;
+  refreshOutboxState: () => Promise<void>;
   dismissBanner: () => void;
   openModal: () => void;
   closeModal: () => void;
   install: () => Promise<'accepted' | 'dismissed' | 'unavailable'>;
   checkForUpdate: () => Promise<'update-available' | 'up-to-date' | 'unavailable'>;
   applyUpdate: () => Promise<void>;
-  syncNow: () => Promise<void>;
+  syncNow: (opts?: { forceRetry?: boolean }) => Promise<void>;
   registerDataSyncHandler: (fn: () => Promise<boolean | void> | boolean | void) => () => void;
   reportDataSync: (meta: {
     transport: PWADataSyncTransport;
@@ -386,7 +410,12 @@ const DEFAULT_PWA_VALUE: PWAContextValue = {
   dataFreshness: null,
   isOnline: true,
   outboxCount: 0,
+  outboxSummary: EMPTY_OUTBOX_SUMMARY,
+  outboxItems: [],
   queueOfflineAction: async () => {},
+  retryOutboxMutation: async () => {},
+  dismissOutboxMutation: async () => {},
+  refreshOutboxState: async () => {},
   dismissBanner: () => {},
   openModal: () => {},
   closeModal: () => {},
@@ -423,9 +452,21 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [isOnline, setIsOnline] = useState(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true,
   );
-  const [outboxCount, setOutboxCount] = useState(0);
+  const [outboxSummary, setOutboxSummary] = useState<OfflineOutboxSummary>(EMPTY_OUTBOX_SUMMARY);
+  const [outboxItems, setOutboxItems] = useState<OfflineOutboxItem[]>([]);
+  const outboxCount = outboxSummary.activeCount;
   const syncPulseStateRef = useRef<SyncPulseState>(createInitialSyncPulseState());
   const syncPulseHoldTimerRef = useRef<number | null>(null);
+
+  const refreshOutboxState = useCallback(async () => {
+    try {
+      const snapOut = await getOutboxStateSnapshot();
+      setOutboxSummary(snapOut.summary);
+      setOutboxItems(snapOut.items);
+    } catch {
+      // ignore IndexedDB unavailability
+    }
+  }, []);
 
   const platform = useMemo<PWAPlatform>(() => {
     if (typeof navigator === 'undefined') return 'desktop-other';
@@ -492,7 +533,10 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       delayHandle = window.setTimeout(runDeferredPwaInit, 180);
     }
 
-    const onUpdate = () => setSnap({ ...bootstrapState });
+    const onUpdate = () => {
+      setSnap({ ...bootstrapState });
+      void refreshOutboxState();
+    };
     subscribers.add(onUpdate);
 
     const mediaQueries = [
@@ -513,7 +557,7 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setIsOnline(true);
       void flushOfflineOutbox(undefined, getDynamicOutboxAuthHeaders)
         .then(async (res) => {
-          setOutboxCount(res.remaining);
+          await refreshOutboxState();
           if (res.synced > 0) {
             await triggerRegisteredDataSyncHandlers();
           }
@@ -523,11 +567,26 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const handleOffline = () => {
       setIsOnline(false);
     };
+    const unsubscribeAuth = subscribeAuthSession((session) => {
+      if (session.token && navigator.onLine) {
+        void resumeRequiresLoginOutbox()
+          .then((resumed) => {
+            if (resumed > 0) {
+              return flushOfflineOutbox(undefined, getDynamicOutboxAuthHeaders, { forceRetry: true });
+            }
+            return null;
+          })
+          .then(() => refreshOutboxState())
+          .catch(() => null);
+      }
+    });
+
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
-    void getOutboxCount().then(setOutboxCount).catch(() => null);
+    void refreshOutboxState();
 
     return () => {
+      unsubscribeAuth();
       if (idleHandle !== null && typeof winWithIdle.cancelIdleCallback === 'function') {
         winWithIdle.cancelIdleCallback(idleHandle);
       }
@@ -545,7 +604,7 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         syncPulseHoldTimerRef.current = null;
       }
     };
-  }, []);
+  }, [refreshOutboxState]);
 
   const isInstalled = useMemo(() => {
     const mediaStandalone = displayMode === 'standalone';
@@ -712,10 +771,10 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       headers?: Record<string, string>;
       body: unknown;
       idempotencyKey?: string;
+      operationType?: string;
     }) => {
       await enqueueOfflineMutation(params);
-      const nextCount = await getOutboxCount().catch(() => 1);
-      setOutboxCount(nextCount);
+      await refreshOutboxState();
       try {
         const reg = bootstrapState.registration ?? (await navigator.serviceWorker?.ready);
         const syncReg = reg as (ServiceWorkerRegistration & { sync?: { register: (tag: string) => Promise<void> } }) | undefined;
@@ -726,18 +785,40 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         // Browser does not support BackgroundSync API; online listener handles fallback replay
       }
     },
-    [],
+    [refreshOutboxState],
   );
 
-  const syncNow = useCallback(async () => {
+  const retryOutboxMutation = useCallback(
+    async (id: string) => {
+      const ok = await retryOutboxItem(id);
+      await refreshOutboxState();
+      if (ok && navigator.onLine) {
+        await flushOfflineOutbox(undefined, getDynamicOutboxAuthHeaders, { forceRetry: true });
+        await refreshOutboxState();
+      }
+    },
+    [refreshOutboxState],
+  );
+
+  const dismissOutboxMutation = useCallback(
+    async (id: string) => {
+      await dismissOutboxItem(id);
+      await refreshOutboxState();
+    },
+    [refreshOutboxState],
+  );
+
+  const syncNow = useCallback(async (opts?: { forceRetry?: boolean }) => {
     if (syncingNow) return;
     setSyncingNow(true);
     beginSyncPulse();
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
     try {
       const flushPromise = navigator.onLine
-        ? flushOfflineOutbox(undefined, getDynamicOutboxAuthHeaders).then((res) => {
-            setOutboxCount(res.remaining);
+        ? flushOfflineOutbox(undefined, getDynamicOutboxAuthHeaders, {
+            forceRetry: opts?.forceRetry ?? true,
+          }).then(async (res) => {
+            await refreshOutboxState();
             return res;
           })
         : Promise.resolve({ attempted: 0, synced: 0, remaining: outboxCount });
@@ -761,7 +842,7 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       endSyncPulse();
       setSyncingNow(false);
     }
-  }, [syncingNow, outboxCount, beginSyncPulse, endSyncPulse, checkForUpdate, broadcastSyncEvent]);
+  }, [syncingNow, outboxCount, refreshOutboxState, beginSyncPulse, endSyncPulse, checkForUpdate, broadcastSyncEvent]);
 
   const dismissBanner = useCallback(() => {
     setBannerDismissed(true);
@@ -812,7 +893,12 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       dataFreshness,
       isOnline,
       outboxCount,
+      outboxSummary,
+      outboxItems,
       queueOfflineAction,
+      retryOutboxMutation,
+      dismissOutboxMutation,
+      refreshOutboxState,
       dismissBanner,
       openModal,
       closeModal,
@@ -851,7 +937,12 @@ export const PWAProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       dataFreshness,
       isOnline,
       outboxCount,
+      outboxSummary,
+      outboxItems,
       queueOfflineAction,
+      retryOutboxMutation,
+      dismissOutboxMutation,
+      refreshOutboxState,
       dismissBanner,
       openModal,
       closeModal,

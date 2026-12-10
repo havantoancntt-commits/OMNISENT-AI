@@ -2045,7 +2045,7 @@ export interface AlwaysOnCloudStatusResponse {
   isVercelRuntime: boolean;
   cronSecretConfigured: boolean;
   vapidConfigured: boolean;
-  vapidSource: 'ENV' | 'PERSISTED_LOCAL';
+  vapidSource: 'ENV' | 'PERSISTED_LOCAL' | 'UNCONFIGURED_BLOCKED';
   pushSubscriptionsActive: number;
   zeroVpsReadiness?: 'READY' | 'BLOCKED' | 'LOCAL_DEV_ONLY';
   cloudBindings?: {

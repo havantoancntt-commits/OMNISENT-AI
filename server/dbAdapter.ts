@@ -18,10 +18,21 @@ export interface StorageBackendStatus {
   };
   redisConfigured: boolean;
   redisMode: 'UPSTASH_REDIS_REST' | 'REDIS_URL_SINGLE_NODE_FALLBACK' | 'IN_MEMORY_SINGLE_INSTANCE';
+  redisConnected?: boolean;
+  redisLatencyMs?: number | null;
+  redisError?: string | null;
   multiInstanceSafe: boolean;
   migrationsDirPostgres: string;
   migrationsDirSqlite: string;
   notes: string;
+}
+
+export interface RedisProbeResult {
+  configured: boolean;
+  connected: boolean;
+  latencyMs: number | null;
+  mode: StorageBackendStatus['redisMode'];
+  error: string | null;
 }
 
 export interface PostgresProbeResult {
@@ -45,6 +56,13 @@ let lastProbe: PostgresProbeResult = {
   latencyMs: null,
   schemaVersion: null,
   poolStats: { totalCount: 0, idleCount: 0, waitingCount: 0 },
+  error: null,
+};
+let lastRedisProbe: RedisProbeResult = {
+  configured: false,
+  connected: false,
+  latencyMs: null,
+  mode: 'IN_MEMORY_SINGLE_INSTANCE',
   error: null,
 };
 
@@ -338,9 +356,13 @@ export function resolveRedisMode(): {
   return { redisConfigured: false, redisMode: 'IN_MEMORY_SINGLE_INSTANCE' };
 }
 
-async function upstashPipeline(commands: Array<Array<string | number>>): Promise<Array<{ result?: unknown }> | null> {
+async function upstashPipeline(
+  commands: Array<Array<string | number>>,
+  timeoutMs = 1500,
+): Promise<Array<{ result?: unknown }> | null> {
   const cfg = getUpstashRestConfig();
   if (!cfg) return null;
+  const startedMs = Date.now();
   try {
     const res = await fetch(`${cfg.url}/pipeline`, {
       method: 'POST',
@@ -349,13 +371,71 @@ async function upstashPipeline(commands: Array<Array<string | number>>): Promise
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(commands),
-      signal: AbortSignal.timeout(1500),
+      signal: AbortSignal.timeout(timeoutMs),
     });
-    if (!res.ok) return null;
-    return (await res.json()) as Array<{ result?: unknown }>;
-  } catch {
+    if (!res.ok) {
+      lastRedisProbe = {
+        configured: true,
+        connected: false,
+        latencyMs: Math.max(1, Date.now() - startedMs),
+        mode: 'UPSTASH_REDIS_REST',
+        error: `Upstash HTTP ${res.status}`,
+      };
+      return null;
+    }
+    const parsed = (await res.json()) as Array<{ result?: unknown }>;
+    lastRedisProbe = {
+      configured: true,
+      connected: true,
+      latencyMs: Math.max(1, Date.now() - startedMs),
+      mode: 'UPSTASH_REDIS_REST',
+      error: null,
+    };
+    return parsed;
+  } catch (err) {
+    lastRedisProbe = {
+      configured: true,
+      connected: false,
+      latencyMs: Math.max(1, Date.now() - startedMs),
+      mode: 'UPSTASH_REDIS_REST',
+      error: sanitizeDbError(err),
+    };
     return null;
   }
+}
+
+export async function verifyRedisConnection(timeoutMs = 1500): Promise<RedisProbeResult> {
+  const { redisConfigured, redisMode } = resolveRedisMode();
+  if (!redisConfigured) {
+    lastRedisProbe = {
+      configured: false,
+      connected: false,
+      latencyMs: null,
+      mode: redisMode,
+      error: null,
+    };
+    return lastRedisProbe;
+  }
+  const startedMs = Date.now();
+  const out = await upstashPipeline([['PING']], timeoutMs);
+  if (!out) {
+    return {
+      ...lastRedisProbe,
+      configured: true,
+      connected: false,
+      mode: redisMode,
+    };
+  }
+  const pong = String(out[0]?.result ?? '').toUpperCase();
+  const connected = pong === 'PONG' || Boolean(out[0]?.result);
+  lastRedisProbe = {
+    configured: true,
+    connected,
+    latencyMs: Math.max(1, Date.now() - startedMs),
+    mode: redisMode,
+    error: connected ? null : 'Unexpected Redis PING response',
+  };
+  return lastRedisProbe;
 }
 
 export async function putDistributedSession(
@@ -396,24 +476,114 @@ export async function deleteDistributedSession(tokenHash: string): Promise<boole
   return Boolean(out);
 }
 
+export interface DistributedHttpIdempotencyRecord {
+  key: string;
+  method: string;
+  path: string;
+  requestHash: string;
+  statusCode: number;
+  responseJson: string;
+  createdAtUtc: string;
+  expiresAtUtc: string;
+}
+
+export async function lookupDistributedIdempotency(
+  key: string,
+): Promise<DistributedHttpIdempotencyRecord | null> {
+  if (!getUpstashRestConfig()) return null;
+  const out = await upstashPipeline([['GET', `omnisent:idem:${key}`]]);
+  const raw = out?.[0]?.result;
+  if (typeof raw !== 'string' || !raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<DistributedHttpIdempotencyRecord>;
+    if (
+      typeof parsed.key === 'string' &&
+      typeof parsed.requestHash === 'string' &&
+      typeof parsed.statusCode === 'number' &&
+      typeof parsed.responseJson === 'string'
+    ) {
+      return {
+        key: parsed.key,
+        method: String(parsed.method ?? 'POST'),
+        path: String(parsed.path ?? '/'),
+        requestHash: parsed.requestHash,
+        statusCode: parsed.statusCode,
+        responseJson: parsed.responseJson,
+        createdAtUtc: String(parsed.createdAtUtc ?? new Date().toISOString()),
+        expiresAtUtc: String(parsed.expiresAtUtc ?? new Date(Date.now() + 3600_000).toISOString()),
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveDistributedIdempotency(
+  record: DistributedHttpIdempotencyRecord,
+  ttlSec = 86_400,
+): Promise<boolean> {
+  if (!getUpstashRestConfig()) return false;
+  const safeTtl = Math.max(60, Math.min(7 * 86_400, Math.round(ttlSec)));
+  const out = await upstashPipeline([
+    ['SET', `omnisent:idem:${record.key}`, JSON.stringify(record), 'EX', safeTtl],
+  ]);
+  return Boolean(out?.[0]?.result === 'OK');
+}
+
+export interface DistributedLockResult {
+  acquired: boolean;
+  backend: 'redis_rest' | 'single_instance_fallback';
+  degraded: boolean;
+  reason?: string;
+}
+
 export async function acquireDistributedLock(
   lockKey: string,
   ownerId: string,
   ttlMs = 25_000,
-): Promise<{ acquired: boolean; backend: 'redis_rest' | 'single_instance_fallback' }> {
+): Promise<DistributedLockResult> {
   const cfg = getUpstashRestConfig();
   if (!cfg) {
-    return { acquired: true, backend: 'single_instance_fallback' };
+    const strictProd =
+      Boolean(
+        process.env.VERCEL === '1' ||
+        process.env.VERCEL_ENV === 'production' ||
+        process.env.NODE_ENV === 'production',
+      ) &&
+      process.env.ALLOW_UNAUTH_DEV !== '1' &&
+      process.env.ALLOW_SINGLE_INSTANCE_FALLBACK !== '1';
+    if (strictProd) {
+      return {
+        acquired: false,
+        backend: 'single_instance_fallback',
+        degraded: true,
+        reason: 'REDIS_NOT_CONFIGURED_IN_PRODUCTION',
+      };
+    }
+    return {
+      acquired: true,
+      backend: 'single_instance_fallback',
+      degraded: false,
+    };
   }
   const out = await upstashPipeline([
     ['SET', `omnisent:lock:${lockKey}`, ownerId, 'NX', 'PX', Math.max(1000, ttlMs)],
   ]);
   if (!out) {
-    return { acquired: false, backend: 'redis_rest' };
+    return {
+      acquired: false,
+      backend: 'redis_rest',
+      degraded: true,
+      reason: 'REDIS_OUTAGE',
+    };
   }
+  const acquired = out[0]?.result === 'OK';
   return {
-    acquired: out[0]?.result === 'OK',
+    acquired,
     backend: 'redis_rest',
+    degraded: false,
+    reason: acquired ? undefined : 'LOCK_HELD_BY_PEER',
   };
 }
 
@@ -429,6 +599,7 @@ export function resolveStorageBackendStatus(): StorageBackendStatus {
   const databaseUrlConfigured = isPostgresConfigured();
   const pool = getPostgresPool();
   const { redisConfigured, redisMode } = resolveRedisMode();
+  const redisConnected = redisConfigured && lastRedisProbe.configured && lastRedisProbe.connected;
 
   const poolStats = pool
     ? {
@@ -440,7 +611,7 @@ export function resolveStorageBackendStatus(): StorageBackendStatus {
 
   if (databaseUrlConfigured) {
     const pgConnected = lastProbe.configured && lastProbe.connected;
-    const multiInstanceSafe = pgConnected && redisConfigured;
+    const multiInstanceSafe = pgConnected && redisConfigured && (!lastRedisProbe.error);
     return {
       activeDriver: pgConnected
         ? 'POSTGRES_POOL'
@@ -454,11 +625,14 @@ export function resolveStorageBackendStatus(): StorageBackendStatus {
       poolStats,
       redisConfigured,
       redisMode,
+      redisConnected,
+      redisLatencyMs: lastRedisProbe.latencyMs,
+      redisError: lastRedisProbe.error,
       multiInstanceSafe,
       migrationsDirPostgres: 'server/migrations/postgres',
       migrationsDirSqlite: 'server/migrations/sqlite',
       notes: pgConnected
-        ? `PostgreSQL pg.Pool connected (${lastProbe.latencyMs ?? 0}ms, schema v${lastProbe.schemaVersion ?? 0}); Redis=${redisMode}.`
+        ? `PostgreSQL pg.Pool connected (${lastProbe.latencyMs ?? 0}ms, schema v${lastProbe.schemaVersion ?? 0}); Redis=${redisMode}${lastRedisProbe.error ? ` (${lastRedisProbe.error})` : ''}.`
         : `DATABASE_URL configured with pg.Pool, live probe not connected (${lastProbe.error ?? 'probe pending'}). Local SQLite WAL active as fallback.`,
     };
   }
@@ -474,6 +648,9 @@ export function resolveStorageBackendStatus(): StorageBackendStatus {
     poolStats,
     redisConfigured,
     redisMode,
+    redisConnected,
+    redisLatencyMs: lastRedisProbe.latencyMs,
+    redisError: lastRedisProbe.error,
     multiInstanceSafe: false,
     migrationsDirPostgres: 'server/migrations/postgres',
     migrationsDirSqlite: 'server/migrations/sqlite',

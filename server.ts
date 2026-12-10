@@ -58,7 +58,9 @@ import {
   listActiveWebPushSubscriptions,
   listAuthCredentials,
   listCloudTasks,
+  lookupHttpIdempotency,
   openPositionAtomically,
+  pruneExpiredHttpIdempotencyKeys,
   recordPnlSnapshot,
   releaseRejectedIdempotencyKey,
   resetTradingSession,
@@ -66,6 +68,7 @@ import {
   saveAutoExecutionConfig,
   saveAutoExecutionRuntimeState,
   saveExchangeCredentials,
+  saveHttpIdempotency,
   savePortfolioSummary,
   saveRiskConfig,
   saveSignal,
@@ -141,8 +144,11 @@ import {
   acquireDistributedLock,
   applyPostgresMigrations,
   getPostgresPool,
+  lookupDistributedIdempotency,
   releaseDistributedLock,
+  saveDistributedIdempotency,
   verifyPostgresConnection,
+  verifyRedisConnection,
 } from './server/dbAdapter.ts';
 import {
   ensureColdStartHydratedOnce,
@@ -170,7 +176,7 @@ import {
   notifyWhaleAlertsAsync,
   updateNotificationChannelConfig,
 } from './server/notificationHub.ts';
-import { getOrCreateVapidKeys } from './server/webPushCrypto.ts';
+import { getVapidKeyState } from './server/webPushCrypto.ts';
 import {
   getAlwaysOnCloudStatus,
   registerCloudRuntimeHooks,
@@ -349,6 +355,104 @@ const requireRiskOfficer = requireRole('RISK_OFFICER', hasClaimedAuthCredential)
 const requireExchangeAdmin = requireRole('EXCHANGE_ADMIN', hasClaimedAuthCredential);
 const requireSystemAdmin = requireRole('SYSTEM_ADMIN', hasClaimedAuthCredential);
 
+function stableJsonString(val: unknown): string {
+  if (val === null || val === undefined) return 'null';
+  if (typeof val !== 'object') return JSON.stringify(val);
+  if (Array.isArray(val)) return `[${val.map(stableJsonString).join(',')}]`;
+  const rec = val as Record<string, unknown>;
+  const keys = Object.keys(rec).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJsonString(rec[k])}`).join(',')}}`;
+}
+
+let lastIdemPruneMs = 0;
+
+function httpIdempotencyMiddleware(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction,
+): void {
+  const method = req.method.toUpperCase();
+  if (method !== 'POST' && method !== 'PUT' && method !== 'PATCH' && method !== 'DELETE') {
+    next();
+    return;
+  }
+  const rawHeader = req.headers['x-idempotency-key'] ?? req.headers['idempotency-key'];
+  const clientKey = typeof rawHeader === 'string' ? rawHeader.trim() : '';
+  if (!clientKey) {
+    next();
+    return;
+  }
+
+  const fullPath = `${req.baseUrl || ''}${req.path || ''}` || req.originalUrl.split('?')[0] || '/';
+  const storageKey = `${method}:${fullPath}:${clientKey.slice(0, 140)}`;
+  const requestHash = crypto
+    .createHash('sha256')
+    .update(`${method}:${fullPath}:${stableJsonString(req.body ?? {})}`, 'utf8')
+    .digest('hex');
+
+  void (async () => {
+    try {
+      if (Date.now() - lastIdemPruneMs > 10 * 60_000) {
+        lastIdemPruneMs = Date.now();
+        pruneExpiredHttpIdempotencyKeys();
+      }
+
+      const existing =
+        (await lookupDistributedIdempotency(storageKey).catch(() => null)) ??
+        lookupHttpIdempotency(storageKey);
+
+      if (existing) {
+        if (existing.requestHash !== requestHash) {
+          res.status(409).json({
+            ok: false,
+            code: 'IDEMPOTENCY_KEY_CONFLICT',
+            error: 'X-Idempotency-Key đã được sử dụng cho một payload khác.',
+          });
+          return;
+        }
+        res.setHeader('X-Idempotent-Replay', 'true');
+        try {
+          res.status(existing.statusCode).json(JSON.parse(existing.responseJson));
+        } catch {
+          res.status(existing.statusCode).send(existing.responseJson);
+        }
+        return;
+      }
+
+      const originalJson = res.json.bind(res);
+      let recorded = false;
+      res.json = ((body: unknown) => {
+        if (!recorded) {
+          recorded = true;
+          const status = res.statusCode || 200;
+          if (status >= 200 && status < 500 && status !== 401 && status !== 403 && status !== 429) {
+            try {
+              const serialized = JSON.stringify(body ?? {});
+              const rec = saveHttpIdempotency({
+                key: storageKey,
+                method,
+                path: fullPath,
+                requestHash,
+                statusCode: status,
+                responseJson: serialized,
+                ttlSec: 86_400,
+              });
+              void saveDistributedIdempotency(rec, 86_400).catch(() => false);
+            } catch {
+              // ignore non-serializable idempotency response capture
+            }
+          }
+        }
+        return originalJson(body);
+      }) as express.Response['json'];
+
+      next();
+    } catch {
+      next();
+    }
+  })();
+}
+
 app.use('/api/auth/login', authRateLimiter);
 app.use('/api/auth/claim', authRateLimiter);
 app.use('/api/auth/revoke-all', authRateLimiter, requireSystemAdmin);
@@ -359,9 +463,9 @@ app.use('/api/exchanges/connect', exchangeRateLimiter, requireExchangeAdmin);
 app.use('/api/exchanges/:id/verify', exchangeRateLimiter, requireExchangeAdmin);
 app.use('/api/exchanges/verify-all', exchangeRateLimiter, requireExchangeAdmin);
 app.use('/api/exchanges/:id/disconnect', exchangeRateLimiter, requireExchangeAdmin);
-app.use('/api/notifications/config', exchangeRateLimiter, requireExchangeAdmin);
+app.use('/api/notifications/config', exchangeRateLimiter, requireExchangeAdmin, httpIdempotencyMiddleware);
 app.use('/api/notifications/test', exchangeRateLimiter, requireExchangeAdmin);
-app.use('/api/notifications/push/subscribe', exchangeRateLimiter, requireTrader);
+app.use('/api/notifications/push/subscribe', exchangeRateLimiter, requireTrader, httpIdempotencyMiddleware);
 app.use('/api/notifications/push/unsubscribe', exchangeRateLimiter, requireTrader);
 app.use('/api/notifications/push/subscriptions', exchangeRateLimiter, requireTrader);
 app.use('/api/notifications/push/vapid-key', exchangeRateLimiter);
@@ -369,7 +473,7 @@ app.use('/api/execution/live-status', requireTrader);
 app.use('/api/execution/live-arm', authRateLimiter, requireSystemAdmin);
 app.use('/api/execution/live-disarm', requireRiskOfficer);
 app.use('/api/sync/workspace-export', requireSystemAdmin);
-app.use('/api/sync/workspace-import', requireSystemAdmin);
+app.use('/api/sync/workspace-import', requireSystemAdmin, httpIdempotencyMiddleware);
 app.use('/api/orders/preview', executionRateLimiter, requireTrader);
 app.use('/api/orders', executionRateLimiter, requireTrader);
 app.use('/api/positions', executionRateLimiter, requireTrader);
@@ -392,8 +496,8 @@ app.use('/api/analytics', scanBacktestRateLimiter, requireTrader);
 app.use('/api/admin', exchangeRateLimiter, requireSystemAdmin);
 app.use('/api/portfolio', requireTrader);
 app.use('/api/cloud/status', scanBacktestRateLimiter);
-app.use('/api/cloud/tasks', exchangeRateLimiter, requireTrader);
-app.use('/api/settings/user', executionRateLimiter, requireTrader);
+app.use('/api/cloud/tasks', exchangeRateLimiter, requireTrader, httpIdempotencyMiddleware);
+app.use('/api/settings/user', executionRateLimiter, requireTrader, httpIdempotencyMiddleware);
 
 let initialBenchmarkCandlesWarmed = false;
 async function ensureFreshServerFeed(options?: {
@@ -1030,7 +1134,10 @@ app.post('/api/auth/rotate-passphrase', (req, res) => {
 
 app.get('/api/health', async (req, res) => {
   if (req.query.probe === '1') {
-    await verifyPostgresConnection(2000).catch(() => null);
+    await Promise.all([
+      verifyPostgresConnection(2000).catch(() => null),
+      verifyRedisConnection(1500).catch(() => null),
+    ]);
   }
   const mode = getTradingMode();
   const tickers = marketFeed.getTickers();
@@ -1081,6 +1188,7 @@ app.get('/api/health', async (req, res) => {
         quotaPressurePct: st.quota.quotaPressurePct,
         pushSubscriptionsActive: st.pushSubscriptionsActive,
         vapidConfigured: st.vapidConfigured,
+        vapidSource: st.vapidSource,
         lastCronRunUtc: st.lastCronRunUtc,
       };
     })(),
@@ -3525,7 +3633,9 @@ async function runAutonomousExecutionCycle(
   const lockOwner = `cycle_${crypto.randomUUID()}`;
   const distLock = await acquireDistributedLock('auto-exec-cycle', lockOwner, 30_000);
   if (!distLock.acquired) {
-    autoExecRuntime.lastSummary = 'Chu kỳ Auto-Execution đang được instance khác thực thi (distributed lock active).';
+    autoExecRuntime.lastSummary = distLock.degraded
+      ? `Chu kỳ Auto-Execution bị tạm khóa fail-closed (${distLock.reason ?? 'REDIS_DEGRADED'}).`
+      : 'Chu kỳ Auto-Execution đang được instance khác thực thi (distributed lock active).';
     return buildAutoExecutionStatus();
   }
 
@@ -6455,7 +6565,17 @@ app.post('/api/notifications/test', async (req, res) => {
 // --- Web Push (VAPID RFC 8291/8292) & Zero-VPS Always-On Cloud Engine API ---
 
 app.get('/api/notifications/push/vapid-key', async (req, res) => {
-  const vapid = getOrCreateVapidKeys();
+  const vapidState = getVapidKeyState();
+  if (!vapidState.available || !vapidState.bundle) {
+    res.status(503).json({
+      ok: false,
+      code: 'PUSH_VAPID_NOT_CONFIGURED',
+      source: vapidState.source,
+      error: vapidState.error || 'VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY must be configured in production.',
+    });
+    return;
+  }
+  const vapid = vapidState.bundle;
   if (isPostgresReplicationEnabled() && getPgSyncDiagnostics().pendingJobs > 0) {
     await flushPgSyncQueue(1500).catch(() => null);
   }
@@ -6501,6 +6621,16 @@ app.get('/api/notifications/push/subscriptions', (_req, res) => {
 
 app.post('/api/notifications/push/subscribe', async (req, res) => {
   const actor = (req as AuthenticatedRequest).auth?.actor ?? 'OPERATOR';
+  const vapidState = getVapidKeyState();
+  if (!vapidState.available || !vapidState.bundle) {
+    res.status(503).json({
+      ok: false,
+      code: 'PUSH_VAPID_NOT_CONFIGURED',
+      source: vapidState.source,
+      error: vapidState.error || 'Cannot register Web Push subscription without persistent VAPID keys in production.',
+    });
+    return;
+  }
   const check = validateWebPushSubscriptionInput(req.body?.subscription ?? req.body);
   if (!check.valid || !check.endpoint || !check.p256dh || !check.authSecret) {
     res.status(400).json({ ok: false, error: check.error || 'Push subscription payload invalid.' });

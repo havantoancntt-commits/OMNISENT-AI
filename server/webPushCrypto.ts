@@ -80,7 +80,24 @@ function rawBase64UrlPrivateToPem(rawPrivBase64Url: string, rawPubBase64Url: str
   return keyObj.export({ format: 'pem', type: 'pkcs8' }).toString();
 }
 
-export function getOrCreateVapidKeys(): VapidKeyBundle {
+export interface VapidKeyState {
+  available: boolean;
+  bundle: VapidKeyBundle | null;
+  source: 'ENV' | 'PERSISTED_LOCAL' | 'UNCONFIGURED_BLOCKED';
+  error?: string;
+}
+
+export function isStrictServerlessProduction(env: NodeJS.ProcessEnv = process.env): boolean {
+  return (
+    Boolean(
+      env.VERCEL === '1' ||
+      env.VERCEL_ENV === 'production' ||
+      env.NODE_ENV === 'production',
+    ) && env.ALLOW_UNAUTH_DEV !== '1'
+  );
+}
+
+export function getVapidKeyState(): VapidKeyState {
   const envPub = process.env.VAPID_PUBLIC_KEY?.trim() ?? '';
   const envPriv = process.env.VAPID_PRIVATE_KEY?.trim() ?? '';
   const subjectRaw = process.env.VAPID_SUBJECT?.trim() || 'mailto:ops@omnisent.ai';
@@ -95,14 +112,35 @@ export function getOrCreateVapidKeys(): VapidKeyBundle {
         ? envPriv
         : rawBase64UrlPrivateToPem(envPriv, envPub);
       return {
-        publicKey: envPub,
-        privateKeyPem,
-        subject,
+        available: true,
         source: 'ENV',
+        bundle: {
+          publicKey: envPub,
+          privateKeyPem,
+          subject,
+          source: 'ENV',
+        },
       };
     } catch {
-      // Fall back to persisted keys if env VAPID format is malformed
+      if (isStrictServerlessProduction()) {
+        return {
+          available: false,
+          source: 'UNCONFIGURED_BLOCKED',
+          bundle: null,
+          error: 'PUSH_VAPID_NOT_CONFIGURED: VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY env key format is invalid in strict production.',
+        };
+      }
+      // Fall back to persisted keys in local dev/test if env format is invalid
     }
+  }
+
+  if (isStrictServerlessProduction()) {
+    return {
+      available: false,
+      source: 'UNCONFIGURED_BLOCKED',
+      bundle: null,
+      error: 'PUSH_VAPID_NOT_CONFIGURED: Persistent VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY environment variables are required in production.',
+    };
   }
 
   const stored = getAppStateJson<{ publicKey?: string; privateKeyPem?: string }>(
@@ -111,21 +149,37 @@ export function getOrCreateVapidKeys(): VapidKeyBundle {
   );
   if (stored.publicKey && stored.privateKeyPem) {
     return {
-      publicKey: stored.publicKey,
-      privateKeyPem: stored.privateKeyPem,
-      subject,
+      available: true,
       source: 'PERSISTED_LOCAL',
+      bundle: {
+        publicKey: stored.publicKey,
+        privateKeyPem: stored.privateKeyPem,
+        subject,
+        source: 'PERSISTED_LOCAL',
+      },
     };
   }
 
   const generated = generateVapidKeyPair();
   setAppStateJson(VAPID_KEYS_STORAGE_KEY, generated, true);
   return {
-    publicKey: generated.publicKey,
-    privateKeyPem: generated.privateKeyPem,
-    subject,
+    available: true,
     source: 'PERSISTED_LOCAL',
+    bundle: {
+      publicKey: generated.publicKey,
+      privateKeyPem: generated.privateKeyPem,
+      subject,
+      source: 'PERSISTED_LOCAL',
+    },
   };
+}
+
+export function getOrCreateVapidKeys(): VapidKeyBundle {
+  const state = getVapidKeyState();
+  if (!state.available || !state.bundle) {
+    throw new Error(state.error || 'PUSH_VAPID_NOT_CONFIGURED');
+  }
+  return state.bundle;
 }
 
 export function buildVapidAuthorizationHeader(params: {

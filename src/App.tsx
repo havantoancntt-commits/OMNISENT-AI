@@ -206,6 +206,7 @@ export default function App() {
     beginSyncPulse,
     endSyncPulse,
     broadcastSyncEvent,
+    queueOfflineAction,
   } = usePWA();
   const [cachedHydration] = useState(() => {
     if (typeof window === 'undefined') return null;
@@ -984,6 +985,54 @@ export default function App() {
       unregisterSync();
     };
   }, [registerDataSyncHandler, fetchAllState]);
+
+  const handleChangeLocale = useCallback(
+    async (nextLocale: 'vi' | 'en') => {
+      setLocale(nextLocale);
+      const idempotencyKey = `LOCALE-${nextLocale.toUpperCase()}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        await queueOfflineAction({
+          url: '/api/settings/user',
+          method: 'PUT',
+          body: { locale: nextLocale },
+          idempotencyKey,
+          operationType: 'USER_PREFERENCE_LOCALE',
+        });
+        return;
+      }
+      if (authStatus?.authEnforced && !authSession.token) {
+        return;
+      }
+      try {
+        const res = await apiFetch('/api/settings/user', {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Idempotency-Key': idempotencyKey,
+          },
+          body: JSON.stringify({ locale: nextLocale }),
+        });
+        if (res.status === 401 || res.status === 408 || res.status === 429 || res.status >= 500) {
+          await queueOfflineAction({
+            url: '/api/settings/user',
+            method: 'PUT',
+            body: { locale: nextLocale },
+            idempotencyKey,
+            operationType: 'USER_PREFERENCE_LOCALE',
+          });
+        }
+      } catch {
+        await queueOfflineAction({
+          url: '/api/settings/user',
+          method: 'PUT',
+          body: { locale: nextLocale },
+          idempotencyKey,
+          operationType: 'USER_PREFERENCE_LOCALE',
+        });
+      }
+    },
+    [setLocale, queueOfflineAction, authStatus?.authEnforced, authSession.token],
+  );
 
   // Bootstrap initial state, WebSocket telemetry stream, serverless Direct OKX WS & PWA lifecycle resume sync
   useEffect(() => {
@@ -2474,7 +2523,7 @@ export default function App() {
               >
                 <button
                   type="button"
-                  onClick={() => setLocale('vi')}
+                  onClick={() => void handleChangeLocale('vi')}
                   aria-pressed={locale === 'vi'}
                   data-testid="lang-btn-vi"
                   className={`min-h-[30px] rounded-md text-[11px] font-semibold transition-colors whitespace-nowrap ${
@@ -2487,7 +2536,7 @@ export default function App() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setLocale('en')}
+                  onClick={() => void handleChangeLocale('en')}
                   aria-pressed={locale === 'en'}
                   data-testid="lang-btn-en"
                   className={`min-h-[30px] rounded-md text-[11px] font-semibold transition-colors whitespace-nowrap ${
@@ -2895,7 +2944,7 @@ export default function App() {
                 <div className="grid grid-cols-2 gap-1.5">
                   <button
                     type="button"
-                    onClick={() => setLocale('vi')}
+                    onClick={() => void handleChangeLocale('vi')}
                     aria-pressed={locale === 'vi'}
                     data-testid="mobile-lang-btn-vi"
                     className={`min-h-[40px] rounded-lg text-xs font-semibold transition-colors ${
@@ -2908,7 +2957,7 @@ export default function App() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => setLocale('en')}
+                    onClick={() => void handleChangeLocale('en')}
                     aria-pressed={locale === 'en'}
                     data-testid="mobile-lang-btn-en"
                     className={`min-h-[40px] rounded-lg text-xs font-semibold transition-colors ${
@@ -3135,7 +3184,7 @@ export default function App() {
             );
           }
         }}
-        onToggleLocale={() => setLocale(locale === 'vi' ? 'en' : 'vi')}
+        onToggleLocale={() => void handleChangeLocale(locale === 'vi' ? 'en' : 'vi')}
         onResetSession={() => void handleResetSession()}
         onOpenEmergency={() => setEmergencyConfirmOpen(true)}
       />

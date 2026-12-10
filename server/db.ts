@@ -589,6 +589,18 @@ export function initDatabase(): void {
     );
     CREATE INDEX IF NOT EXISTS idx_regime_memories_created ON regime_memories (created_at_utc DESC);
     CREATE INDEX IF NOT EXISTS idx_regime_memories_pair ON regime_memories (symbol, market_type, created_at_utc DESC);
+
+    CREATE TABLE IF NOT EXISTS http_idempotency_keys (
+      key TEXT PRIMARY KEY,
+      method TEXT NOT NULL,
+      path TEXT NOT NULL,
+      request_hash TEXT NOT NULL,
+      status_code INTEGER NOT NULL,
+      response_json TEXT NOT NULL,
+      created_at_utc TEXT NOT NULL,
+      expires_at_utc TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_http_idempotency_exp ON http_idempotency_keys (expires_at_utc);
   `);
 
   try {
@@ -4207,6 +4219,101 @@ export function pruneExpiredCloudRecords(retentionDays = 7): {
     deletedQueue: Number(res4.changes ?? 0),
   };
 }
+
+export interface HttpIdempotencyRecord {
+  key: string;
+  method: string;
+  path: string;
+  requestHash: string;
+  statusCode: number;
+  responseJson: string;
+  createdAtUtc: string;
+  expiresAtUtc: string;
+}
+
+export function lookupHttpIdempotency(key: string): HttpIdempotencyRecord | null {
+  const cleanKey = key.trim();
+  if (!cleanKey) return null;
+  const nowIso = new Date().toISOString();
+  const row = db
+    .prepare(
+      `SELECT key, method, path, request_hash, status_code, response_json, created_at_utc, expires_at_utc
+       FROM http_idempotency_keys
+       WHERE key = ? AND expires_at_utc > ?`,
+    )
+    .get(cleanKey, nowIso) as
+    | {
+        key: string;
+        method: string;
+        path: string;
+        request_hash: string;
+        status_code: number;
+        response_json: string;
+        created_at_utc: string;
+        expires_at_utc: string;
+      }
+    | undefined;
+  if (!row) return null;
+  return {
+    key: String(row.key),
+    method: String(row.method),
+    path: String(row.path),
+    requestHash: String(row.request_hash),
+    statusCode: Number(row.status_code),
+    responseJson: String(row.response_json),
+    createdAtUtc: String(row.created_at_utc),
+    expiresAtUtc: String(row.expires_at_utc),
+  };
+}
+
+export function saveHttpIdempotency(params: {
+  key: string;
+  method: string;
+  path: string;
+  requestHash: string;
+  statusCode: number;
+  responseJson: string;
+  ttlSec?: number;
+}): HttpIdempotencyRecord {
+  const nowMs = Date.now();
+  const ttlSec = Math.max(60, Math.min(7 * 86_400, Math.round(params.ttlSec ?? 86_400)));
+  const createdAtUtc = new Date(nowMs).toISOString();
+  const expiresAtUtc = new Date(nowMs + ttlSec * 1000).toISOString();
+  const cleanKey = params.key.trim().slice(0, 200);
+  db.prepare(
+    `INSERT OR REPLACE INTO http_idempotency_keys
+     (key, method, path, request_hash, status_code, response_json, created_at_utc, expires_at_utc)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    cleanKey,
+    params.method.toUpperCase().slice(0, 12),
+    params.path.slice(0, 200),
+    params.requestHash,
+    Math.trunc(params.statusCode),
+    params.responseJson.slice(0, 262_144),
+    createdAtUtc,
+    expiresAtUtc,
+  );
+  return {
+    key: cleanKey,
+    method: params.method.toUpperCase().slice(0, 12),
+    path: params.path.slice(0, 200),
+    requestHash: params.requestHash,
+    statusCode: Math.trunc(params.statusCode),
+    responseJson: params.responseJson.slice(0, 262_144),
+    createdAtUtc,
+    expiresAtUtc,
+  };
+}
+
+export function pruneExpiredHttpIdempotencyKeys(): number {
+  const nowIso = new Date().toISOString();
+  const res = db
+    .prepare('DELETE FROM http_idempotency_keys WHERE expires_at_utc <= ?')
+    .run(nowIso);
+  return Number(res.changes ?? 0);
+}
+
 
 
 

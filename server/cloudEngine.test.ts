@@ -835,4 +835,281 @@ test('13. Cloudflare Worker reports BLOCKED when unconfigured and refuses placeh
   assert.ok(cronJson.error.includes('BLOCKED'));
 });
 
+test('14. HTTP X-Idempotency-Key deduplicates replays and rejects payload conflict with 409', async () => {
+  const key = `IDEM-SETTINGS-${Date.now()}`;
+  const firstRes = await fetch(`${baseUrl}/api/settings/user`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Idempotency-Key': key,
+    },
+    body: JSON.stringify({ locale: 'en', defaultSymbol: 'ETH/USDT' }),
+  });
+  assert.equal(firstRes.status, 200);
+  const firstJson = (await firstRes.json()) as { ok: boolean; settings: { locale: string; defaultSymbol: string } };
+  assert.equal(firstJson.ok, true);
+  assert.equal(firstJson.settings.locale, 'en');
+
+  // Change state via another request
+  const midRes = await fetch(`${baseUrl}/api/settings/user`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ locale: 'vi', defaultSymbol: 'SOL/USDT' }),
+  });
+  assert.equal(midRes.status, 200);
+
+  // Replay with SAME key & SAME body -> returns cached original response without re-mutating
+  const replayRes = await fetch(`${baseUrl}/api/settings/user`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Idempotency-Key': key,
+    },
+    body: JSON.stringify({ defaultSymbol: 'ETH/USDT', locale: 'en' }),
+  });
+  assert.equal(replayRes.status, 200);
+  assert.equal(replayRes.headers.get('x-idempotent-replay'), 'true');
+  const replayJson = (await replayRes.json()) as { settings: { locale: string; defaultSymbol: string } };
+  assert.equal(replayJson.settings.defaultSymbol, 'ETH/USDT');
+
+  // Verify stored settings were NOT overwritten back to ETH/USDT
+  const curRes = await fetch(`${baseUrl}/api/settings/user`);
+  const curJson = (await curRes.json()) as { settings: { defaultSymbol: string } };
+  assert.equal(curJson.settings.defaultSymbol, 'SOL/USDT');
+
+  // Replay with SAME key & DIFFERENT payload -> 409 Conflict
+  const conflictRes = await fetch(`${baseUrl}/api/settings/user`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Idempotency-Key': key,
+    },
+    body: JSON.stringify({ locale: 'en', defaultSymbol: 'BTC/USDT' }),
+  });
+  assert.equal(conflictRes.status, 409);
+  const conflictJson = (await conflictRes.json()) as { code: string };
+  assert.equal(conflictJson.code, 'IDEMPOTENCY_KEY_CONFLICT');
+});
+
+test('15. Strict production VAPID guard refuses local key generation and returns 503 on push endpoints', async () => {
+  const prevVercel = process.env.VERCEL;
+  const prevPub = process.env.VAPID_PUBLIC_KEY;
+  const prevPriv = process.env.VAPID_PRIVATE_KEY;
+  try {
+    process.env.VERCEL = '1';
+    delete process.env.VAPID_PUBLIC_KEY;
+    delete process.env.VAPID_PRIVATE_KEY;
+
+    const vapidRes = await fetch(`${baseUrl}/api/notifications/push/vapid-key`);
+    assert.equal(vapidRes.status, 503);
+    const vapidJson = (await vapidRes.json()) as { ok: boolean; code: string; source: string };
+    assert.equal(vapidJson.ok, false);
+    assert.equal(vapidJson.code, 'PUSH_VAPID_NOT_CONFIGURED');
+    assert.equal(vapidJson.source, 'UNCONFIGURED_BLOCKED');
+
+    const subRes = await fetch(`${baseUrl}/api/notifications/push/subscribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        endpoint: 'https://fcm.googleapis.com/fcm/send/example-blocked',
+        keys: { p256dh: 'B'.repeat(87), auth: 'A'.repeat(22) },
+      }),
+    });
+    assert.equal(subRes.status, 503);
+    const subJson = (await subRes.json()) as { code: string };
+    assert.equal(subJson.code, 'PUSH_VAPID_NOT_CONFIGURED');
+
+    const statusRes = await fetch(`${baseUrl}/api/cloud/status`);
+    assert.equal(statusRes.status, 200);
+    const statusJson = (await statusRes.json()) as { vapidConfigured: boolean; vapidSource: string };
+    assert.equal(statusJson.vapidConfigured, false);
+    assert.equal(statusJson.vapidSource, 'UNCONFIGURED_BLOCKED');
+  } finally {
+    if (prevVercel === undefined) delete process.env.VERCEL;
+    else process.env.VERCEL = prevVercel;
+    if (prevPub !== undefined) process.env.VAPID_PUBLIC_KEY = prevPub;
+    if (prevPriv !== undefined) process.env.VAPID_PRIVATE_KEY = prevPriv;
+  }
+});
+
+test('16. Distributed lock fails closed in strict prod without Redis and on simulated Upstash outage', async () => {
+  const { acquireDistributedLock, verifyRedisConnection } = await import('../server/dbAdapter.ts');
+  const prevNodeEnv = process.env.NODE_ENV;
+  const prevUpstashUrl = process.env.UPSTASH_REDIS_REST_URL;
+  const prevUpstashToken = process.env.UPSTASH_REDIS_REST_TOKEN;
+  const prevFetch = globalThis.fetch;
+
+  try {
+    process.env.NODE_ENV = 'production';
+    delete process.env.UPSTASH_REDIS_REST_URL;
+    delete process.env.UPSTASH_REDIS_REST_TOKEN;
+
+    const missingRes = await acquireDistributedLock('cloud_cron_cycle', 'test-owner', 5000);
+    assert.equal(missingRes.acquired, false);
+    assert.equal(missingRes.degraded, true);
+    assert.equal(missingRes.reason, 'REDIS_NOT_CONFIGURED_IN_PRODUCTION');
+
+    // Simulate Upstash 503 outage
+    process.env.UPSTASH_REDIS_REST_URL = 'https://mock-upstash.example.com';
+    process.env.UPSTASH_REDIS_REST_TOKEN = 'test-upstash-secret-token-123';
+    globalThis.fetch = (async () => new Response('Service Unavailable', { status: 503 })) as typeof fetch;
+
+    const outageLock = await acquireDistributedLock('cloud_cron_cycle', 'test-owner', 5000);
+    assert.equal(outageLock.acquired, false);
+    assert.equal(outageLock.backend, 'redis_rest');
+    assert.equal(outageLock.degraded, true);
+    assert.equal(outageLock.reason, 'REDIS_OUTAGE');
+
+    const probe = await verifyRedisConnection(500);
+    assert.equal(probe.configured, true);
+    assert.equal(probe.connected, false);
+    assert.ok(probe.error?.includes('503'));
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+    if (prevUpstashUrl === undefined) delete process.env.UPSTASH_REDIS_REST_URL;
+    else process.env.UPSTASH_REDIS_REST_URL = prevUpstashUrl;
+    if (prevUpstashToken === undefined) delete process.env.UPSTASH_REDIS_REST_TOKEN;
+    else process.env.UPSTASH_REDIS_REST_TOKEN = prevUpstashToken;
+  }
+});
+
+test('17. Cloudflare Worker /health performs active D1/KV/backend probes cleanly without leaking CRON_SECRET', async () => {
+  const workerMod = await import('../cloudflare/worker.ts');
+  const worker = workerMod.default;
+  const ctx = { waitUntil: () => {} };
+  const prevFetch = globalThis.fetch;
+  const secretValue = 'super-secret-cf-cron-token-999';
+
+  try {
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (u === 'https://prod.omnisent.example/api/health') {
+        return new Response(JSON.stringify({ status: 'OK' }), { status: 200 });
+      }
+      return new Response('Not found', { status: 404 });
+    }) as typeof fetch;
+
+    const kvMap = new Map<string, string>();
+    const readyRes = await worker.fetch(
+      new Request('https://worker.example.com/health'),
+      {
+        APP_ORIGIN: 'https://prod.omnisent.example',
+        CRON_SECRET: secretValue,
+        OMNISENT_D1: {
+          prepare: () => {
+            const stmt = {
+              bind: () => stmt,
+              run: async <T = unknown>() => ({ success: true, results: [] as T[] }),
+              all: async <T = unknown>() => ({ success: true, results: [{ ok: 1 }] as unknown as T[] }),
+            };
+            return stmt;
+          },
+        },
+        CACHE_KV: {
+          get: async (k: string) => kvMap.get(k) ?? null,
+          put: async (k: string, v: string) => {
+            kvMap.set(k, v);
+          },
+        },
+      },
+      ctx,
+    );
+    const readyText = await readyRes.text();
+    assert.ok(!readyText.includes(secretValue));
+    const readyBody = JSON.parse(readyText) as {
+      status: string;
+      zeroVpsReadiness: string;
+      probes: { d1: { ok: boolean }; kv: { ok: boolean }; backend: { ok: boolean } };
+    };
+    assert.equal(readyBody.status, 'READY');
+    assert.equal(readyBody.zeroVpsReadiness, 'READY');
+    assert.equal(readyBody.probes.d1.ok, true);
+    assert.equal(readyBody.probes.kv.ok, true);
+    assert.equal(readyBody.probes.backend.ok, true);
+
+    // Degraded state when KV read-back fails
+    const degradedRes = await worker.fetch(
+      new Request('https://worker.example.com/health'),
+      {
+        APP_ORIGIN: 'https://prod.omnisent.example',
+        CRON_SECRET: secretValue,
+        OMNISENT_D1: {
+          prepare: () => {
+            const stmt = {
+              bind: () => stmt,
+              run: async <T = unknown>() => ({ success: true, results: [] as T[] }),
+              all: async <T = unknown>() => ({ success: true, results: [{ ok: 1 }] as unknown as T[] }),
+            };
+            return stmt;
+          },
+        },
+        CACHE_KV: {
+          get: async () => 'stale-wrong-value',
+          put: async () => {},
+        },
+      },
+      ctx,
+    );
+    const degradedBody = (await degradedRes.json()) as {
+      status: string;
+      probes: { kv: { ok: boolean } };
+    };
+    assert.equal(degradedBody.status, 'DEGRADED');
+    assert.equal(degradedBody.probes.kv.ok, false);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('18. Production config validator fails on missing env vars and passes clean config without leaking secret values', async () => {
+  const { verifyProductionConfiguration } = await import('../scripts/verify-prod-config.mjs');
+  const os = await import('node:os');
+
+  const failReport = verifyProductionConfiguration({
+    rootDir: process.cwd(),
+    env: {},
+    strict: true,
+  });
+  assert.equal(failReport.ok, false);
+  assert.ok(failReport.blockers.length >= 10);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'omnisent-cfg-ok-'));
+  try {
+    fs.mkdirSync(path.join(tmpRoot, 'cloudflare'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpRoot, 'cloudflare', 'wrangler.toml'),
+      'APP_ORIGIN = "https://omnisent-prod.example"\ndatabase_id = "11111111-2222-3333-4444-555555555555"\nid = "abcdef0123456789abcdef0123456789"\n',
+      'utf8',
+    );
+    fs.writeFileSync(path.join(tmpRoot, 'vercel.json'), '{"rewrites":[]}', 'utf8');
+
+    const secretSentinel = 'SECRET_VALUE_MUST_NEVER_APPEAR_IN_OUTPUT';
+    const okReport = verifyProductionConfiguration({
+      rootDir: tmpRoot,
+      strict: true,
+      env: {
+        DATABASE_URL: `postgres://user:${secretSentinel}@db.neon.tech/omnisent`,
+        UPSTASH_REDIS_REST_URL: 'https://redis.upstash.example',
+        UPSTASH_REDIS_REST_TOKEN: secretSentinel,
+        CRON_SECRET: secretSentinel,
+        VAPID_PUBLIC_KEY: 'B'.repeat(87),
+        VAPID_PRIVATE_KEY: secretSentinel,
+        VAULT_ENCRYPTION_KEY: secretSentinel,
+        OMNISENT_ADMIN_TOKEN: secretSentinel,
+        ALLOWED_ORIGIN: 'https://omnisent-prod.example',
+        ALLOW_UNAUTH_DEV: '0',
+        OMNISENT_LIVE_EXECUTION_ENABLED: 'false',
+      },
+    });
+    assert.equal(okReport.ok, true);
+    assert.equal(okReport.blockers.length, 0);
+    assert.ok(!JSON.stringify(okReport).includes(secretSentinel));
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+
 

@@ -564,8 +564,9 @@ export function apiCorsMiddleware(): express.RequestHandler {
         res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
         res.setHeader(
           'Access-Control-Allow-Headers',
-          'Content-Type, Authorization, X-Admin-Token, X-Cron-Secret, X-Request-Id, Idempotency-Key',
+          'Content-Type, Authorization, X-Admin-Token, X-Cron-Secret, X-Request-Id, Idempotency-Key, X-Idempotency-Key',
         );
+        res.setHeader('Access-Control-Expose-Headers', 'X-Request-Id, X-Idempotent-Replay');
       } else {
         if (req.method === 'OPTIONS') {
           res.status(403).json({ error: 'CORS origin denied.' });

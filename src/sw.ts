@@ -196,10 +196,17 @@ sw.addEventListener('sync', (event: Event) => {
   syncEvent.waitUntil(
     (async () => {
       const res = await flushOfflineOutbox();
-      if (res.synced > 0 && typeof BroadcastChannel !== 'undefined') {
+      if (typeof BroadcastChannel !== 'undefined') {
         try {
           const ch = new BroadcastChannel('omnisent-pwa-sync-v1');
-          ch.postMessage({ type: 'FORCE_SYNC', ts: Date.now(), outboxSynced: res.synced });
+          ch.postMessage({
+            type: res.synced > 0 ? 'FORCE_SYNC' : 'OUTBOX_UPDATED',
+            ts: Date.now(),
+            outboxSynced: res.synced,
+            requiresLogin: res.requiresLogin,
+            conflict: res.conflict,
+            deadLetter: res.deadLetter,
+          });
           ch.close();
         } catch {
           // ignore
