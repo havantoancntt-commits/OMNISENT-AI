@@ -364,7 +364,13 @@ function stableJsonString(val: unknown): string {
   return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJsonString(rec[k])}`).join(',')}}`;
 }
 
+const isVercelRuntime = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
+
 let lastIdemPruneMs = 0;
+
+type IdempotentLocals = {
+  __recordIdempotency?: (body: unknown) => void;
+};
 
 function httpIdempotencyMiddleware(
   req: express.Request,
@@ -421,28 +427,32 @@ function httpIdempotencyMiddleware(
 
       const originalJson = res.json.bind(res);
       let recorded = false;
-      res.json = ((body: unknown) => {
-        if (!recorded) {
-          recorded = true;
-          const status = res.statusCode || 200;
-          if (status >= 200 && status < 500 && status !== 401 && status !== 403 && status !== 429) {
-            try {
-              const serialized = JSON.stringify(body ?? {});
-              const rec = saveHttpIdempotency({
-                key: storageKey,
-                method,
-                path: fullPath,
-                requestHash,
-                statusCode: status,
-                responseJson: serialized,
-                ttlSec: 86_400,
-              });
-              void saveDistributedIdempotency(rec, 86_400).catch(() => false);
-            } catch {
-              // ignore non-serializable idempotency response capture
-            }
+      const recordResponsePayload = (body: unknown) => {
+        if (recorded) return;
+        recorded = true;
+        const status = res.statusCode || 200;
+        if (status >= 200 && status < 500 && status !== 401 && status !== 403 && status !== 429) {
+          try {
+            const serialized = JSON.stringify(body ?? {});
+            const rec = saveHttpIdempotency({
+              key: storageKey,
+              method,
+              path: fullPath,
+              requestHash,
+              statusCode: status,
+              responseJson: serialized,
+              ttlSec: 86_400,
+            });
+            void saveDistributedIdempotency(rec, 86_400).catch(() => false);
+          } catch {
+            // ignore non-serializable idempotency response capture
           }
         }
+      };
+
+      (res.locals as IdempotentLocals).__recordIdempotency = recordResponsePayload;
+      res.json = ((body: unknown) => {
+        recordResponsePayload(body);
         return originalJson(body);
       }) as express.Response['json'];
 
@@ -585,7 +595,7 @@ app.use('/api', async (req, res, next) => {
   // Fast gzip compression for JSON payloads >= 1536 bytes on Node runtimes when client accepts gzip
   const acceptEnc = String(req.headers['accept-encoding'] || '');
   if (
-    !process.env.VERCEL &&
+    !isVercelRuntime &&
     acceptEnc.includes('gzip') &&
     req.path !== '/ai/copilot/stream'
   ) {
@@ -599,6 +609,8 @@ app.use('/api', async (req, res, next) => {
         return originalJson(body);
       }
       try {
+        // Ensure idempotency capture sees the uncompressed JSON payload before gzip short-circuiting
+        (res.locals as IdempotentLocals).__recordIdempotency?.(body);
         const compressed = zlib.gzipSync(Buffer.from(serialized, 'utf8'), { level: 1 });
         res.setHeader('Content-Type', 'application/json; charset=utf-8');
         res.setHeader('Content-Encoding', 'gzip');
@@ -1785,6 +1797,10 @@ app.get('/api/market/liquidation-radar', async (req, res) => {
   const symbol = String(req.query.symbol || 'BTC/USDT');
   const marketType = (String(req.query.marketType || 'PERPETUAL') as MarketType);
   const interval = String(req.query.interval || '1h');
+  if (!isValidMarketInterval(interval)) {
+    res.status(400).json({ code: 'INVALID_INTERVAL', error: `Khung thời gian '${interval}' không được hỗ trợ.` });
+    return;
+  }
   const exchange = req.query.exchange ? String(req.query.exchange) : undefined;
   const [{ candles, status, source }, book] = await Promise.all([
     marketFeed.getCandles(symbol, marketType, interval, exchange),
@@ -5256,35 +5272,49 @@ app.post('/api/orders', async (req, res) => {
         actor,
         smartPlan,
       });
-      if (!liveFillResult.ok || !liveFillResult.position) {
+      if (!liveFillResult.ok) {
         res.status(400).json({
           error: liveFillResult.error || 'Sàn hoặc Risk Engine từ chối lệnh Live.',
           riskCheck: liveFillResult.riskCheck,
         });
         return;
       }
-      releaseRejectedIdempotencyKey(liveFillResult.orderRecord.idempotencyKey);
-      openPositionAtomically({
-        order: liveFillResult.orderRecord,
-        position: liveFillResult.position,
-        feeUsd: liveFillResult.feeUsd,
-        auditActor: actor,
-        auditAction: 'LIVE_EXCHANGE_ORDER_FILLED',
-        auditDetails: `Khớp lệnh LIVE (${exRecord.id.toUpperCase()} ${exRecord.environment}) ${orderReq.side} ${liveFillResult.executedQty} ${orderReq.symbol} @ $${liveFillResult.executedPrice} · ExchangeOrderId=${liveFillResult.exchangeOrderId ?? 'N/A'}`,
-      });
-      for (const evt of liveFillResult.events) {
-        appendOrderStateEvent(evt);
+      if (liveFillResult.position) {
+        releaseRejectedIdempotencyKey(liveFillResult.orderRecord.idempotencyKey);
+        openPositionAtomically({
+          order: liveFillResult.orderRecord,
+          position: liveFillResult.position,
+          feeUsd: liveFillResult.feeUsd,
+          auditActor: actor,
+          auditAction: 'LIVE_EXCHANGE_ORDER_FILLED',
+          auditDetails: `Khớp lệnh LIVE (${exRecord.id.toUpperCase()} ${exRecord.environment}) ${orderReq.side} ${liveFillResult.executedQty} ${orderReq.symbol} @ $${liveFillResult.executedPrice} · ExchangeOrderId=${liveFillResult.exchangeOrderId ?? 'N/A'}`,
+        });
+        for (const evt of liveFillResult.events) {
+          appendOrderStateEvent(evt);
+        }
+        marketFeed.setPinnedPairs(getOpenPositions());
+        notifyOrderEventAsync({
+          action: 'OPENED',
+          symbol: orderReq.symbol,
+          side: orderReq.side,
+          quantity: liveFillResult.executedQty,
+          price: liveFillResult.executedPrice,
+          venue: 'LIVE_EXCHANGE',
+          exchange: exRecord.id,
+        });
+      } else {
+        insertOrder(liveFillResult.orderRecord);
+        for (const evt of liveFillResult.events) {
+          appendOrderStateEvent(evt);
+        }
+        appendAuditLog({
+          category: 'ORDER',
+          severity: 'INFO',
+          actor,
+          action: 'LIVE_EXCHANGE_ORDER_ACKNOWLEDGED',
+          details: `Lệnh LIVE (${exRecord.id.toUpperCase()} ${exRecord.environment}) ${orderReq.side} ${orderReq.quantity} ${orderReq.symbol} đang chờ khớp trên sàn · ExchangeOrderId=${liveFillResult.exchangeOrderId ?? 'N/A'}`,
+        });
       }
-      marketFeed.setPinnedPairs(getOpenPositions());
-      notifyOrderEventAsync({
-        action: 'OPENED',
-        symbol: orderReq.symbol,
-        side: orderReq.side,
-        quantity: liveFillResult.executedQty,
-        price: liveFillResult.executedPrice,
-        venue: 'LIVE_EXCHANGE',
-        exchange: exRecord.id,
-      });
     } catch (liveErr) {
       res.status(403).json({
         error:
@@ -5335,7 +5365,7 @@ app.post('/api/orders', async (req, res) => {
     executionVenue: liveFillResult ? 'LIVE_EXCHANGE' : 'PAPER_SIMULATOR',
     isSimulated: !liveFillResult,
     lifecycleState: liveFillResult ? liveFillResult.lifecycleState : filled!.lifecycleState,
-    position: liveFillResult ? liveFillResult.position! : filled!.position,
+    position: liveFillResult ? (liveFillResult.position ?? null) : filled!.position,
     ticker,
     riskCheck,
     smartExecutionPlan: liveFillResult ? (liveFillResult.smartPlan ?? null) : (filled!.smartPlan ?? null),
@@ -5705,6 +5735,10 @@ app.post('/api/backtest', async (req, res) => {
     const body = req.body as Partial<BacktestConfig> & { exchange?: string };
     const symbol = String(body.symbol || 'BTC/USDT');
     const timeframe = String(body.timeframe || '1h');
+    if (!isValidMarketInterval(timeframe)) {
+      res.status(400).json({ code: 'INVALID_INTERVAL', error: `Khung thời gian '${timeframe}' không được hỗ trợ.` });
+      return;
+    }
     const marketType = (body.marketType || 'PERPETUAL') as MarketType;
     const exchange = body.exchange ? String(body.exchange) : undefined;
 
@@ -5767,6 +5801,10 @@ app.post('/api/backtest/benchmark', async (req, res) => {
     const body = req.body as Partial<BacktestConfig> & { exchange?: string };
     const symbol = String(body.symbol || 'BTC/USDT');
     const timeframe = String(body.timeframe || '1h');
+    if (!isValidMarketInterval(timeframe)) {
+      res.status(400).json({ code: 'INVALID_INTERVAL', error: `Khung thời gian '${timeframe}' không được hỗ trợ.` });
+      return;
+    }
     const marketType = (body.marketType || 'PERPETUAL') as MarketType;
     const exchange = body.exchange ? String(body.exchange) : undefined;
 
@@ -5823,6 +5861,10 @@ app.post('/api/backtest/optimize', async (req, res) => {
     const body = req.body as Partial<BacktestConfig> & { exchange?: string };
     const symbol = String(body.symbol || 'BTC/USDT');
     const timeframe = String(body.timeframe || '1h');
+    if (!isValidMarketInterval(timeframe)) {
+      res.status(400).json({ code: 'INVALID_INTERVAL', error: `Khung thời gian '${timeframe}' không được hỗ trợ.` });
+      return;
+    }
     const marketType = (body.marketType || 'PERPETUAL') as MarketType;
     const exchange = body.exchange ? String(body.exchange) : undefined;
 
@@ -6940,7 +6982,7 @@ app.get('/api/sync/workspace-export', (_req, res) => {
   };
   const integrityHash = crypto
     .createHash('sha256')
-    .update(JSON.stringify(payload), 'utf8')
+    .update(stableJsonString(payload), 'utf8')
     .digest('hex');
   res.json({
     ...payload,
@@ -6966,20 +7008,35 @@ app.post('/api/sync/workspace-import', (req, res) => {
     return;
   }
 
-  if (typeof body.integrityHash === 'string' && body.integrityHash.trim().length > 0) {
-    const { integrityHash: providedHash, ...unsignedPayload } = body;
-    const expectedHash = crypto
-      .createHash('sha256')
-      .update(JSON.stringify(unsignedPayload), 'utf8')
-      .digest('hex');
-    if (providedHash.trim().toLowerCase() !== expectedHash) {
-      res.status(400).json({
-        ok: false,
-        code: 'INTEGRITY_MISMATCH',
-        error: 'Chữ ký SHA-256 của Workspace Snapshot không khớp — từ chối khôi phục.',
-      });
-      return;
-    }
+  const providedHash = typeof body.integrityHash === 'string' ? body.integrityHash.trim().toLowerCase() : '';
+  if (!/^[a-f0-9]{64}$/.test(providedHash)) {
+    res.status(400).json({
+      ok: false,
+      code: 'INTEGRITY_SIGNATURE_REQUIRED',
+      error: 'Thiếu hoặc sai định dạng chữ ký SHA-256 (integrityHash) của Workspace Snapshot.',
+    });
+    return;
+  }
+
+  const { integrityHash: _omitted, ...unsignedPayload } = body;
+  const expectedCanonicalHash = crypto
+    .createHash('sha256')
+    .update(stableJsonString(unsignedPayload), 'utf8')
+    .digest('hex');
+  const expectedLegacyHash = crypto
+    .createHash('sha256')
+    .update(JSON.stringify(unsignedPayload), 'utf8')
+    .digest('hex');
+  const validHash =
+    timingSafeTokenEqual(expectedCanonicalHash, providedHash) ||
+    timingSafeTokenEqual(expectedLegacyHash, providedHash);
+  if (!validHash) {
+    res.status(400).json({
+      ok: false,
+      code: 'INTEGRITY_MISMATCH',
+      error: 'Chữ ký SHA-256 của Workspace Snapshot không khớp — từ chối khôi phục.',
+    });
+    return;
   }
 
   if (body.riskConfig && typeof body.riskConfig === 'object') {
@@ -7690,7 +7747,6 @@ async function startServer() {
   })();
 }
 
-const isVercelRuntime = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
 if (!isVercelRuntime && !process.env.OMNISENT_SKIP_LISTEN) {
   startServer().catch((err) => {
     console.error('Failed to start OMNISENT AI server:', err);

@@ -9827,6 +9827,155 @@ test('Stage B Offline Outbox: 7-state FSM, Retry-After/backoff, 401 resume, 409 
   }
 });
 
+test('calculateRSI returns neutral 50 on completely flat zero-variance closes', () => {
+  const flatCloses = new Array(25).fill(100);
+  const rsi = calculateRSI(flatCloses, 14);
+  assert.equal(rsi[14], 50);
+  assert.equal(rsi[rsi.length - 1], 50);
+});
+
+test('runBacktest sanitizes malformed NaN/zero candles and prevents NaN/Infinity equity corruption', () => {
+  const now = 1_710_000_000_000;
+  const cleanCandles = Array.from({ length: 65 }, (_, idx) => {
+    const base = 60_000 + Math.sin(idx / 5) * 800 + idx * 30;
+    return {
+      timestamp: now + idx * 3_600_000,
+      open: base - 50,
+      high: base + 180,
+      low: base - 160,
+      close: base,
+      volume: 1200 + idx * 10,
+    };
+  });
+  // Inject corrupt bars (NaN close, negative open, inverted high/low)
+  const dirtyCandles = [...cleanCandles];
+  dirtyCandles.splice(10, 0, {
+    timestamp: now + 999,
+    open: -50,
+    high: 100,
+    low: 200,
+    close: NaN,
+    volume: -10,
+  });
+  dirtyCandles.splice(28, 0, {
+    timestamp: now + 1999,
+    open: 0,
+    high: Infinity,
+    low: -Infinity,
+    close: 0,
+    volume: NaN,
+  });
+
+  const res = runBacktest(
+    dirtyCandles,
+    {
+      symbol: 'BTC/USDT',
+      timeframe: '1h',
+      strategyId: 'INSTITUTIONAL_ALPHA_ENSEMBLE',
+      marketType: 'PERPETUAL',
+      initialCapitalUsd: 10_000,
+      riskPerTradePct: 0.5,
+      leverage: 2,
+      feeRateBps: 5,
+      slippageBps: 3,
+      fundingRatePer8hPct: 0.01,
+      stopLossAtrMult: 1.5,
+      takeProfitAtrMult: 2.5,
+      monteCarloRuns: 20,
+    },
+    'TEST_DIRTY_SERIES',
+  );
+  assert.equal(res.candleCount, 65);
+  assert.equal(Number.isFinite(res.netProfitUsd), true);
+  assert.equal(Number.isFinite(res.sharpeRatio), true);
+  assert.equal(Number.isFinite(res.profitFactor), true);
+  assert.equal(Number.isFinite(res.maxDrawdownPct), true);
+  for (const pt of res.equityCurve) {
+    assert.equal(Number.isFinite(pt.equityUsd), true);
+  }
+
+  assert.throws(() =>
+    runBacktest(
+      dirtyCandles.slice(0, 12),
+      {
+        symbol: 'BTC/USDT',
+        timeframe: '1h',
+        strategyId: 'INSTITUTIONAL_ALPHA_ENSEMBLE',
+        marketType: 'PERPETUAL',
+        initialCapitalUsd: 10_000,
+        riskPerTradePct: 0.5,
+        leverage: 2,
+        feeRateBps: 5,
+        slippageBps: 3,
+        fundingRatePer8hPct: 0.01,
+        stopLossAtrMult: 1.5,
+        takeProfitAtrMult: 2.5,
+        monteCarloRuns: 20,
+      },
+      'SHORT_SERIES',
+    ),
+  );
+});
+
+test('Multi-Agent Pipeline rejects fabricated/missing/stale/crossed-book inputs without emitting active trades', () => {
+  const now = Date.now();
+  const baseCandles = makeTestCandles('BTC/USDT', 57_000, 60, 3_600_000, now);
+  const lastClose = baseCandles[baseCandles.length - 1].close;
+  const staleTicker = makeValidTicker({
+    symbol: 'BTC/USDT',
+    lastPrice: lastClose,
+    bidPrice: lastClose - 5,
+    askPrice: lastClose + 5,
+    timestampUtc: now - 120_000,
+    dataStatus: 'STALE',
+  });
+
+  // Case 1: Stale ticker must veto
+  const staleRes = runMultiAgentDecisionPipeline({
+    ticker: staleTicker,
+    candles: baseCandles,
+    orderBook: {
+      symbol: 'BTC/USDT',
+      exchange: 'Binance',
+      bids: [{ price: lastClose - 5, quantity: 10, totalUsd: (lastClose - 5) * 10 }],
+      asks: [{ price: lastClose + 5, quantity: 10, totalUsd: (lastClose + 5) * 10 }],
+      spreadBps: 1.75,
+      imbalanceRatio: 0,
+      timestampUtc: now,
+      dataStatus: 'LIVE_EXCHANGE',
+    },
+    riskConfig: DEFAULT_RISK_CONFIG,
+    riskContext: makeBaseContext({ tradingMode: 'SEMI_AUTO' }),
+    agents: createInitialAgentRegistry(),
+  });
+  assert.equal(staleRes.direction, 'NO_TRADE');
+  assert.equal(staleRes.state, 'REJECTED');
+  assert.equal(staleRes.riskCheck.approved, false);
+
+  // Case 2: Crossed / corrupted orderbook (bid >= ask) must NOT approve trade
+  const crossedBookRes = runMultiAgentDecisionPipeline({
+    ticker: { ...staleTicker, timestampUtc: now, dataStatus: 'LIVE_EXCHANGE' },
+    candles: baseCandles,
+    orderBook: {
+      symbol: 'BTC/USDT',
+      exchange: 'Binance',
+      bids: [{ price: lastClose + 200, quantity: 10, totalUsd: (lastClose + 200) * 10 }],
+      asks: [{ price: lastClose - 100, quantity: 10, totalUsd: (lastClose - 100) * 10 }],
+      spreadBps: -50,
+      imbalanceRatio: 0,
+      timestampUtc: now,
+      dataStatus: 'UNAVAILABLE',
+    },
+    riskConfig: DEFAULT_RISK_CONFIG,
+    riskContext: makeBaseContext({ tradingMode: 'SEMI_AUTO' }),
+    agents: createInitialAgentRegistry(),
+  });
+  assert.equal(crossedBookRes.direction, 'NO_TRADE');
+  assert.equal(crossedBookRes.state, 'REJECTED');
+  assert.equal(crossedBookRes.riskCheck.approved, false);
+});
+
+
 
 
 

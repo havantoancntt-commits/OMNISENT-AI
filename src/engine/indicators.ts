@@ -79,7 +79,12 @@ export function calculateRSI(closesRaw: number[], period = 14): number[] {
 
   let avgGain = gainSum / period;
   let avgLoss = lossSum / period;
-  result[period] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+  result[period] =
+    avgGain === 0 && avgLoss === 0
+      ? 50
+      : avgLoss === 0
+        ? 100
+        : 100 - 100 / (1 + avgGain / avgLoss);
 
   for (let i = period + 1; i < closes.length; i++) {
     const diff = closes[i] - closes[i - 1];
@@ -87,7 +92,12 @@ export function calculateRSI(closesRaw: number[], period = 14): number[] {
     const loss = diff < 0 ? Math.abs(diff) : 0;
     avgGain = (avgGain * (period - 1) + gain) / period;
     avgLoss = (avgLoss * (period - 1) + loss) / period;
-    result[i] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+    result[i] =
+      avgGain === 0 && avgLoss === 0
+        ? 50
+        : avgLoss === 0
+          ? 100
+          : 100 - 100 / (1 + avgGain / avgLoss);
   }
 
   return result;

@@ -1111,5 +1111,248 @@ test('18. Production config validator fails on missing env vars and passes clean
   }
 });
 
+test('19. Workspace import enforces signature presence & canonical key-order immunity, and gzip responses preserve HTTP idempotency replay', async () => {
+  const prevAdmin = process.env.OMNISENT_ADMIN_TOKEN;
+  process.env.OMNISENT_ADMIN_TOKEN = 'test-admin-sync-secret';
+  try {
+    // 1. Missing integrityHash must fail closed with 400 INTEGRITY_SIGNATURE_REQUIRED
+    const missingSigRes = await fetch(`${baseUrl}/api/sync/workspace-import`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-admin-token': 'test-admin-sync-secret',
+      },
+      body: JSON.stringify({
+        riskConfig: { riskPerTradePct: 0.5 },
+      }),
+    });
+    assert.equal(missingSigRes.status, 400);
+    const missingSigJson = (await missingSigRes.json()) as { code: string };
+    assert.equal(missingSigJson.code, 'INTEGRITY_SIGNATURE_REQUIRED');
+
+    // 2. Key-reordered exported snapshot validates identically via canonical stableJsonString
+    const exportRes = await fetch(`${baseUrl}/api/sync/workspace-export`, {
+      headers: { 'x-admin-token': 'test-admin-sync-secret' },
+    });
+    assert.equal(exportRes.status, 200);
+    const exp = (await exportRes.json()) as Record<string, unknown>;
+    const reorderedKeys = Object.keys(exp).reverse();
+    const reorderedBody: Record<string, unknown> = {};
+    for (const k of reorderedKeys) {
+      reorderedBody[k] = exp[k];
+    }
+
+    const reorderedRes = await fetch(`${baseUrl}/api/sync/workspace-import`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-admin-token': 'test-admin-sync-secret',
+      },
+      body: JSON.stringify(reorderedBody),
+    });
+    assert.equal(reorderedRes.status, 200);
+    const reorderedJson = (await reorderedRes.json()) as { ok: boolean };
+    assert.equal(reorderedJson.ok, true);
+
+    // 3. Large (>= 1536 bytes) gzip-encoded response still records X-Idempotency-Key for replay
+    const tasks = dbModule.listCloudTasks();
+    assert.ok(tasks.length > 0);
+    const idemKey = `gzip-idem-${Date.now()}`;
+    const firstGzipRes = await fetch(`${baseUrl}/api/cloud/tasks`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept-Encoding': 'gzip',
+        'x-admin-token': 'test-admin-sync-secret',
+        'X-Idempotency-Key': idemKey,
+      },
+      body: JSON.stringify({ taskId: tasks[0].id, enabled: tasks[0].enabled }),
+    });
+    assert.equal(firstGzipRes.status, 200);
+    const firstGzipBody = (await firstGzipRes.json()) as { ok: boolean; tasks: unknown[] };
+    assert.equal(firstGzipBody.ok, true);
+
+    const replayRes = await fetch(`${baseUrl}/api/cloud/tasks`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept-Encoding': 'gzip',
+        'x-admin-token': 'test-admin-sync-secret',
+        'X-Idempotency-Key': idemKey,
+      },
+      body: JSON.stringify({ taskId: tasks[0].id, enabled: tasks[0].enabled }),
+    });
+    assert.equal(replayRes.status, 200);
+    assert.equal(replayRes.headers.get('x-idempotent-replay'), 'true');
+  } finally {
+    if (prevAdmin === undefined) delete process.env.OMNISENT_ADMIN_TOKEN;
+    else process.env.OMNISENT_ADMIN_TOKEN = prevAdmin;
+  }
+});
+
+test('20. Market liquidation-radar and backtest routes reject unsupported intervals with 400 INVALID_INTERVAL', async () => {
+  const radarRes = await fetch(`${baseUrl}/api/market/liquidation-radar?symbol=BTC/USDT&interval=999d`);
+  assert.equal(radarRes.status, 400);
+  const radarJson = (await radarRes.json()) as { code: string };
+  assert.equal(radarJson.code, 'INVALID_INTERVAL');
+
+  for (const endpoint of ['/api/backtest', '/api/backtest/benchmark', '/api/backtest/optimize']) {
+    const res = await fetch(`${baseUrl}${endpoint}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ symbol: 'BTC/USDT', timeframe: 'invalid_tf' }),
+    });
+    assert.equal(res.status, 400);
+    const json = (await res.json()) as { code: string };
+    assert.equal(json.code, 'INVALID_INTERVAL');
+  }
+});
+
+test('21. LiveExchangeExecutionAdapter maps resting NEW LIMIT orders to ACKNOWLEDGED/OPEN and only creates filled positions when venue fills', async () => {
+  const {
+    LiveExchangeExecutionAdapter,
+    armLiveExecutionGate,
+    disarmLiveExecutionGate,
+  } = await import('./executionAdapter.ts');
+  const { DEFAULT_RISK_CONFIG } = await import('../src/engine/riskEngine.ts');
+  const prevFetch = globalThis.fetch;
+  try {
+    const nowMs = Date.now();
+    armLiveExecutionGate({
+      exchangeId: 'binance',
+      exchanges: [
+        {
+          id: 'binance',
+          name: 'Binance',
+          connectionStatus: 'CONNECTED',
+          apiStatus: 'OPERATIONAL',
+          supportedMarkets: ['SPOT', 'PERPETUAL'],
+          wsStatus: 'CONNECTED',
+          apiLatencyMs: 25,
+          lastSyncUtc: new Date(nowMs).toISOString(),
+          dataHealth: 'HEALTHY',
+          makerFeeBps: 2,
+          takerFeeBps: 5,
+          hasApiKeyConfigured: true,
+          maskedApiKey: 'test***',
+          environment: 'TESTNET',
+          verificationStatus: 'VERIFIED_TESTNET',
+          lastVerifiedUtc: new Date(nowMs).toISOString(),
+          verificationNote: 'Testnet verified',
+          accountEquitySummaryUsd: 10_000,
+          permissions: {
+            read: true,
+            spotTrade: true,
+            futuresTrade: true,
+            withdrawalBlocked: true,
+          },
+        },
+      ],
+      actor: 'TEST_ADMIN',
+      ttlMinutes: 10,
+      nowMs,
+    });
+
+    const adapter = new LiveExchangeExecutionAdapter();
+    const baseOrderReq = {
+      idempotencyKey: `live-test-${nowMs}`,
+      symbol: 'BTC/USDT',
+      exchange: 'binance',
+      marketType: 'PERPETUAL' as const,
+      side: 'LONG' as const,
+      orderType: 'LIMIT' as const,
+      entryPrice: 95000,
+      stopLoss: 93000,
+      takeProfit: 99000,
+      leverage: 2,
+      tickerTimestampUtc: nowMs,
+      dataStatus: 'LIVE_EXCHANGE' as const,
+      mode: 'LIVE' as const,
+      nowMs,
+    };
+    const portfolio = dbModule.getPortfolioSummary();
+    const riskContext = {
+      accountEquityUsd: portfolio.totalEquityUsd,
+      availableBalanceUsd: portfolio.availableBalanceUsd,
+      dailyPnlPct: 0,
+      weeklyPnlPct: 0,
+      currentDrawdownPct: portfolio.currentDrawdownPct,
+      portfolio,
+      openPositions: [],
+      tradingMode: 'SEMI_AUTO' as const,
+      recentIdempotencyKeys: [],
+    };
+
+    // Resting NEW LIMIT response -> must remain ACKNOWLEDGED / OPEN with no fabricated filled position
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          orderId: 987654,
+          status: 'NEW',
+          price: '95000',
+          executedQty: '0',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )) as typeof fetch;
+
+    const restingRes = await adapter.executeOrder({
+      orderRequest: baseOrderReq,
+      riskConfig: DEFAULT_RISK_CONFIG,
+      riskContext,
+      credentials: {
+        exchangeId: 'binance',
+        environment: 'TESTNET',
+        apiKey: 'test-key',
+        apiSecret: 'test-secret',
+        withdrawalBlocked: true,
+      },
+      actor: 'TEST_ADMIN',
+    });
+    assert.equal(restingRes.ok, true);
+    assert.equal(restingRes.lifecycleState, 'ACKNOWLEDGED');
+    assert.equal(restingRes.orderRecord.status, 'OPEN');
+    assert.equal(restingRes.executedQty, 0);
+    assert.equal(restingRes.position, undefined);
+
+    // Confirmed FILLED MARKET response -> transitions to FILLED and constructs Position
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          orderId: 987655,
+          status: 'FILLED',
+          avgPrice: '95120',
+          executedQty: '0.025',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )) as typeof fetch;
+
+    const filledRes = await adapter.executeOrder({
+      orderRequest: {
+        ...baseOrderReq,
+        idempotencyKey: `live-fill-${nowMs}`,
+        orderType: 'MARKET',
+      },
+      riskConfig: DEFAULT_RISK_CONFIG,
+      riskContext,
+      credentials: {
+        exchangeId: 'binance',
+        environment: 'TESTNET',
+        apiKey: 'test-key',
+        apiSecret: 'test-secret',
+        withdrawalBlocked: true,
+      },
+      actor: 'TEST_ADMIN',
+    });
+    assert.equal(filledRes.ok, true);
+    assert.equal(filledRes.lifecycleState, 'FILLED');
+    assert.equal(filledRes.orderRecord.status, 'FILLED');
+    assert.ok(filledRes.position);
+    assert.equal(filledRes.position?.entryPrice, 95120);
+  } finally {
+    disarmLiveExecutionGate();
+    globalThis.fetch = prevFetch;
+  }
+});
+
 
 

@@ -54,22 +54,63 @@ function createSeededRand(seedInput: number): () => number {
   };
 }
 
+function sanitizeBacktestCandles(rawCandles: Candle[]): Candle[] {
+  const valid: Candle[] = [];
+  for (const c of rawCandles) {
+    if (
+      !c ||
+      !Number.isFinite(c.timestamp) ||
+      !Number.isFinite(c.open) ||
+      !Number.isFinite(c.high) ||
+      !Number.isFinite(c.low) ||
+      !Number.isFinite(c.close) ||
+      c.open <= 0 ||
+      c.close <= 0 ||
+      c.high <= 0 ||
+      c.low <= 0
+    ) {
+      continue;
+    }
+    const fixedHigh = Math.max(c.high, c.open, c.close, c.low);
+    const fixedLow = Math.min(c.low, c.open, c.close, c.high);
+    const volume = Number.isFinite(c.volume) && c.volume >= 0 ? c.volume : 0;
+    valid.push({
+      timestamp: c.timestamp,
+      open: c.open,
+      high: fixedHigh,
+      low: fixedLow,
+      close: c.close,
+      volume,
+    });
+  }
+  return valid;
+}
+
 export function runBacktest(
-  candles: Candle[],
+  candlesRaw: Candle[],
   config: BacktestConfig,
   dataSourceLabel: string,
   precomputed?: { atr14: number[]; series: ConfluencePrecomputedSeries },
 ): BacktestResult {
+  const candles = precomputed ? candlesRaw : sanitizeBacktestCandles(candlesRaw);
   if (candles.length < 40) {
-    throw new Error('Cần tối thiểu 40 cây nến OHLCV để chạy kiểm thử chiến lược.');
+    throw new Error('Cần tối thiểu 40 cây nến OHLCV hợp lệ để chạy kiểm thử chiến lược.');
+  }
+  if (!Number.isFinite(config.initialCapitalUsd) || config.initialCapitalUsd <= 0) {
+    throw new Error('Vốn khởi tạo Backtest phải lớn hơn 0.');
   }
 
   const atr14 = precomputed?.atr14 ?? calculateATR(candles, 14);
   const confluenceSeries = precomputed?.series ?? buildConfluenceSeries(candles);
 
-  const feeRate = Math.max(0, config.feeRateBps) / 10_000;
-  const slippageRate = Math.max(0, config.slippageBps) / 10_000;
-  const leverage = config.marketType === 'SPOT' ? 1 : Math.max(1, config.leverage);
+  const feeRate = Math.max(0, Number.isFinite(config.feeRateBps) ? config.feeRateBps : 0) / 10_000;
+  const slippageRate =
+    Math.max(0, Number.isFinite(config.slippageBps) ? config.slippageBps : 0) / 10_000;
+  const leverage =
+    config.marketType === 'SPOT'
+      ? 1
+      : Math.max(1, Number.isFinite(config.leverage) ? config.leverage : 1);
+  const riskPct = Math.max(0.05, Math.min(10, Number.isFinite(config.riskPerTradePct) ? config.riskPerTradePct : 0.5));
   const barHours = getTimeframeHours(config.timeframe);
 
   let equity = config.initialCapitalUsd;
@@ -109,6 +150,9 @@ export function runBacktest(
 
   for (let i = 25; i < candles.length; i++) {
     const bar = candles[i];
+    if (!Number.isFinite(bar.open) || bar.open <= 0 || !Number.isFinite(bar.close) || bar.close <= 0) {
+      continue;
+    }
     const prevEquity = equity;
     const barAtr =
       Number.isFinite(atr14[i - 1]) && atr14[i - 1] > 0
@@ -116,7 +160,7 @@ export function runBacktest(
         : bar.open * 0.015;
 
     // 1. Execute any pending signal from previous bar's close at this bar's open (zero look-ahead)
-    if (pendingSignal && !active) {
+    if (pendingSignal && !active && equity > 0) {
       const atr = barAtr;
       const rawEntry = bar.open;
       const entryPrice =
@@ -124,37 +168,45 @@ export function runBacktest(
           ? rawEntry * (1 + slippageRate)
           : rawEntry * (1 - slippageRate);
 
-      const stopDist = Math.max(atr * pendingSignal.stopAtrMult, entryPrice * 0.005);
-      const tpDist = Math.max(atr * pendingSignal.tpAtrMult, stopDist * 1.35);
+      if (Number.isFinite(entryPrice) && entryPrice > 0) {
+        const stopDist = Math.max(atr * pendingSignal.stopAtrMult, entryPrice * 0.005);
+        const tpDist = Math.max(atr * pendingSignal.tpAtrMult, stopDist * 1.35);
 
-      const stopLoss =
-        pendingSignal.side === 'LONG' ? entryPrice - stopDist : entryPrice + stopDist;
-      const takeProfit =
-        pendingSignal.side === 'LONG' ? entryPrice + tpDist : entryPrice - tpDist;
+        const stopLoss =
+          pendingSignal.side === 'LONG' ? entryPrice - stopDist : entryPrice + stopDist;
+        const takeProfit =
+          pendingSignal.side === 'LONG' ? entryPrice + tpDist : entryPrice - tpDist;
 
-      const riskBudget = equity * (config.riskPerTradePct / 100);
-      const effectiveStop = stopDist + entryPrice * (feeRate * 2 + slippageRate);
-      let quantity = riskBudget / effectiveStop;
-      const maxNotional = equity * leverage * 0.9;
-      if (quantity * entryPrice > maxNotional) {
-        quantity = maxNotional / entryPrice;
-      }
+        const riskBudget = equity * (riskPct / 100);
+        const effectiveStop = stopDist + entryPrice * (feeRate * 2 + slippageRate);
+        let quantity = effectiveStop > 0 ? riskBudget / effectiveStop : 0;
+        const maxNotional = equity * leverage * 0.9;
+        if (quantity * entryPrice > maxNotional) {
+          quantity = maxNotional / entryPrice;
+        }
 
-      if (quantity * entryPrice >= 10) {
-        const entryFeeUsd = quantity * entryPrice * feeRate;
-        active = {
-          side: pendingSignal.side,
-          entryTime: bar.timestamp,
-          entryPrice,
-          peakPrice: entryPrice,
-          quantity,
-          stopLoss,
-          takeProfit,
-          initialStopDist: stopDist,
-          breakevenArmed: false,
-          entryFeeUsd,
-          barsHeld: 0,
-        };
+        if (
+          Number.isFinite(quantity) &&
+          quantity > 0 &&
+          quantity * entryPrice >= 10 &&
+          stopLoss > 0 &&
+          takeProfit > 0
+        ) {
+          const entryFeeUsd = quantity * entryPrice * feeRate;
+          active = {
+            side: pendingSignal.side,
+            entryTime: bar.timestamp,
+            entryPrice,
+            peakPrice: entryPrice,
+            quantity,
+            stopLoss,
+            takeProfit,
+            initialStopDist: stopDist,
+            breakevenArmed: false,
+            entryFeeUsd,
+            barsHeld: 0,
+          };
+        }
       }
       pendingSignal = null;
     }

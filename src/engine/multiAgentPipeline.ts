@@ -1125,14 +1125,23 @@ export function runMultiAgentDecisionPipeline(params: {
   }
 
   let state: TradingSignal['state'] = 'ANALYZING';
-  if (
-    direction === 'NO_TRADE' ||
-    !riskAgentEnabled ||
-    isCrossedBook ||
-    quantIntel.crossExchangeRadar?.singleVenueOutlier
-  ) {
+  const safetyVetoReason = isCrossedBook
+    ? 'L2 OrderBook bị chéo giá (bid >= ask) hoặc mất thanh khoản hợp lệ — chặn rủi ro thực thi.'
+    : quantIntel.crossExchangeRadar?.singleVenueOutlier
+      ? 'Lệch giá đơn sàn vượt ngưỡng liên sàn — chặn thực thi.'
+      : !riskAgentEnabled
+        ? 'Risk Management Agent đang tắt — fail-closed chặn vào lệnh.'
+        : null;
+
+  if (safetyVetoReason) {
     state = 'REJECTED';
-  } else if (!riskCheck.approved) {
+    if (riskCheck.approved) {
+      riskCheck.approved = false;
+      riskCheck.decision = 'REJECT';
+      riskCheck.recommendedQuantity = 0;
+      riskCheck.reasons = [...riskCheck.reasons, safetyVetoReason];
+    }
+  } else if (direction === 'NO_TRADE' || !riskCheck.approved) {
     state = 'REJECTED';
   } else {
     state = 'APPROVED';

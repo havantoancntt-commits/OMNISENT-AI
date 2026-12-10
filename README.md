@@ -26,11 +26,12 @@ Open `http://localhost:3000`.
 ## Verification Commands
 
 ```bash
-# TypeScript type-check
+# TypeScript type-check & ESLint
+npm run typecheck
 npm run lint
 
-# Run all 54 unit, database/audit, and security tests
-npx tsx --test src/engine/engine.test.ts server/audit.test.ts server/security.test.ts
+# Run all 144 unit, database/audit, security, and cloud/Zero-VPS tests
+npx tsx --test src/engine/engine.test.ts server/audit.test.ts server/security.test.ts server/cloudEngine.test.ts
 
 # Build Vite + PWA production bundle
 npm run build

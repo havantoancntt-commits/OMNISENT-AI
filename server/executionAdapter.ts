@@ -668,15 +668,36 @@ export class LiveExchangeExecutionAdapter {
       throw new Error(placed.error || 'Sàn giao dịch từ chối lệnh Live.');
     }
 
+    const normalizedVenueStatus = String(placed.rawStatus || 'SUBMITTED').toUpperCase();
+    const isVenueFilled =
+      normalizedVenueStatus === 'FILLED' ||
+      (orderRequest.orderType === 'MARKET' &&
+        Boolean(placed.avgFillPrice && placed.avgFillPrice > 0) &&
+        normalizedVenueStatus !== 'NEW' &&
+        normalizedVenueStatus !== 'SUBMITTED' &&
+        normalizedVenueStatus !== 'ACCEPTED');
+    const isPartiallyFilled = normalizedVenueStatus === 'PARTIALLY_FILLED';
+    const targetLifecycleState: OrderLifecycleState = isVenueFilled
+      ? 'FILLED'
+      : isPartiallyFilled
+        ? 'PARTIALLY_FILLED'
+        : 'ACKNOWLEDGED';
+
+    const execQty =
+      placed.filledQty && placed.filledQty > 0
+        ? Math.min(qty, placed.filledQty)
+        : isVenueFilled
+          ? qty
+          : 0;
     const execPrice = placed.avgFillPrice && placed.avgFillPrice > 0 ? placed.avgFillPrice : priceRounded;
     const effectiveLeverage =
       orderRequest.marketType === 'SPOT' ? 1 : Math.max(1, orderRequest.leverage);
     const costs = computeUnifiedOrderCosts({
-      quantity: qty,
+      quantity: isVenueFilled ? qty : execQty,
       price: execPrice,
       orderType: orderRequest.orderType,
     });
-    const feeUsd = placed.feeUsd ?? costs.entryFeeUsd;
+    const feeUsd = placed.feeUsd ?? (isVenueFilled || execQty > 0 ? costs.entryFeeUsd : 0);
 
     events.push(
       transitionOrderState({
@@ -690,6 +711,14 @@ export class LiveExchangeExecutionAdapter {
       transitionOrderState({
         orderId,
         fromState: 'CREATED',
+        toState: 'VALIDATING',
+        reason: 'Kiểm định Risk Engine, Live Execution Gate & chữ ký hợp đồng sàn',
+        actor: 'RISK_MANAGEMENT',
+        nowIso,
+      }),
+      transitionOrderState({
+        orderId,
+        fromState: 'VALIDATING',
         toState: 'SUBMITTED',
         reason: `Gửi lệnh REST đã ký HMAC lên ${credentials.exchangeId.toUpperCase()} (${credentials.environment})`,
         actor: 'EXECUTION_AGENT',
@@ -699,14 +728,28 @@ export class LiveExchangeExecutionAdapter {
       transitionOrderState({
         orderId,
         fromState: 'SUBMITTED',
-        toState: 'FILLED',
-        reason: `Sàn ${credentials.exchangeId.toUpperCase()} xác nhận lệnh #${placed.exchangeOrderId ?? 'LIVE'} (${placed.rawStatus ?? 'SUBMITTED'})`,
+        toState: 'ACKNOWLEDGED',
+        reason: `Sàn ${credentials.exchangeId.toUpperCase()} xác nhận tiếp nhận lệnh #${placed.exchangeOrderId ?? 'LIVE'} (${normalizedVenueStatus})`,
         actor: 'EXECUTION_AGENT',
         nowIso,
       }),
     );
 
-    const notional = roundDecimal(qty * execPrice, 2);
+    if (targetLifecycleState === 'FILLED' || targetLifecycleState === 'PARTIALLY_FILLED') {
+      events.push(
+        transitionOrderState({
+          orderId,
+          fromState: 'ACKNOWLEDGED',
+          toState: targetLifecycleState,
+          reason: `Sàn ${credentials.exchangeId.toUpperCase()} xác nhận khớp ${targetLifecycleState} #${placed.exchangeOrderId ?? 'LIVE'} (${normalizedVenueStatus})`,
+          actor: 'EXECUTION_AGENT',
+          nowIso,
+        }),
+      );
+    }
+
+    const positionQty = isVenueFilled ? qty : execQty;
+    const notional = roundDecimal(positionQty * execPrice, 2);
     const marginUsd = roundDecimal(notional / Math.max(1, effectiveLeverage), 2);
     const liqEst = buildLiquidationEstimate({
       side: orderRequest.side,
@@ -715,31 +758,35 @@ export class LiveExchangeExecutionAdapter {
       marketType: orderRequest.marketType,
     });
 
-    const position: Position = {
-      id: `POS-${nowMs}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
-      symbol: orderRequest.symbol,
-      exchange: credentials.exchangeId,
-      marketType: orderRequest.marketType,
-      side: orderRequest.side,
-      quantity: qty,
-      entryPrice: execPrice,
-      markPrice: execPrice,
-      stopLoss: orderRequest.stopLoss,
-      initialStopLoss: orderRequest.stopLoss,
-      takeProfit: orderRequest.takeProfit,
-      leverage: effectiveLeverage,
-      marginUsd,
-      unrealizedPnlUsd: 0,
-      unrealizedPnlPct: 0,
-      liquidationPrice: liqEst.price,
-      liquidationIsEstimate: true,
-      liquidationMarginMode: liqEst.marginMode,
-      fundingPaidUsd: 0,
-      strategyName: `${orderRequest.strategyName ?? 'Live Execution'} [LIVE ${credentials.environment}]`,
-      mode: 'LIVE',
-      openedAtUtc: nowIso,
-    };
+    const position: Position | undefined =
+      positionQty > 0
+        ? {
+            id: `POS-${nowMs}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
+            symbol: orderRequest.symbol,
+            exchange: credentials.exchangeId,
+            marketType: orderRequest.marketType,
+            side: orderRequest.side,
+            quantity: positionQty,
+            entryPrice: execPrice,
+            markPrice: execPrice,
+            stopLoss: orderRequest.stopLoss,
+            initialStopLoss: orderRequest.stopLoss,
+            takeProfit: orderRequest.takeProfit,
+            leverage: effectiveLeverage,
+            marginUsd,
+            unrealizedPnlUsd: 0,
+            unrealizedPnlPct: 0,
+            liquidationPrice: liqEst.price,
+            liquidationIsEstimate: true,
+            liquidationMarginMode: liqEst.marginMode,
+            fundingPaidUsd: 0,
+            strategyName: `${orderRequest.strategyName ?? 'Live Execution'} [LIVE ${credentials.environment}]`,
+            mode: 'LIVE',
+            openedAtUtc: nowIso,
+          }
+        : undefined;
 
+    const legacyStatus = mapLifecycleToLegacyOrderStatus(targetLifecycleState);
     const orderRecord: OrderRecord = {
       id: orderId,
       idempotencyKey: orderRequest.idempotencyKey,
@@ -755,10 +802,10 @@ export class LiveExchangeExecutionAdapter {
       leverage: effectiveLeverage,
       feesUsd: feeUsd,
       slippageUsd: 0,
-      status: 'FILLED',
-      lifecycleState: 'FILLED',
+      status: legacyStatus,
+      lifecycleState: targetLifecycleState,
       mode: 'LIVE',
-      strategyName: position.strategyName,
+      strategyName: `${orderRequest.strategyName ?? 'Live Execution'} [LIVE ${credentials.environment}]`,
       riskDecision: riskCheck.decision,
       createdAtUtc: nowIso,
       executionRoute: smartPlan?.routeMode ?? orderRequest.executionRoute ?? 'DIRECT',
@@ -772,10 +819,10 @@ export class LiveExchangeExecutionAdapter {
       orderId,
       exchangeOrderId: placed.exchangeOrderId,
       rawVenueStatus: placed.rawStatus,
-      lifecycleState: 'FILLED',
+      lifecycleState: targetLifecycleState,
       events,
       executedPrice: execPrice,
-      executedQty: qty,
+      executedQty: positionQty,
       feeUsd,
       slippageUsd: 0,
       riskCheck,
@@ -803,6 +850,7 @@ export class LiveExchangeExecutionAdapter {
     exchangeOrderId?: string;
     rawStatus?: string;
     avgFillPrice?: number;
+    filledQty?: number;
     feeUsd?: number;
     error?: string;
   }> {
@@ -845,17 +893,20 @@ export class LiveExchangeExecutionAdapter {
           status?: string;
           avgPrice?: string;
           price?: string;
+          executedQty?: string;
           msg?: string;
         };
         if (!resp.ok) {
           return { ok: false, error: sanitizeExchangeErrorText(data.msg || `Binance HTTP ${resp.status}`) };
         }
         const avgPx = Number(data.avgPrice || data.price || 0);
+        const filledQty = Number(data.executedQty || 0);
         return {
           ok: true,
           exchangeOrderId: data.orderId !== undefined ? String(data.orderId) : undefined,
           rawStatus: data.status || 'SUBMITTED',
           avgFillPrice: Number.isFinite(avgPx) && avgPx > 0 ? avgPx : undefined,
+          filledQty: Number.isFinite(filledQty) && filledQty > 0 ? filledQty : undefined,
         };
       }
 
