@@ -146,7 +146,7 @@ export const WhaleTransferPanel: React.FC<WhaleTransferPanelProps> = ({
     playGentleAlertChime(isBear);
   }, [soundEnabled, mergedAlerts]);
 
-  const transfers = feed?.transfers ?? [];
+  const transfers = useMemo(() => feed?.transfers ?? [], [feed?.transfers]);
   const summary = feed?.summary;
 
   const filterCounts = useMemo(() => {

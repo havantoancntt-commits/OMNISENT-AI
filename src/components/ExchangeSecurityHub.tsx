@@ -2190,7 +2190,7 @@ export const ExchangeSecurityHub: React.FC<ExchangeSecurityHubProps> = ({
                 onClick={() => void handleRunCloudCycleNow()}
                 className="flex min-h-[34px] items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-3 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-60"
               >
-                <Play className={`h-3.5 w-3.5 ${cloudRunning ? 'animate-pulse' : ''}`} />
+                <Play className={`h-3.5 w-3.5 transition-opacity ${cloudRunning ? 'opacity-60' : ''}`} />
                 <span>{cloudRunning ? t('sec.cloud.runningBtn') : t('sec.cloud.runNowBtn')}</span>
               </button>
             </div>

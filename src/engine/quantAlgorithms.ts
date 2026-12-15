@@ -472,7 +472,13 @@ export function computeQuantAlgorithmsV2Snapshot(params: {
   const garmanKlass = computeGarmanKlassVolatility(params.candles);
   const kalman = computeAdaptiveKalmanFilter(params.candles, garmanKlass);
   const vpinMicro = computeVpinAndMicroPrice(params.candles, params.orderBook, params.ticker);
-  const cusum = computeCusumStructuralBreak(params.candles);
+  const adaptiveCusumSigma =
+    garmanKlass.volRegime === 'COMPRESSION'
+      ? 1.85
+      : garmanKlass.volRegime === 'EXTREME_SHOCK'
+        ? 2.65
+        : 2.2;
+  const cusum = computeCusumStructuralBreak(params.candles, adaptiveCusumSigma);
 
   let bullWeight = 0;
   let bearWeight = 0;

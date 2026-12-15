@@ -25,6 +25,7 @@ import {
   getActiveAuthSessionCount,
   getAgentLogs,
   getAgents,
+  getAppStateJson,
   getAuditLogs,
   getAutoExecutionConfig,
   getAutoExecutionRuntimeState,
@@ -64,6 +65,7 @@ import {
   recordPnlSnapshot,
   releaseRejectedIdempotencyKey,
   resetTradingSession,
+  rotateExchangeVaultCredentials,
   saveAuthCredential,
   saveAutoExecutionConfig,
   saveAutoExecutionRuntimeState,
@@ -74,6 +76,7 @@ import {
   saveSignal,
   saveUserSettings,
   seedDefaultCloudTasksIfEmpty,
+  setAppStateJson,
   setTradingMode,
   unlockEmergencyStopState,
   updateAgent,
@@ -114,9 +117,9 @@ import {
 } from './src/engine/vectorMemory.ts';
 import {
   apiCorsMiddleware,
-  checkAuthLockout,
+  checkAuthLockoutDistributed,
   clearAllInMemorySessions,
-  clearAuthFailures,
+  clearAuthFailuresDistributed,
   createRateLimiter,
   extractBearerOrAdminToken,
   getConfiguredEnvTokens,
@@ -125,7 +128,7 @@ import {
   isAuthEnforced,
   issueInMemorySessionToken,
   logStructuredEvent,
-  recordAuthFailure,
+  recordAuthFailureDistributed,
   redactSecrets,
   requestContextMiddleware,
   requireRole,
@@ -143,8 +146,10 @@ import {
 import {
   acquireDistributedLock,
   applyPostgresMigrations,
+  getDistributedJsonState,
   getPostgresPool,
   lookupDistributedIdempotency,
+  putDistributedJsonState,
   releaseDistributedLock,
   saveDistributedIdempotency,
   verifyPostgresConnection,
@@ -165,6 +170,9 @@ import {
   LiveExchangeExecutionAdapter,
   PaperSimulatedExecutionAdapter,
   reconcileExecutionState,
+  registerLiveArmStateStore,
+  setInMemoryLiveArmStateFromExternal,
+  type InternalLiveArmState,
 } from './server/executionAdapter.ts';
 import {
   dispatchNotificationEvent,
@@ -174,6 +182,7 @@ import {
   notifyHighEvSignalAsync,
   notifyOrderEventAsync,
   notifyWhaleAlertsAsync,
+  rotateNotificationSecretsInVault,
   updateNotificationChannelConfig,
 } from './server/notificationHub.ts';
 import { getVapidKeyState } from './server/webPushCrypto.ts';
@@ -315,6 +324,24 @@ function computeLocalRegimeAnalogSummary(
 dotenv.config();
 initDatabase();
 seedDefaultCloudTasksIfEmpty();
+registerLiveArmStateStore({
+  load: () => getAppStateJson<InternalLiveArmState | null>('live_execution_arm_v1', null),
+  save: (state) => setAppStateJson('live_execution_arm_v1', state, true),
+});
+
+async function hydrateLiveArmStateFromDistributed(): Promise<void> {
+  const ext = await getDistributedJsonState<InternalLiveArmState>('live_execution_arm_v1').catch(() => null);
+  if (ext && typeof ext.armed === 'boolean') {
+    setInMemoryLiveArmStateFromExternal(ext);
+  }
+}
+
+async function syncLiveArmStateToDistributed(): Promise<void> {
+  const local = getAppStateJson<InternalLiveArmState | null>('live_execution_arm_v1', null);
+  if (local) {
+    await putDistributedJsonState('live_execution_arm_v1', local, 7200).catch(() => false);
+  }
+}
 
 if (process.env.OMNISENT_SKIP_LISTEN !== '1') {
   const startupSec = validateSecurityStartupConfig();
@@ -840,6 +867,7 @@ function syncPortfolioAndPositions(options?: {
     circuitBreakerTripped = true;
     const reason = `Drawdown ${portfolio.currentDrawdownPct}% đạt ngưỡng ${riskConfig.maxDrawdownPct}% — tự động kích hoạt EMERGENCY_STOP.`;
     disarmLiveExecutionGate();
+    void syncLiveArmStateToDistributed();
     activateEmergencyStopState(reason, 'RISK_MANAGEMENT');
     notifyEmergencyRiskAsync(reason);
     portfolio.mode = 'EMERGENCY_STOP';
@@ -985,86 +1013,90 @@ app.post('/api/auth/claim', (req, res) => {
   res.json({ ok: true, ...session });
 });
 
-app.post('/api/auth/login', (req, res) => {
-  const clientIp = String(req.ip || req.socket?.remoteAddress || 'unknown');
-  const lockout = checkAuthLockout(clientIp);
-  if (lockout.locked) {
-    res.setHeader('Retry-After', String(lockout.retryAfterSec));
-    res.status(429).json({
-      error: `Tạm khóa đăng nhập do nhập sai nhiều lần. Vui lòng thử lại sau ${lockout.retryAfterSec}s.`,
-      code: 'AUTH_LOCKED_OUT',
-      retryAfterSec: lockout.retryAfterSec,
-    });
-    return;
-  }
-
-  const secret = String(req.body?.token ?? req.body?.passphrase ?? '').trim();
-  if (!secret) {
-    res.status(400).json({ error: 'Vui lòng nhập Token hoặc mật khẩu điều hành.' });
-    return;
-  }
-
-  for (const envEntry of getConfiguredEnvTokens()) {
-    if (timingSafeTokenEqual(envEntry.token, secret)) {
-      clearAuthFailures(clientIp);
-      const session = issueInMemorySessionToken(envEntry.actor, envEntry.role);
-      appendAuditLog({
-        category: 'SECURITY',
-        severity: 'INFO',
-        actor: envEntry.actor,
-        action: 'AUTH_SESSION_ISSUED',
-        details: `Đăng nhập phiên điều hành bằng env token (${envEntry.role}).`,
+app.post('/api/auth/login', async (req, res, next) => {
+  try {
+    const clientIp = String(req.ip || req.socket?.remoteAddress || 'unknown');
+    const lockout = await checkAuthLockoutDistributed(clientIp);
+    if (lockout.locked) {
+      res.setHeader('Retry-After', String(lockout.retryAfterSec));
+      res.status(429).json({
+        error: `Tạm khóa đăng nhập do nhập sai nhiều lần. Vui lòng thử lại sau ${lockout.retryAfterSec}s.`,
+        code: 'AUTH_LOCKED_OUT',
+        retryAfterSec: lockout.retryAfterSec,
       });
-      res.json({ ok: true, ...session });
       return;
     }
-  }
 
-  const creds = listAuthCredentials();
-  for (const cred of creds) {
-    if (verifyPasswordScrypt(secret, cred.passwordHash)) {
-      clearAuthFailures(clientIp);
-      const role =
-        cred.role === 'RISK_OFFICER' ||
-        cred.role === 'EXCHANGE_ADMIN' ||
-        cred.role === 'TRADER' ||
-        cred.role === 'SYSTEM_ADMIN'
-          ? cred.role
-          : 'SYSTEM_ADMIN';
-      const session = issueInMemorySessionToken(cred.actor, role);
-      appendAuditLog({
-        category: 'SECURITY',
-        severity: 'INFO',
-        actor: cred.actor,
-        action: 'AUTH_SESSION_ISSUED',
-        details: `Đăng nhập phiên điều hành (${role}).`,
-      });
-      res.json({ ok: true, ...session });
+    const secret = String(req.body?.token ?? req.body?.passphrase ?? '').trim();
+    if (!secret) {
+      res.status(400).json({ error: 'Vui lòng nhập Token hoặc mật khẩu điều hành.' });
       return;
     }
-  }
 
-  const failure = recordAuthFailure(clientIp);
-  if (failure.justLocked) {
-    appendAuditLog({
-      category: 'SECURITY',
-      severity: 'CRITICAL',
-      actor: 'AUTH_GUARD',
-      action: 'AUTH_BRUTE_FORCE_LOCKOUT',
-      details: `Tạm khóa đăng nhập ${failure.retryAfterSec}s sau ${failure.failures} lần nhập sai thông tin xác thực liên tiếp.`,
-    });
-  }
-  if (failure.locked) {
-    res.setHeader('Retry-After', String(failure.retryAfterSec));
-    res.status(429).json({
-      error: `Nhập sai thông tin xác thực quá số lần cho phép. Tạm khóa trong ${failure.retryAfterSec}s.`,
-      code: 'AUTH_LOCKED_OUT',
-      retryAfterSec: failure.retryAfterSec,
-    });
-    return;
-  }
+    for (const envEntry of getConfiguredEnvTokens()) {
+      if (timingSafeTokenEqual(envEntry.token, secret)) {
+        await clearAuthFailuresDistributed(clientIp);
+        const session = issueInMemorySessionToken(envEntry.actor, envEntry.role);
+        appendAuditLog({
+          category: 'SECURITY',
+          severity: 'INFO',
+          actor: envEntry.actor,
+          action: 'AUTH_SESSION_ISSUED',
+          details: `Đăng nhập phiên điều hành bằng env token (${envEntry.role}).`,
+        });
+        res.json({ ok: true, ...session });
+        return;
+      }
+    }
 
-  res.status(401).json({ error: 'Token hoặc mật khẩu điều hành không chính xác.' });
+    const creds = listAuthCredentials();
+    for (const cred of creds) {
+      if (verifyPasswordScrypt(secret, cred.passwordHash)) {
+        await clearAuthFailuresDistributed(clientIp);
+        const role =
+          cred.role === 'RISK_OFFICER' ||
+          cred.role === 'EXCHANGE_ADMIN' ||
+          cred.role === 'TRADER' ||
+          cred.role === 'SYSTEM_ADMIN'
+            ? cred.role
+            : 'SYSTEM_ADMIN';
+        const session = issueInMemorySessionToken(cred.actor, role);
+        appendAuditLog({
+          category: 'SECURITY',
+          severity: 'INFO',
+          actor: cred.actor,
+          action: 'AUTH_SESSION_ISSUED',
+          details: `Đăng nhập phiên điều hành (${role}).`,
+        });
+        res.json({ ok: true, ...session });
+        return;
+      }
+    }
+
+    const failure = await recordAuthFailureDistributed(clientIp);
+    if (failure.justLocked) {
+      appendAuditLog({
+        category: 'SECURITY',
+        severity: 'CRITICAL',
+        actor: 'AUTH_GUARD',
+        action: 'AUTH_BRUTE_FORCE_LOCKOUT',
+        details: `Tạm khóa đăng nhập ${failure.retryAfterSec}s sau ${failure.failures} lần nhập sai thông tin xác thực liên tiếp.`,
+      });
+    }
+    if (failure.locked) {
+      res.setHeader('Retry-After', String(failure.retryAfterSec));
+      res.status(429).json({
+        error: `Nhập sai thông tin xác thực quá số lần cho phép. Tạm khóa trong ${failure.retryAfterSec}s.`,
+        code: 'AUTH_LOCKED_OUT',
+        retryAfterSec: failure.retryAfterSec,
+      });
+      return;
+    }
+
+    res.status(401).json({ error: 'Token hoặc mật khẩu điều hành không chính xác.' });
+  } catch (err) {
+    next(err);
+  }
 });
 
 app.post('/api/auth/logout', (req, res) => {
@@ -5248,6 +5280,7 @@ app.post('/api/orders', async (req, res) => {
   let filled: ReturnType<typeof executeRiskVerifiedPaperOrder> | null = null;
 
   if (requestedLiveVenue) {
+    await hydrateLiveArmStateFromDistributed();
     const exRecord = getExchangeEncryptedCredentials(ticker.exchange.toLowerCase());
     if (!exRecord || !exRecord.encryptedCredentials) {
       res.status(400).json({
@@ -6878,7 +6911,8 @@ app.put('/api/settings/user', handleUpdateUserSettings);
 
 // --- Live Execution 2-Step Passphrase Arming Gate ---
 
-app.get('/api/execution/live-status', (_req, res) => {
+app.get('/api/execution/live-status', async (_req, res) => {
+  await hydrateLiveArmStateFromDistributed();
   res.json(
     getLiveExecutionArmStatus({
       exchanges: buildMergedExchanges(),
@@ -6887,7 +6921,8 @@ app.get('/api/execution/live-status', (_req, res) => {
   );
 });
 
-app.post('/api/execution/live-arm', (req, res) => {
+app.post('/api/execution/live-arm', async (req, res) => {
+  await hydrateLiveArmStateFromDistributed();
   const actor = (req as AuthenticatedRequest).auth?.actor ?? 'SYSTEM_ADMIN';
   const exchangeId = String(req.body?.exchangeId || '').trim().toLowerCase();
   const passphrase = String(req.body?.passphrase || '').trim();
@@ -6936,6 +6971,7 @@ app.post('/api/execution/live-arm', (req, res) => {
     return;
   }
 
+  await syncLiveArmStateToDistributed();
   appendAuditLog({
     category: 'SECURITY',
     severity: 'WARNING',
@@ -6947,9 +6983,10 @@ app.post('/api/execution/live-arm', (req, res) => {
   res.json({ ok: true, status: armed.status });
 });
 
-app.post('/api/execution/live-disarm', (req, res) => {
+app.post('/api/execution/live-disarm', async (req, res) => {
   const actor = (req as AuthenticatedRequest).auth?.actor ?? 'RISK_OFFICER';
   disarmLiveExecutionGate();
+  await syncLiveArmStateToDistributed();
   appendAuditLog({
     category: 'SECURITY',
     severity: 'INFO',
@@ -7165,6 +7202,38 @@ app.post('/api/admin/db/sync', async (_req, res) => {
       error: 'Đồng bộ PostgreSQL thất bại.',
       detail: redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 200),
       pgSync: getPgSyncDiagnostics(),
+    });
+  }
+});
+
+app.post('/api/admin/vault/rotate', (req, res) => {
+  const actor = (req as AuthenticatedRequest).auth?.actor ?? 'SYSTEM_ADMIN';
+  try {
+    const exchangeRotation = rotateExchangeVaultCredentials(process.env);
+    const notifRotation = rotateNotificationSecretsInVault(process.env);
+    const hasFailure =
+      exchangeRotation.failedExchangeIds.length > 0 || notifRotation.failed;
+    appendAuditLog({
+      category: 'SECURITY',
+      severity: hasFailure ? 'WARNING' : 'INFO',
+      actor,
+      action: 'VAULT_KEYS_ROTATED',
+      details: `Xoay khóa AES-256-GCM Vault sang kid=${exchangeRotation.activeKid}: rotatedExchanges=${exchangeRotation.rotatedExchanges}, skippedExchanges=${exchangeRotation.skippedExchanges}, notificationRotated=${notifRotation.rotated}, failed=${exchangeRotation.failedExchangeIds.length + (notifRotation.failed ? 1 : 0)}.`,
+    });
+    res.status(hasFailure ? 207 : 200).json({
+      ok: !hasFailure,
+      activeKid: exchangeRotation.activeKid,
+      rotatedExchanges: exchangeRotation.rotatedExchanges,
+      skippedExchanges: exchangeRotation.skippedExchanges,
+      failedExchangeIds: exchangeRotation.failedExchangeIds,
+      notificationSecretsRotated: notifRotation.rotated,
+      notificationSecretsFailed: notifRotation.failed,
+      stateRevision: getStateRevision(),
+    });
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      error: redactSecrets(err instanceof Error ? err.message : 'Vault key rotation failed.'),
     });
   }
 });

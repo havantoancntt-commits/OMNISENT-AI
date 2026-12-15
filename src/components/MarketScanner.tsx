@@ -156,38 +156,47 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
   const [orderFeedback, setOrderFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   const active = selectedTicker ?? tickers[0] ?? null;
+  const activeSymbol = active?.symbol;
+  const activeMarketType = active?.marketType;
+  const activeExchange = active?.exchange;
+  const activeLastPrice = active?.lastPrice ?? 0;
+  const activeTimestampUtc = active?.timestampUtc;
+  const activeDataStatus = active?.dataStatus;
+  const activeRef = useRef(active);
+  activeRef.current = active;
+
   const prevPriceRef = useRef<{ key: string; price: number }>({ key: '', price: 0 });
   const [tickDir, setTickDir] = useState<'UP' | 'DOWN' | 'FLAT'>('FLAT');
 
   useEffect(() => {
-    if (!active || !(active.lastPrice > 0)) {
+    if (!activeSymbol || !activeMarketType || !activeExchange || !(activeLastPrice > 0)) {
       setTickDir('FLAT');
       return;
     }
-    const pairKey = `${active.symbol}|${active.marketType}|${active.exchange}`;
+    const pairKey = `${activeSymbol}|${activeMarketType}|${activeExchange}`;
     if (prevPriceRef.current.key !== pairKey) {
-      prevPriceRef.current = { key: pairKey, price: active.lastPrice };
+      prevPriceRef.current = { key: pairKey, price: activeLastPrice };
       setTickDir('FLAT');
       return;
     }
-    if (active.lastPrice > prevPriceRef.current.price) {
+    if (activeLastPrice > prevPriceRef.current.price) {
       setTickDir('UP');
-    } else if (active.lastPrice < prevPriceRef.current.price) {
+    } else if (activeLastPrice < prevPriceRef.current.price) {
       setTickDir('DOWN');
     }
-    prevPriceRef.current.price = active.lastPrice;
-  }, [active?.symbol, active?.marketType, active?.exchange, active?.lastPrice]);
+    prevPriceRef.current.price = activeLastPrice;
+  }, [activeSymbol, activeMarketType, activeExchange, activeLastPrice]);
 
   const liveCandles = useMemo(() => {
-    if (!active || !(active.lastPrice > 0) || active.dataStatus !== 'LIVE_EXCHANGE') {
+    if (!(activeLastPrice > 0) || activeDataStatus !== 'LIVE_EXCHANGE' || !activeTimestampUtc) {
       return candles;
     }
-    return mergeLiveTickIntoCandles(candles, active.lastPrice, active.timestampUtc, interval);
-  }, [candles, active?.lastPrice, active?.timestampUtc, active?.dataStatus, interval]);
+    return mergeLiveTickIntoCandles(candles, activeLastPrice, activeTimestampUtc, interval);
+  }, [candles, activeLastPrice, activeTimestampUtc, activeDataStatus, interval]);
 
   const activeFreshness = useMemo(
-    () => (active ? classifyFeedFreshness(active.timestampUtc) : { ageMs: Infinity, tier: 'UNAVAILABLE' as const }),
-    [active?.timestampUtc, active?.lastPrice],
+    () => (activeTimestampUtc ? classifyFeedFreshness(activeTimestampUtc) : { ageMs: Infinity, tier: 'UNAVAILABLE' as const }),
+    [activeTimestampUtc],
   );
 
   const activeBasis = useMemo(
@@ -253,13 +262,13 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
 
   // Load candles whenever active (symbol, marketType, exchange) or interval changes
   useEffect(() => {
-    if (!active) return;
+    if (!activeSymbol || !activeMarketType || !activeExchange) return;
     let cancelled = false;
     const params = new URLSearchParams({
-      symbol: active.symbol,
-      marketType: active.marketType,
+      symbol: activeSymbol,
+      marketType: activeMarketType,
       interval,
-      exchange: active.exchange,
+      exchange: activeExchange,
     });
     apiFetch(`/api/market/candles?${params.toString()}`)
       .then((r) => r.json())
@@ -274,7 +283,7 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [active?.symbol, active?.marketType, active?.exchange, interval]);
+  }, [activeSymbol, activeMarketType, activeExchange, interval]);
 
   const pendingPresetRef = useRef<{
     symbol: string;
@@ -292,22 +301,24 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
   // Clear order inputs cleanly when switching symbol/marketType/exchange, unless applying an explicit scanned preset
   useEffect(() => {
     const preset = pendingPresetRef.current;
+    const currentLastPrice = activeRef.current?.lastPrice ?? 0;
     if (
-      active &&
+      activeSymbol &&
+      activeMarketType &&
       preset &&
-      preset.symbol === active.symbol &&
-      preset.marketType === active.marketType &&
-      (!preset.exchange || preset.exchange === active.exchange)
+      preset.symbol === activeSymbol &&
+      preset.marketType === activeMarketType &&
+      (!preset.exchange || preset.exchange === activeExchange)
     ) {
       pendingPresetRef.current = null;
-      const dec = getSmartPriceDecimals(preset.entryPrice || active.lastPrice);
-      const effSide: OrderSide = active.marketType === 'SPOT' ? 'LONG' : preset.side;
+      const dec = getSmartPriceDecimals(preset.entryPrice || currentLastPrice);
+      const effSide: OrderSide = activeMarketType === 'SPOT' ? 'LONG' : preset.side;
       setSide(effSide);
       setOrderType(preset.orderType);
       setEntryPrice(preset.entryPrice.toFixed(dec));
       setStopLoss(preset.stopLoss.toFixed(dec));
       setTakeProfit(preset.takeProfit.toFixed(dec));
-      setLeverage(active.marketType === 'SPOT' ? 1 : preset.leverage);
+      setLeverage(activeMarketType === 'SPOT' ? 1 : preset.leverage);
       setRiskCheck(null);
       setOrderFeedback(null);
       return;
@@ -318,11 +329,11 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
     setTakeProfit('');
     setRiskCheck(null);
     setOrderFeedback(null);
-    if (active?.marketType === 'SPOT') {
+    if (activeMarketType === 'SPOT') {
       setSide('LONG');
       setLeverage(1);
     }
-  }, [active?.symbol, active?.marketType, active?.exchange]);
+  }, [activeSymbol, activeMarketType, activeExchange]);
 
   const prevDefaultLevRef = useRef<number>(riskConfig.defaultLeverage);
   useEffect(() => {
@@ -428,8 +439,8 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
 
   // Live Risk Engine Pre-Flight Evaluation (only runs when user explicitly provides SL/TP)
   useEffect(() => {
-    if (!active) return;
-    const ep = orderType === 'MARKET' ? active.lastPrice : Number(entryPrice);
+    if (!activeSymbol || !activeMarketType || !activeExchange) return;
+    const ep = orderType === 'MARKET' ? activeLastPrice : Number(entryPrice);
     const sl = Number(stopLoss);
     const tp = Number(takeProfit);
     if (!(ep > 0 && sl > 0 && tp > 0)) {
@@ -441,15 +452,15 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          symbol: active.symbol,
-          exchange: active.exchange,
-          marketType: active.marketType,
+          symbol: activeSymbol,
+          exchange: activeExchange,
+          marketType: activeMarketType,
           side,
           orderType,
           entryPrice: ep,
           stopLoss: sl,
           takeProfit: tp,
-          leverage: active.marketType === 'SPOT' ? 1 : leverage,
+          leverage: activeMarketType === 'SPOT' ? 1 : leverage,
           executionRoute,
         }),
       })
@@ -461,7 +472,7 @@ export const MarketScanner: React.FC<MarketScannerProps> = ({
         .catch(() => {});
     }, 180);
     return () => clearTimeout(timer);
-  }, [active?.symbol, active?.marketType, active?.exchange, active?.lastPrice, side, orderType, entryPrice, stopLoss, takeProfit, leverage, executionRoute]);
+  }, [activeSymbol, activeMarketType, activeExchange, activeLastPrice, side, orderType, entryPrice, stopLoss, takeProfit, leverage, executionRoute]);
 
   const handleSubmitOrder = async (e: React.FormEvent) => {
     e.preventDefault();

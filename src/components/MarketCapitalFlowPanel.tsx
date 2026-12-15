@@ -194,7 +194,7 @@ export const MarketCapitalFlowPanel: React.FC<MarketCapitalFlowPanelProps> = ({
     <section
       aria-label={t('marketFlow.title')}
       data-testid="market-capital-flow-panel"
-      className="rounded-xl border border-slate-800/90 bg-[#0E1522] p-4 sm:p-5"
+      className="om-card-surface rounded-xl border border-slate-800/90 bg-[#0E1522] p-4 sm:p-5"
     >
       {/* Header */}
       <div className="flex flex-col gap-2.5 border-b border-slate-800/80 pb-3 sm:flex-row sm:items-center sm:justify-between">
@@ -296,6 +296,7 @@ export const MarketCapitalFlowPanel: React.FC<MarketCapitalFlowPanelProps> = ({
           <CapitalFlowRealtimeChart
             venueFlows={flowData.venueFlows}
             history={flowHistory}
+            snapshot={flowData}
           />
 
           {/* Exchange Flow Breakdown Row (compact unboxed inline strips) */}

@@ -1254,5 +1254,96 @@ test('Audit regression: period baseline rollover updates portfolio daily/weekly 
   }
 });
 
+test('stripOuterTransactionSql & runPostgresMigrationsOnClient prevent nested BEGIN/COMMIT inside migration transactions', async () => {
+  const { stripOuterTransactionSql, runPostgresMigrationsOnClient } = await import(
+    '../server/dbAdapter.ts'
+  );
+  const { withPgRepoTransaction } = await import('../server/pgRepository.ts');
 
+  const rawSql = `
+    -- Comment header
+    BEGIN;
+    CREATE TABLE IF NOT EXISTS sample_mig (id TEXT PRIMARY KEY);
+    COMMIT;
+  `;
+  const stripped = stripOuterTransactionSql(rawSql);
+  assert.ok(!/^\s*BEGIN\b/i.test(stripped));
+  assert.ok(!/\bCOMMIT\s*;?\s*$/i.test(stripped));
+  assert.ok(stripped.includes('CREATE TABLE IF NOT EXISTS sample_mig'));
+
+  const executedSql: string[] = [];
+  const mockPg = {
+    async query<T>(sql: string): Promise<{ rows: T[]; rowCount: number }> {
+      const trimmed = sql.trim();
+      executedSql.push(trimmed);
+      if (trimmed.startsWith('SELECT version FROM schema_migrations')) {
+        return { rows: [] as T[], rowCount: 0 };
+      }
+      return { rows: [] as T[], rowCount: 0 };
+    },
+  };
+
+  const res = await withPgRepoTransaction(mockPg, (client) =>
+    runPostgresMigrationsOnClient(
+      client,
+      path.join(process.cwd(), 'server', 'migrations', 'postgres'),
+    ),
+  );
+  assert.equal(res.appliedVersions.length, 4);
+  assert.equal(res.currentVersion, 4);
+
+  let txDepth = 0;
+  for (const stmt of executedSql) {
+    if (stmt === 'BEGIN') {
+      txDepth += 1;
+      assert.equal(txDepth, 1, 'Nested BEGIN statement detected during migration');
+    } else if (stmt === 'COMMIT' || stmt === 'ROLLBACK') {
+      txDepth -= 1;
+      assert.equal(txDepth, 0, 'Unbalanced COMMIT/ROLLBACK statement detected');
+    } else if (txDepth > 0) {
+      assert.equal(
+        /^\s*BEGIN\b/im.test(stmt),
+        false,
+        `Migration DDL leaked standalone BEGIN: ${stmt.slice(0, 60)}`,
+      );
+      assert.equal(
+        /^\s*COMMIT\b/im.test(stmt),
+        false,
+        `Migration DDL leaked standalone COMMIT: ${stmt.slice(0, 60)}`,
+      );
+    }
+  }
+  assert.equal(txDepth, 0);
+});
+
+test('Gemini AI integration uses supported models, v1beta for Live/TTS/Decisions, and no scheduling alongside ThinkingLevel', async () => {
+  const { GEMINI_MODELS, parseValidatedSynthesisJson } = await import(
+    '../server/geminiService.ts'
+  );
+
+  assert.equal(GEMINI_MODELS.synthesisPrimary, 'gemini-4-hydrogen');
+  assert.equal(GEMINI_MODELS.synthesisFallback, 'gemini-3.5-flash-lite');
+  assert.equal(GEMINI_MODELS.copilotPrimary, 'gemini-4-hydrogen');
+  assert.equal(GEMINI_MODELS.copilotFallback, 'gemini-3.5-flash-lite');
+  assert.equal(GEMINI_MODELS.tts, 'gemini-3.8-flash-lite-tts');
+  assert.equal(GEMINI_MODELS.liveVoice, 'gemini-4-live');
+  assert.equal(GEMINI_MODELS.decisions, 'gemini-decision-1');
+  assert.equal(GEMINI_MODELS.embedding, 'gemini-embedding-2');
+
+  const geminiSrc = fs.readFileSync(
+    path.join(process.cwd(), 'server', 'geminiService.ts'),
+    'utf8',
+  );
+  assert.equal(geminiSrc.includes('gemini-3.1-flash-lite'), false);
+  assert.equal(geminiSrc.includes('gemini-3.8-live-extended-thinking'), false);
+  assert.equal(geminiSrc.includes('FunctionResponseScheduling'), false);
+
+  const parsed = parseValidatedSynthesisJson(
+    '```json\n{"executiveThesis":"Strong HTF bull trend","regimeAssessment":"Hurst persistent","keyRisks":["Funding elevated"],"recommendedAction":"FOLLOW_SIGNAL"}\n```',
+    'fallback',
+    'BULL',
+  );
+  assert.equal(parsed.recommendedAction, 'FOLLOW_SIGNAL');
+  assert.deepEqual(parsed.keyRisks, ['Funding elevated']);
+});
 

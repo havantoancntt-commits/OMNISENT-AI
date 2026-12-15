@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const PLACEHOLDER_RULES = [
   {
@@ -8,6 +9,7 @@ const PLACEHOLDER_RULES = [
       { id: 'CF_PLACEHOLDER_APP_ORIGIN', regex: /your-omnisent-app\.vercel\.app/i, desc: 'Placeholder Cloudflare APP_ORIGIN URL' },
       { id: 'CF_PLACEHOLDER_D1_ID', regex: /REPLACE_WITH_D1_DATABASE_ID/i, desc: 'Placeholder Cloudflare D1 database_id' },
       { id: 'CF_PLACEHOLDER_KV_ID', regex: /REPLACE_WITH_KV_NAMESPACE_ID/i, desc: 'Placeholder Cloudflare KV namespace id' },
+      { id: 'CF_PLACEHOLDER_GENERIC', regex: /(REPLACE_WITH_[A-Z0-9_]+|<your-[^>]+>)/i, desc: 'Generic template placeholder in Cloudflare config' },
     ],
   },
 ];
@@ -210,7 +212,11 @@ export function verifyProductionConfiguration(options = {}) {
   };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+const isDirectCli =
+  Boolean(process.argv[1]) &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isDirectCli) {
   const strict = process.argv.includes('--strict');
   const report = verifyProductionConfiguration({ rootDir: process.cwd(), env: process.env, strict });
   console.log(JSON.stringify(report, null, 2));

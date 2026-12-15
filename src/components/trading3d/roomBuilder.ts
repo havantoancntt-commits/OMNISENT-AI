@@ -78,11 +78,16 @@ export function buildTradingRoomEnvironment(
   crystalMat: THREE.MeshPhysicalMaterial;
   holoBars: THREE.InstancedMesh;
   companyBoardProxy: THREE.Mesh;
+  holoFieldMat: THREE.ShaderMaterial;
+  quantumParticles: THREE.Points;
+  speakerBeacon: THREE.Mesh;
+  speakerBeaconMat: THREE.ShaderMaterial;
   disposeGeometryAndMaterials: () => void;
 } {
   const roomGroup = new THREE.Group();
   const disposableGeos: THREE.BufferGeometry[] = [];
   const disposableMats: THREE.Material[] = [];
+  const disposableTexs: THREE.Texture[] = [];
 
   const trackGeo = <T extends THREE.BufferGeometry>(g: T): T => {
     disposableGeos.push(g);
@@ -91,6 +96,10 @@ export function buildTradingRoomEnvironment(
   const trackMat = <T extends THREE.Material>(m: T): T => {
     disposableMats.push(m);
     return m;
+  };
+  const trackTex = <T extends THREE.Texture>(t: T): T => {
+    disposableTexs.push(t);
+    return t;
   };
 
   // 1. Stepped Institutional Obsidian & Brushed-Titanium Trading Floor + Command Dais
@@ -310,6 +319,154 @@ export function buildTradingRoomEnvironment(
   const holoColumn = new THREE.Mesh(holoColumnGeo, holoColumnMat);
   holoColumn.position.y = 1.54;
   tableGroup.add(holoColumn);
+
+  // Custom GLSL Holographic Tabletop Harmonic Energy Field (zero GC, additive blend)
+  const holoFieldGeo = trackGeo(new THREE.RingGeometry(0.78, 2.48, 72, 1));
+  const holoFieldMat = trackMat(
+    new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 },
+        uPrimaryColor: { value: new THREE.Color(0x22d3ee) },
+        uSecondaryColor: { value: new THREE.Color(0x10b981) },
+        uIntensity: { value: 1.0 },
+      },
+      vertexShader: `
+        varying vec2 vLocalPos;
+        void main() {
+          vLocalPos = position.xy;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform float uTime;
+        uniform vec3 uPrimaryColor;
+        uniform vec3 uSecondaryColor;
+        uniform float uIntensity;
+        varying vec2 vLocalPos;
+
+        void main() {
+          float r = length(vLocalPos);
+          float angle = atan(vLocalPos.y, vLocalPos.x);
+
+          // Soft inner & outer annular boundary fade
+          float radialMask = smoothstep(0.78, 0.94, r) * (1.0 - smoothstep(2.18, 2.48, r));
+
+          // Expanding outward radar sweep waves
+          float wave = 0.5 + 0.5 * sin(r * 13.0 - uTime * 2.6);
+          float sweepRing = pow(wave, 5.0);
+
+          // Fine concentric calibration ripples + 6-fold hex-sector resonance
+          float fineRings = smoothstep(0.65, 1.0, 0.5 + 0.5 * sin(r * 34.0 + uTime * 0.9)) * 0.25;
+          float hexHarmonic = 0.5 + 0.5 * cos(angle * 6.0 - uTime * 0.85);
+          float sweepBeam = pow(max(0.0, cos(angle - uTime * 0.95)), 12.0) * 0.55;
+
+          vec3 col = mix(uPrimaryColor, uSecondaryColor, 0.35 + 0.45 * hexHarmonic);
+          float alpha = radialMask * (0.12 + sweepRing * 0.34 + fineRings + sweepBeam * 0.26) * uIntensity;
+          gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.72));
+        }
+      `,
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    }),
+  );
+  const holoField = new THREE.Mesh(holoFieldGeo, holoFieldMat);
+  holoField.rotation.x = -Math.PI / 2;
+  holoField.position.y = 0.858;
+  tableGroup.add(holoField);
+
+  // Quantum Orbital Data Particle Field floating around central hologram
+  const particleSpriteCanvas = document.createElement('canvas');
+  particleSpriteCanvas.width = 64;
+  particleSpriteCanvas.height = 64;
+  const pCtx = particleSpriteCanvas.getContext('2d')!;
+  const pGrad = pCtx.createRadialGradient(32, 32, 2, 32, 32, 30);
+  pGrad.addColorStop(0, 'rgba(255, 255, 255, 1)');
+  pGrad.addColorStop(0.35, 'rgba(103, 232, 249, 0.85)');
+  pGrad.addColorStop(1, 'rgba(14, 165, 233, 0)');
+  pCtx.fillStyle = pGrad;
+  pCtx.fillRect(0, 0, 64, 64);
+  const particleSpriteTex = trackTex(new THREE.CanvasTexture(particleSpriteCanvas));
+  particleSpriteTex.colorSpace = THREE.SRGBColorSpace;
+
+  const particleCount = 120;
+  const pPositions = new Float32Array(particleCount * 3);
+  const pColors = new Float32Array(particleCount * 3);
+  const cCyan = new THREE.Color(0x38bdf8);
+  const cEmerald = new THREE.Color(0x34d399);
+  const cGold = new THREE.Color(0xfbbf24);
+  for (let i = 0; i < particleCount; i++) {
+    // Deterministic Fibonacci-spiral orbital band around table
+    const t = i / particleCount;
+    const theta = i * 2.399963229728653;
+    const radius = 2.25 + ((i * 37) % 19) * 0.11;
+    const height = 1.18 + Math.sin(t * Math.PI * 5 + i * 0.4) * 0.95 + 0.85;
+    pPositions[i * 3] = Math.cos(theta) * radius;
+    pPositions[i * 3 + 1] = height;
+    pPositions[i * 3 + 2] = Math.sin(theta) * radius;
+    const palette = i % 7 === 0 ? cGold : i % 2 === 0 ? cCyan : cEmerald;
+    pColors[i * 3] = palette.r;
+    pColors[i * 3 + 1] = palette.g;
+    pColors[i * 3 + 2] = palette.b;
+  }
+  const particleGeo = trackGeo(new THREE.BufferGeometry());
+  particleGeo.setAttribute('position', new THREE.BufferAttribute(pPositions, 3));
+  particleGeo.setAttribute('color', new THREE.BufferAttribute(pColors, 3));
+  const particleMat = trackMat(
+    new THREE.PointsMaterial({
+      size: 0.14,
+      map: particleSpriteTex,
+      vertexColors: true,
+      transparent: true,
+      opacity: 0.78,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      sizeAttenuation: true,
+    }),
+  );
+  const quantumParticles = new THREE.Points(particleGeo, particleMat);
+  roomGroup.add(quantumParticles);
+
+  // Active Speaker Floor Beacon Aura (tracks active debating agent smoothly)
+  const speakerBeaconGeo = trackGeo(new THREE.RingGeometry(0.42, 0.82, 40));
+  const speakerBeaconMat = trackMat(
+    new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 },
+        uColor: { value: new THREE.Color(0x22d3ee) },
+        uOpacity: { value: 0.82 },
+      },
+      vertexShader: `
+        varying vec2 vLocal;
+        void main() {
+          vLocal = position.xy;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform float uTime;
+        uniform vec3 uColor;
+        uniform float uOpacity;
+        varying vec2 vLocal;
+        void main() {
+          float r = length(vLocal);
+          float band = smoothstep(0.42, 0.52, r) * (1.0 - smoothstep(0.68, 0.82, r));
+          float pulse = 0.6 + 0.4 * sin(r * 22.0 - uTime * 5.0);
+          gl_FragColor = vec4(uColor, band * pulse * uOpacity);
+        }
+      `,
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    }),
+  );
+  const speakerBeacon = new THREE.Mesh(speakerBeaconGeo, speakerBeaconMat);
+  speakerBeacon.rotation.x = -Math.PI / 2;
+  speakerBeacon.position.set(0, 0.145, 0);
+  speakerBeacon.visible = false;
+  roomGroup.add(speakerBeacon);
 
   // Mini Holographic Candlestick Cluster floating over tabletop center
   const holoBarGeo = trackGeo(new THREE.BoxGeometry(0.11, 1, 0.11));
@@ -906,9 +1063,14 @@ export function buildTradingRoomEnvironment(
     crystalMat,
     holoBars,
     companyBoardProxy,
+    holoFieldMat,
+    quantumParticles,
+    speakerBeacon,
+    speakerBeaconMat,
     disposeGeometryAndMaterials: () => {
       disposableGeos.forEach((g) => g.dispose());
       disposableMats.forEach((m) => m.dispose());
+      disposableTexs.forEach((t) => t.dispose());
     },
   };
 }

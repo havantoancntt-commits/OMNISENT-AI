@@ -9,9 +9,12 @@ import {
   saveAuthSessionRecord,
 } from './db.ts';
 import {
+  clearDistributedAuthFailures,
   deleteDistributedSession,
+  getDistributedAuthLockout,
   getDistributedSession,
   putDistributedSession,
+  recordDistributedAuthFailure,
 } from './dbAdapter.ts';
 
 export type Role =
@@ -237,6 +240,52 @@ export function recordAuthFailure(
 
 export function clearAuthFailures(ipKey: string): void {
   authFailureTrackers.delete(ipKey.trim() || 'unknown');
+}
+
+export async function checkAuthLockoutDistributed(
+  ipKey: string,
+  nowMs: number = Date.now(),
+): Promise<{ locked: boolean; retryAfterSec: number; failures: number }> {
+  const dist = await getDistributedAuthLockout(ipKey).catch(() => null);
+  if (dist?.available && dist.locked) {
+    return {
+      locked: true,
+      retryAfterSec: dist.retryAfterSec,
+      failures: dist.failures,
+    };
+  }
+  return checkAuthLockout(ipKey, nowMs);
+}
+
+export async function recordAuthFailureDistributed(
+  ipKey: string,
+  options?: {
+    maxAttempts?: number;
+    windowMs?: number;
+    lockoutMs?: number;
+    nowMs?: number;
+  },
+): Promise<{ locked: boolean; retryAfterSec: number; failures: number; justLocked: boolean }> {
+  const local = recordAuthFailure(ipKey, options);
+  const dist = await recordDistributedAuthFailure(ipKey, {
+    maxAttempts: options?.maxAttempts ?? DEFAULT_AUTH_MAX_FAILURES,
+    windowSec: Math.ceil((options?.windowMs ?? DEFAULT_AUTH_WINDOW_MS) / 1000),
+    lockoutSec: Math.ceil((options?.lockoutMs ?? DEFAULT_AUTH_LOCKOUT_MS) / 1000),
+  }).catch(() => null);
+  if (dist?.available) {
+    return {
+      locked: dist.locked || local.locked,
+      retryAfterSec: Math.max(dist.retryAfterSec, local.retryAfterSec),
+      failures: Math.max(dist.failures, local.failures),
+      justLocked: dist.justLocked || local.justLocked,
+    };
+  }
+  return local;
+}
+
+export async function clearAuthFailuresDistributed(ipKey: string): Promise<void> {
+  clearAuthFailures(ipKey);
+  await clearDistributedAuthFailures(ipKey).catch(() => {});
 }
 
 export function getConfiguredEnvTokens(): Array<{ token: string; role: Role; actor: string }> {
@@ -661,11 +710,13 @@ export class InMemoryRateLimitStore implements RateLimitStore {
 export class UpstashRedisRestRateLimitStore implements RateLimitStore {
   public readonly backendName = 'redis_rest' as const;
   private fallback = new InMemoryRateLimitStore();
+  private readonly baseUrl: string;
+  private readonly token: string;
 
-  constructor(
-    private readonly baseUrl: string,
-    private readonly token: string,
-  ) {}
+  constructor(baseUrl: string, token: string) {
+    this.baseUrl = baseUrl;
+    this.token = token;
+  }
 
   async consume(key: string, maxRequests: number, windowMs: number): Promise<RateLimitResult> {
     const bucket = Math.floor(Date.now() / windowMs);

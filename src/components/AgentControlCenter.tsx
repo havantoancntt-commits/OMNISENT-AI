@@ -145,7 +145,7 @@ export const AgentControlCenter: React.FC<AgentControlCenterProps> = ({
   // Live Voice Quant Desk state
   const [voiceStatus, setVoiceStatus] = useState<VoiceStatus>('DISCONNECTED');
   const [voiceError, setVoiceError] = useState<string | null>(null);
-  const [voiceModel, setVoiceModel] = useState<string>('gemini-3.8-live-extended-thinking');
+  const [voiceModel, setVoiceModel] = useState<string>('gemini-4-live');
   const [voicePrompt, setVoicePrompt] = useState('');
   const [voiceTranscripts, setVoiceTranscripts] = useState<VoiceTranscriptEntry[]>([]);
   const [micActive, setMicActive] = useState(false);

@@ -3,6 +3,11 @@ import crypto from 'node:crypto';
 // Ephemeral key is cached per dev/preview process only when non-production or explicitly opted in.
 let ephemeralRuntimeKey: string | null = null;
 
+interface VaultKeyCandidate {
+  kid: string;
+  derivedKey: Buffer;
+}
+
 export function isPersistentVaultKeyConfigured(env: NodeJS.ProcessEnv = process.env): boolean {
   return Boolean(env.VAULT_ENCRYPTION_KEY && env.VAULT_ENCRYPTION_KEY.trim().length >= 16);
 }
@@ -15,10 +20,15 @@ export function isStrictProductionRuntime(env: NodeJS.ProcessEnv = process.env):
   );
 }
 
-function getDerivedVaultKey(env: NodeJS.ProcessEnv = process.env): Buffer {
+function deriveVaultKeyCandidate(keyMaterial: string): VaultKeyCandidate {
+  const kid = crypto.createHash('sha256').update(keyMaterial, 'utf8').digest('hex').slice(0, 16);
+  const derivedKey = crypto.scryptSync(keyMaterial, 'omnisent-vault-salt-v1', 32);
+  return { kid, derivedKey };
+}
+
+function getActiveVaultKeyCandidate(env: NodeJS.ProcessEnv = process.env): VaultKeyCandidate {
   if (isPersistentVaultKeyConfigured(env)) {
-    const keyMaterial = env.VAULT_ENCRYPTION_KEY!.trim();
-    return crypto.scryptSync(keyMaterial, 'omnisent-vault-salt-v1', 32);
+    return deriveVaultKeyCandidate(env.VAULT_ENCRYPTION_KEY!.trim());
   }
 
   if (isStrictProductionRuntime(env) && env.ALLOW_EPHEMERAL_VAULT_KEY !== '1') {
@@ -30,7 +40,31 @@ function getDerivedVaultKey(env: NodeJS.ProcessEnv = process.env): Buffer {
   if (!ephemeralRuntimeKey) {
     ephemeralRuntimeKey = crypto.randomBytes(32).toString('hex');
   }
-  return crypto.scryptSync(ephemeralRuntimeKey, 'omnisent-vault-salt-v1', 32);
+  return deriveVaultKeyCandidate(ephemeralRuntimeKey);
+}
+
+function getAllDecryptionKeyCandidates(env: NodeJS.ProcessEnv = process.env): VaultKeyCandidate[] {
+  const active = getActiveVaultKeyCandidate(env);
+  const candidates: VaultKeyCandidate[] = [active];
+  const seen = new Set<string>([active.kid]);
+
+  const previousRaw = [env.VAULT_ENCRYPTION_KEY_PREVIOUS, env.VAULT_ENCRYPTION_KEYS]
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .flatMap((v) => v.split(',').map((s) => s.trim()))
+    .filter((s) => s.length >= 16);
+
+  for (const prevSecret of previousRaw) {
+    const candidate = deriveVaultKeyCandidate(prevSecret);
+    if (!seen.has(candidate.kid)) {
+      seen.add(candidate.kid);
+      candidates.push(candidate);
+    }
+  }
+  return candidates;
+}
+
+export function getActiveVaultKeyId(env: NodeJS.ProcessEnv = process.env): string {
+  return getActiveVaultKeyCandidate(env).kid;
 }
 
 export interface DecryptedSecretPayload {
@@ -43,7 +77,7 @@ export function encryptSecretPayload(
   payload: DecryptedSecretPayload,
   env: NodeJS.ProcessEnv = process.env,
 ): string {
-  const derivedKey = getDerivedVaultKey(env);
+  const { kid, derivedKey } = getActiveVaultKeyCandidate(env);
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', derivedKey, iv);
   const plaintext = JSON.stringify({
@@ -54,7 +88,8 @@ export function encryptSecretPayload(
   const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
   const authTag = cipher.getAuthTag();
   return JSON.stringify({
-    v: 1,
+    v: 2,
+    kid,
     iv: iv.toString('hex'),
     tag: authTag.toString('hex'),
     data: encrypted.toString('hex'),
@@ -65,7 +100,7 @@ export function decryptSecretPayload(
   encryptedJson: string,
   env: NodeJS.ProcessEnv = process.env,
 ): DecryptedSecretPayload {
-  const derivedKey = getDerivedVaultKey(env);
+  const candidates = getAllDecryptionKeyCandidates(env);
   let parsed: unknown;
   try {
     parsed = JSON.parse(encryptedJson);
@@ -77,9 +112,9 @@ export function decryptSecretPayload(
     throw new Error('Vault payload có cấu trúc không hợp lệ.');
   }
 
-  const envelope = parsed as { v?: unknown; iv?: unknown; tag?: unknown; data?: unknown };
+  const envelope = parsed as { v?: unknown; kid?: unknown; iv?: unknown; tag?: unknown; data?: unknown };
   if (
-    envelope.v !== 1 ||
+    (envelope.v !== 1 && envelope.v !== 2) ||
     typeof envelope.iv !== 'string' ||
     typeof envelope.tag !== 'string' ||
     typeof envelope.data !== 'string' ||
@@ -98,13 +133,28 @@ export function decryptSecretPayload(
     throw new Error('Vault envelope có kích thước IV/AuthTag không hợp lệ.');
   }
 
-  const decipher = crypto.createDecipheriv('aes-256-gcm', derivedKey, iv);
-  decipher.setAuthTag(tag);
+  // Prioritize matching key fingerprint (`kid`) when present, then fall back cleanly
+  const orderedCandidates =
+    typeof envelope.kid === 'string' && envelope.kid
+      ? [
+          ...candidates.filter((c) => c.kid === envelope.kid),
+          ...candidates.filter((c) => c.kid !== envelope.kid),
+        ]
+      : candidates;
 
-  let plaintext: string;
-  try {
-    plaintext = Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
-  } catch {
+  let plaintext: string | null = null;
+  for (const candidate of orderedCandidates) {
+    try {
+      const decipher = crypto.createDecipheriv('aes-256-gcm', candidate.derivedKey, iv);
+      decipher.setAuthTag(tag);
+      plaintext = Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+      break;
+    } catch {
+      // Try next fallback key candidate
+    }
+  }
+
+  if (plaintext === null) {
     throw new Error('Giải mã Vault thất bại hoặc dữ liệu đã bị thay đổi.');
   }
 
@@ -120,6 +170,38 @@ export function decryptSecretPayload(
       typeof payload.passphrase === 'string' && payload.passphrase.length > 0
         ? payload.passphrase
         : undefined,
+  };
+}
+
+export function rotateEncryptedSecretPayload(
+  encryptedJson: string,
+  env: NodeJS.ProcessEnv = process.env,
+): { rotated: boolean; encryptedJson: string; fromKid: string | null; toKid: string } {
+  const active = getActiveVaultKeyCandidate(env);
+  let parsed: { v?: unknown; kid?: unknown } = {};
+  try {
+    parsed = JSON.parse(encryptedJson) as { v?: unknown; kid?: unknown };
+  } catch {
+    throw new Error('Vault payload không phải JSON hợp lệ.');
+  }
+  const fromKid = typeof parsed.kid === 'string' ? parsed.kid : null;
+  if (parsed.v === 2 && fromKid === active.kid) {
+    // Still verify integrity under active key before reporting already-current
+    decryptSecretPayload(encryptedJson, env);
+    return {
+      rotated: false,
+      encryptedJson,
+      fromKid,
+      toKid: active.kid,
+    };
+  }
+  const decrypted = decryptSecretPayload(encryptedJson, env);
+  const reEncrypted = encryptSecretPayload(decrypted, env);
+  return {
+    rotated: true,
+    encryptedJson: reEncrypted,
+    fromKid,
+    toKid: active.kid,
   };
 }
 

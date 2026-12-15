@@ -173,6 +173,9 @@ export const FullMarketRadar: React.FC<FullMarketRadarProps> = ({
     }
   };
 
+  const onScanCompleteRef = useRef(onScanComplete);
+  onScanCompleteRef.current = onScanComplete;
+
   // Auto-load instantaneous Stage-1 Full Market Breadth & Fast Screener when filters change
   useEffect(() => {
     let cancelled = false;
@@ -199,7 +202,7 @@ export const FullMarketRadar: React.FC<FullMarketRadarProps> = ({
           if (!keepExistingDeep) {
             scanResultRef.current = data;
             setScanResult(data);
-            onScanComplete?.(data);
+            onScanCompleteRef.current?.(data);
           }
         }
       } catch {

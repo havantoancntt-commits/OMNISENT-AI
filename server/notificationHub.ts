@@ -17,7 +17,7 @@ import type {
   TradingSignal,
   SmartWhaleTransferAlert,
 } from '../src/engine/types.ts';
-import { decryptSecretPayload, encryptSecretPayload } from './cryptoVault.ts';
+import { decryptSecretPayload, encryptSecretPayload, rotateEncryptedSecretPayload } from './cryptoVault.ts';
 import {
   deactivateWebPushSubscription,
   getAppStateJson,
@@ -254,8 +254,35 @@ export function updateNotificationChannelConfig(
     updatedAtUtc: new Date().toISOString(),
   };
 
-  setAppStateJson(NOTIFICATION_STATE_KEY, nextPrefs);
+  setAppStateJson(NOTIFICATION_STATE_KEY, nextPrefs, true);
   return getNotificationChannelConfigSummary();
+}
+
+export function rotateNotificationSecretsInVault(
+  env: NodeJS.ProcessEnv = process.env,
+): { rotated: boolean; failed: boolean } {
+  const current = loadPrefs();
+  if (!current.encryptedSecrets) {
+    return { rotated: false, failed: false };
+  }
+  try {
+    const res = rotateEncryptedSecretPayload(current.encryptedSecrets, env);
+    if (!res.rotated) {
+      return { rotated: false, failed: false };
+    }
+    setAppStateJson(
+      NOTIFICATION_STATE_KEY,
+      {
+        ...current,
+        encryptedSecrets: res.encryptedJson,
+        updatedAtUtc: new Date().toISOString(),
+      },
+      true,
+    );
+    return { rotated: true, failed: false };
+  } catch {
+    return { rotated: false, failed: true };
+  }
 }
 
 export async function dispatchNotificationEvent(params: {

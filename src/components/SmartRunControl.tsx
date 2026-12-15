@@ -408,7 +408,7 @@ export const SmartRunControl: React.FC<SmartRunControlProps> = ({
                   isEmergency
                     ? 'bg-rose-400'
                     : isAutoArmed
-                      ? 'bg-emerald-400 animate-pulse'
+                      ? 'bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.7)]'
                       : 'bg-slate-500'
                 }`}
               />

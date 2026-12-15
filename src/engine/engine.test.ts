@@ -9975,6 +9975,101 @@ test('Multi-Agent Pipeline rejects fabricated/missing/stale/crossed-book inputs 
   assert.equal(crossedBookRes.riskCheck.approved, false);
 });
 
+test('Adaptive CUSUM threshold sharpens in compression squeezes and widens in volatility shocks', () => {
+  const now = Date.now();
+  // Quiet compression series followed by moderate volatility drop
+  const compressionCandles: Candle[] = Array.from({ length: 48 }, (_, i) => {
+    const base = i < 36 ? 100 + Math.sin(i * 0.4) * 1.4 : 100 + Math.sin(i * 0.5) * 0.35;
+    const range = i < 36 ? 2.4 : 0.65;
+    return {
+      timestamp: now - (48 - i) * 3_600_000,
+      open: base - range * 0.2,
+      high: base + range * 0.5,
+      low: base - range * 0.5,
+      close: base,
+      volume: 1200,
+    };
+  });
+  const compressedV2 = computeQuantAlgorithmsV2Snapshot({ candles: compressionCandles });
+  assert.equal(compressedV2.garmanKlass.volRegime, 'COMPRESSION');
+  assert.equal(compressedV2.cusum.thresholdSigma, 1.85);
+
+  // Sudden shock expansion at end
+  const shockCandles: Candle[] = Array.from({ length: 48 }, (_, i) => {
+    const base = 100 + (i >= 40 ? (i - 39) * 3.8 : Math.sin(i) * 0.4);
+    const range = i >= 40 ? 9.5 : 0.8;
+    return {
+      timestamp: now - (48 - i) * 3_600_000,
+      open: base - range * 0.3,
+      high: base + range * 0.6,
+      low: base - range * 0.4,
+      close: base,
+      volume: i >= 40 ? 8500 : 1200,
+    };
+  });
+  const shockV2 = computeQuantAlgorithmsV2Snapshot({ candles: shockCandles });
+  assert.equal(shockV2.garmanKlass.volRegime, 'EXTREME_SHOCK');
+  assert.equal(shockV2.cusum.thresholdSigma, 2.65);
+});
+
+test('Capital flow chart helpers build smooth bounded area paths and distill active/trace liquidity insights', async () => {
+  const { buildSmoothAreaPath, summarizeCapitalFlowInsight } = await import('./realtimeCharts.ts');
+
+  const single = buildSmoothAreaPath([{ x: 40, y: 60 }], 120);
+  assert.equal(single.linePath, 'M40.0,60.0');
+  assert.equal(single.areaPath, 'M40.0,60.0 L40.0,120.0 Z');
+
+  const smooth = buildSmoothAreaPath(
+    [
+      { x: 10, y: 80 },
+      { x: 50, y: 40 },
+      { x: 90, y: 55 },
+    ],
+    100,
+    0.25,
+  );
+  assert.ok(smooth.linePath.startsWith('M10.0,80.0 C'));
+  assert.ok(smooth.areaPath.endsWith('L90.0,100.0 L10.0,100.0 Z'));
+
+  const summary = summarizeCapitalFlowInsight({
+    majorsNetFlowBiasPct: -6.69,
+    altcoinsNetFlowBiasPct: -1.01,
+    spotLeadBiasPct: 1.07,
+    venueFlows: [
+      { exchange: 'Kraken', volume24hUsd: 40_000_000, sharePct: 0.04, avgChange24hPct: -2.1, flowBiasScore: -22 },
+      { exchange: 'Binance', volume24hUsd: 61_080_000_000, sharePct: 62.3, avgChange24hPct: -3.65, flowBiasScore: -27 },
+      { exchange: 'OKX', volume24hUsd: 24_180_000_000, sharePct: 24.7, avgChange24hPct: -4.89, flowBiasScore: -34 },
+      { exchange: 'Coinbase Advanced', volume24hUsd: 12_000_000, sharePct: 0.01, avgChange24hPct: -2.9, flowBiasScore: -29 },
+      { exchange: 'Bybit', volume24hUsd: 12_750_000_000, sharePct: 13.0, avgChange24hPct: -4.4, flowBiasScore: -34 },
+    ],
+  });
+
+  assert.equal(summary.altDeltaPct, 5.68);
+  assert.equal(summary.rotationDirection, 'ALT_OUTPERFORM');
+  assert.equal(summary.flowBalanceDirection, 'OUTFLOW');
+  assert.equal(summary.spotBiasDirection, 'SPOT_LED');
+  assert.ok(summary.weightedFlowScore <= -28 && summary.weightedFlowScore >= -32);
+  assert.equal(summary.dominantVenue?.exchange, 'Binance');
+  assert.deepEqual(
+    summary.activeVenues.map((v) => v.exchange),
+    ['Binance', 'OKX', 'Bybit'],
+  );
+  assert.deepEqual(
+    summary.traceVenues.map((v) => v.exchange),
+    ['Kraken', 'Coinbase Advanced'],
+  );
+
+  const zeroSpotSummary = summarizeCapitalFlowInsight({
+    majorsNetFlowBiasPct: -6.9,
+    altcoinsNetFlowBiasPct: -0.8,
+    spotLeadBiasPct: 3.8,
+    spotVolumeSharePct: 0,
+    venueFlows: [],
+  });
+  assert.equal(zeroSpotSummary.spotBiasDirection, 'PERP_LED');
+});
+
+
 
 
 

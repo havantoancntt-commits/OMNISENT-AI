@@ -117,6 +117,11 @@ export const PortfolioRisk: React.FC<PortfolioRiskProps> = ({
     void loadTrackRecord();
   }, [loadTrackRecord, orders.length, positions.length, portfolio.realizedPnlUsd]);
 
+  const portfolioRef = useRef(portfolio);
+  portfolioRef.current = portfolio;
+  const correlationGuardRef = useRef(correlationGuard);
+  correlationGuardRef.current = correlationGuard;
+
   useEffect(() => {
     let cancelled = false;
 
@@ -124,10 +129,10 @@ export const PortfolioRisk: React.FC<PortfolioRiskProps> = ({
       if (positions.length === 0) {
         const res = await computeTailRiskInWorker({
           positions: [],
-          portfolio,
+          portfolio: portfolioRef.current,
           candlesBySymbol: {},
           riskConfig,
-          correlationGuard,
+          correlationGuard: correlationGuardRef.current,
           simulations: simPaths,
         });
         if (!cancelled) {
@@ -169,10 +174,10 @@ export const PortfolioRisk: React.FC<PortfolioRiskProps> = ({
       if (cancelled) return;
       const out = await computeTailRiskInWorker({
         positions,
-        portfolio,
+        portfolio: portfolioRef.current,
         candlesBySymbol,
         riskConfig,
-        correlationGuard,
+        correlationGuard: correlationGuardRef.current,
         simulations: simPaths,
       });
       if (!cancelled) {

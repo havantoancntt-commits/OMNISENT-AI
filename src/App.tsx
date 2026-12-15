@@ -325,6 +325,7 @@ export default function App() {
       : cachedHydration?.serverUtc && Number.isFinite(Date.parse(cachedHydration.serverUtc))
         ? Date.parse(cachedHydration.serverUtc)
         : null;
+  const initialCachedTsMsRef = useRef<number | null>(initialCachedTsMs);
   const [dataFreshness, setDataFreshness] = useState<DataFreshnessMetrics>(() =>
     createInitialDataFreshnessMetrics({
       cachedTimestampMs: initialCachedTsMs,
@@ -945,7 +946,7 @@ export default function App() {
       unsubSession();
       unsubRequired();
     };
-  }, [refreshAuthStatus]);
+  }, [refreshAuthStatus, fetchAllState]);
 
   // Register unified PWA Sync Now handler & cross-panel sync events
   useEffect(() => {
@@ -1649,7 +1650,7 @@ export default function App() {
       const nextOfflineFreshness = markDataFreshnessOffline(
         freshnessMetricsRef.current,
         Date.now(),
-        initialCachedTsMs,
+        initialCachedTsMsRef.current,
       );
       freshnessMetricsRef.current = nextOfflineFreshness;
       setDataFreshness(nextOfflineFreshness);
@@ -1701,6 +1702,7 @@ export default function App() {
     persistTelemetrySnapshotThrottled,
     reconcileMarketPortfolioPositions,
     refreshAuthStatus,
+    refreshWhaleTransfers,
     reportDataSync,
   ]);
 
@@ -2330,9 +2332,9 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-[#070B12] text-slate-100">
+    <div className="om-grid-backdrop min-h-screen bg-[#070B12] text-slate-100">
       {/* Top Bar Contract: [Brand] — [5 single-line nav links] — [1 Primary CTA] */}
-      <header className="sticky top-0 z-30 border-b border-slate-800/75 bg-[#070B12]/90 backdrop-blur-md pt-safe">
+      <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-[#070B12]/96 pt-safe">
         <div className="mx-auto flex h-12 max-w-[1440px] items-center justify-between gap-1.5 px-2.5 sm:h-14 sm:gap-4 sm:px-6 lg:gap-8">
           {/* Zone 1: Single text element wordmark */}
           <button
@@ -2691,7 +2693,7 @@ export default function App() {
             fallback={
               <div
                 aria-busy="true"
-                className="min-h-[360px] rounded-xl border border-slate-800/80 bg-[#0E1522] p-6 animate-pulse"
+                className="animate-scan-sweep min-h-[360px] rounded-xl border border-slate-800/80 bg-[#0E1522] p-6"
               />
             }
           >

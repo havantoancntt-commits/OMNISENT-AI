@@ -389,7 +389,11 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.15;
     renderer.setPixelRatio(
-      isSoftwareGl ? 1 : isMobileViewport ? 1 : Math.min(window.devicePixelRatio, compact ? 1.25 : 1.5),
+      isSoftwareGl
+        ? 1
+        : isMobileViewport
+          ? 1
+          : Math.min(window.devicePixelRatio, compactRef.current ? 1.25 : 1.5),
     );
     renderer.shadowMap.enabled = !isLowPowerMode;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -694,7 +698,6 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
     }
 
     let lastMobileDrawMs = 0;
-    const minFrameIntervalMs = isMobileViewport || compact ? 33 : 0;
 
     const tick = () => {
       if (disposed) return;
@@ -703,6 +706,7 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
         return;
       }
       const nowMs = performance.now();
+      const minFrameIntervalMs = isMobileViewport || compactRef.current ? 33 : 0;
       if (minFrameIntervalMs > 0 && nowMs - lastMobileDrawMs < minFrameIntervalMs) {
         frameId = requestAnimationFrame(tick);
         return;
@@ -771,21 +775,33 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
       room.gimbalInner.rotation.z -= dt * 0.45 * spinMult;
       room.orbitalRing.rotation.z += dt * 0.55 * spinMult;
       room.chandelierOuter.rotation.z -= dt * 0.06 * spinMult;
+      room.quantumParticles.rotation.y += dt * 0.09 * spinMult;
+      room.quantumParticles.rotation.x = Math.sin(elapsed * 0.25) * 0.03;
+      room.holoFieldMat.uniforms.uTime.value = elapsed * (isEmergency ? 0.45 : 1.0);
 
-      // Update Risk Shield Color
+      // Update Risk Shield & Holographic Field Shader Palette
       const dd = portfolioRef.current.currentDrawdownPct;
       if (isEmergency) {
         room.shieldMat.color.setHex(0xef4444);
         room.shieldMat.emissive.setHex(0x7f1d1d);
         room.crystalMat.color.setHex(0xef4444);
+        room.holoFieldMat.uniforms.uPrimaryColor.value.setHex(0xef4444);
+        room.holoFieldMat.uniforms.uSecondaryColor.value.setHex(0xf43f5e);
+        room.holoFieldMat.uniforms.uIntensity.value = 0.72;
       } else if (dd > 4) {
         room.shieldMat.color.setHex(0xf59e0b);
         room.shieldMat.emissive.setHex(0x78350f);
         room.crystalMat.color.setHex(0xf59e0b);
+        room.holoFieldMat.uniforms.uPrimaryColor.value.setHex(0xf59e0b);
+        room.holoFieldMat.uniforms.uSecondaryColor.value.setHex(0xfbbf24);
+        room.holoFieldMat.uniforms.uIntensity.value = 0.95;
       } else {
         room.shieldMat.color.setHex(0x10b981);
         room.shieldMat.emissive.setHex(0x064e3b);
         room.crystalMat.color.setHex(0x22d3ee);
+        room.holoFieldMat.uniforms.uPrimaryColor.value.setHex(0x22d3ee);
+        room.holoFieldMat.uniforms.uSecondaryColor.value.setHex(0x10b981);
+        room.holoFieldMat.uniforms.uIntensity.value = 1.0;
       }
 
       // Tabletop Holographic Order-Depth Bars (14 bars driven by live L2 Order Book levels)
@@ -832,6 +848,27 @@ export const Workspace3D: React.FC<Workspace3DProps> = ({
 
       const activePhase = turn ? turn.phase : dlg.bubbles[0]?.phase ?? 'SYNC';
       const phaseHex = getPhaseColorHex(activePhase);
+
+      if (speakerRig && !isEmergency) {
+        room.speakerBeacon.visible = true;
+        room.speakerBeacon.position.x = THREE.MathUtils.damp(
+          room.speakerBeacon.position.x,
+          speakerRig.seatPos.x,
+          9.0,
+          dt,
+        );
+        room.speakerBeacon.position.z = THREE.MathUtils.damp(
+          room.speakerBeacon.position.z,
+          speakerRig.seatPos.z,
+          9.0,
+          dt,
+        );
+        room.speakerBeacon.position.y = speakerRig.seatPos.y + 0.03;
+        room.speakerBeaconMat.uniforms.uTime.value = elapsed;
+        room.speakerBeaconMat.uniforms.uColor.value.setHex(phaseHex);
+      } else {
+        room.speakerBeacon.visible = false;
+      }
 
       for (const ag of agentsRef.current) {
         const rig = robotRigs.get(ag.id);

@@ -1,5 +1,6 @@
 import type {
   AgentState,
+  MarketWideCapitalFlowSnapshot,
   OrderBookLevel,
   TradingSignal,
 } from './types';
@@ -34,6 +35,31 @@ export interface SparklineGeometry {
   max: number;
   deltaPct: number;
   isPositive: boolean;
+}
+
+export interface SmoothAreaPathResult {
+  linePath: string;
+  areaPath: string;
+}
+
+export interface VenueMeterSummary {
+  exchange: string;
+  volume24hUsd: number;
+  sharePct: number;
+  avgChange24hPct: number;
+  flowBiasScore: number;
+  isTraceShare: boolean;
+}
+
+export interface CapitalFlowInsightSummary {
+  altDeltaPct: number;
+  weightedFlowScore: number;
+  rotationDirection: 'ALT_OUTPERFORM' | 'MAJOR_DOMINANCE' | 'BALANCED';
+  flowBalanceDirection: 'INFLOW' | 'OUTFLOW' | 'BALANCED';
+  spotBiasDirection: 'SPOT_LED' | 'PERP_LED' | 'BALANCED';
+  dominantVenue: VenueMeterSummary | null;
+  activeVenues: VenueMeterSummary[];
+  traceVenues: VenueMeterSummary[];
 }
 
 export interface AgentDepartmentStat {
@@ -307,6 +333,135 @@ export function buildSparklineGeometry(
     max: rawMax,
     deltaPct,
     isPositive: last >= ref,
+  };
+}
+
+/**
+ * Generates smooth monotone-friendly cubic spline line & area paths for SVG time-series.
+ * Avoids overshoot across flat plateaus and anchors area fills cleanly to `baselineY`.
+ */
+export function buildSmoothAreaPath(
+  points: ReadonlyArray<{ x: number; y: number }>,
+  baselineY: number,
+  tension = 0.22,
+): SmoothAreaPathResult {
+  const valid = points.filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y));
+  if (valid.length === 0) {
+    return { linePath: '', areaPath: '' };
+  }
+  if (valid.length === 1) {
+    const p = valid[0];
+    const linePath = `M${p.x.toFixed(1)},${p.y.toFixed(1)}`;
+    const areaPath = `${linePath} L${p.x.toFixed(1)},${baselineY.toFixed(1)} Z`;
+    return { linePath, areaPath };
+  }
+
+  let linePath = `M${valid[0].x.toFixed(1)},${valid[0].y.toFixed(1)}`;
+  const t = Math.max(0, Math.min(0.4, tension));
+
+  for (let i = 0; i < valid.length - 1; i += 1) {
+    const p0 = valid[Math.max(0, i - 1)];
+    const p1 = valid[i];
+    const p2 = valid[i + 1];
+    const p3 = valid[Math.min(valid.length - 1, i + 2)];
+
+    const dx1 = (p2.x - p0.x) * t;
+    const dy1 = (p2.y - p0.y) * t;
+    const dx2 = (p3.x - p1.x) * t;
+    const dy2 = (p3.y - p1.y) * t;
+
+    const minY = Math.min(p1.y, p2.y);
+    const maxY = Math.max(p1.y, p2.y);
+    const cp1x = Math.min(p2.x, Math.max(p1.x, p1.x + dx1));
+    const cp1y = Math.min(maxY, Math.max(minY, p1.y + dy1));
+    const cp2x = Math.min(p2.x, Math.max(p1.x, p2.x - dx2));
+    const cp2y = Math.min(maxY, Math.max(minY, p2.y - dy2));
+
+    linePath += ` C${cp1x.toFixed(1)},${cp1y.toFixed(1)} ${cp2x.toFixed(1)},${cp2y.toFixed(1)} ${p2.x.toFixed(1)},${p2.y.toFixed(1)}`;
+  }
+
+  const first = valid[0];
+  const last = valid[valid.length - 1];
+  const areaPath = `${linePath} L${last.x.toFixed(1)},${baselineY.toFixed(1)} L${first.x.toFixed(1)},${baselineY.toFixed(1)} Z`;
+  return { linePath, areaPath };
+}
+
+/**
+ * Distills market-wide capital flow telemetry into plain-language direction signals
+ * and clean active vs trace liquidity venue buckets.
+ */
+export function summarizeCapitalFlowInsight(
+  snapshot: Pick<
+    MarketWideCapitalFlowSnapshot,
+    | 'majorsNetFlowBiasPct'
+    | 'altcoinsNetFlowBiasPct'
+    | 'spotLeadBiasPct'
+    | 'venueFlows'
+  > & { spotVolumeSharePct?: number },
+): CapitalFlowInsightSummary {
+  const altDeltaPct = Number(
+    (snapshot.altcoinsNetFlowBiasPct - snapshot.majorsNetFlowBiasPct).toFixed(2),
+  );
+
+  const sortedVenues: VenueMeterSummary[] = [...snapshot.venueFlows]
+    .filter((v) => Number.isFinite(v.sharePct) && Number.isFinite(v.flowBiasScore))
+    .sort((a, b) => b.sharePct - a.sharePct || b.volume24hUsd - a.volume24hUsd)
+    .map((v) => ({
+      exchange: v.exchange,
+      volume24hUsd: v.volume24hUsd,
+      sharePct: Math.max(0, v.sharePct),
+      avgChange24hPct: v.avgChange24hPct,
+      flowBiasScore: Math.max(-100, Math.min(100, v.flowBiasScore)),
+      isTraceShare: v.sharePct < 0.2,
+    }));
+
+  const activeVenues = sortedVenues.filter((v) => !v.isTraceShare);
+  const traceVenues = sortedVenues.filter((v) => v.isTraceShare);
+  const totalShare = sortedVenues.reduce((s, v) => s + v.sharePct, 0);
+  const weightedFlowScore =
+    totalShare > 0
+      ? Math.round(
+          sortedVenues.reduce((s, v) => s + v.flowBiasScore * v.sharePct, 0) / totalShare,
+        )
+      : sortedVenues.length > 0
+        ? Math.round(
+            sortedVenues.reduce((s, v) => s + v.flowBiasScore, 0) / sortedVenues.length,
+          )
+        : 0;
+
+  const rotationDirection: CapitalFlowInsightSummary['rotationDirection'] =
+    altDeltaPct >= 0.75
+      ? 'ALT_OUTPERFORM'
+      : altDeltaPct <= -0.75
+        ? 'MAJOR_DOMINANCE'
+        : 'BALANCED';
+
+  const flowBalanceDirection: CapitalFlowInsightSummary['flowBalanceDirection'] =
+    weightedFlowScore >= 8
+      ? 'INFLOW'
+      : weightedFlowScore <= -8
+        ? 'OUTFLOW'
+        : 'BALANCED';
+
+  const hasMeaningfulSpot =
+    snapshot.spotVolumeSharePct === undefined || snapshot.spotVolumeSharePct >= 1;
+  const spotBiasDirection: CapitalFlowInsightSummary['spotBiasDirection'] = !hasMeaningfulSpot
+    ? 'PERP_LED'
+    : snapshot.spotLeadBiasPct >= 0.35
+      ? 'SPOT_LED'
+      : snapshot.spotLeadBiasPct <= -0.35
+        ? 'PERP_LED'
+        : 'BALANCED';
+
+  return {
+    altDeltaPct,
+    weightedFlowScore,
+    rotationDirection,
+    flowBalanceDirection,
+    spotBiasDirection,
+    dominantVenue: sortedVenues[0] ?? null,
+    activeVenues,
+    traceVenues,
   };
 }
 

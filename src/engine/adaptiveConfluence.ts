@@ -435,16 +435,22 @@ function computeCausalInstitutionalQuantSeries(candles: Candle[]): {
     const rStd = Math.sqrt(rVar / Math.max(1, rCount - 1));
     const sigma = Math.max(1e-4, rStd * 0.65 + (gkBaseVolPctSeries[i] / 100) * 0.35);
 
+    const barThresholdSigma =
+      gkVolRegime[i] === 'COMPRESSION'
+        ? 1.85
+        : gkVolRegime[i] === 'EXTREME_SHOCK'
+          ? 2.65
+          : 2.2;
     const zRet = logRets[i] / sigma;
     sPos = Math.max(0, sPos + zRet);
     sNeg = Math.max(0, sNeg - zRet);
 
-    if (sPos >= thresholdSigma && sPos >= sNeg) {
+    if (sPos >= barThresholdSigma && sPos >= sNeg) {
       lastBreakDir = 'BULLISH_BREAK';
       lastBreakIdx = i;
       sPos = 0;
       sNeg = 0;
-    } else if (sNeg >= thresholdSigma && sNeg > sPos) {
+    } else if (sNeg >= barThresholdSigma && sNeg > sPos) {
       lastBreakDir = 'BEARISH_BREAK';
       lastBreakIdx = i;
       sPos = 0;

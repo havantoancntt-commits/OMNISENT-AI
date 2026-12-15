@@ -14,6 +14,7 @@ import { dedupeSignalsByPair } from '../src/engine/pairSelection.ts';
 import { computeSingleLegCloseFee } from '../src/engine/precision.ts';
 import { DEFAULT_RISK_CONFIG } from '../src/engine/riskEngine.ts';
 import { resolveStorageBackendStatus, type StorageBackendStatus } from './dbAdapter.ts';
+import { getActiveVaultKeyId, rotateEncryptedSecretPayload } from './cryptoVault.ts';
 import {
   appendAgentLogInPg,
   appendAuditLogInPg,
@@ -4314,6 +4315,82 @@ export function pruneExpiredHttpIdempotencyKeys(): number {
   return Number(res.changes ?? 0);
 }
 
+export function rotateExchangeVaultCredentials(
+  env: NodeJS.ProcessEnv = process.env,
+): {
+  activeKid: string;
+  rotatedExchanges: number;
+  skippedExchanges: number;
+  failedExchangeIds: string[];
+} {
+  const activeKid = getActiveVaultKeyId(env);
+  let rotatedExchanges = 0;
+  let skippedExchanges = 0;
+  const failedExchangeIds: string[] = [];
+  const updatedRows: Array<Record<string, unknown>> = [];
 
+  runInTransaction(() => {
+    const rows = db
+      .prepare(
+        'SELECT * FROM exchange_registry WHERE encrypted_credentials IS NOT NULL AND encrypted_credentials != \'\'',
+      )
+      .all() as Array<Record<string, unknown>>;
 
+    const updStmt = db.prepare('UPDATE exchange_registry SET encrypted_credentials = ? WHERE id = ?');
+    for (const row of rows) {
+      const id = String(row.id);
+      const rawEnc = String(row.encrypted_credentials ?? '');
+      try {
+        const res = rotateEncryptedSecretPayload(rawEnc, env);
+        if (res.rotated) {
+          updStmt.run(res.encryptedJson, id);
+          rotatedExchanges += 1;
+          updatedRows.push({ ...row, encrypted_credentials: res.encryptedJson });
+        } else {
+          skippedExchanges += 1;
+        }
+      } catch {
+        failedExchangeIds.push(id);
+      }
+    }
+    if (rotatedExchanges > 0) {
+      bumpStateRevision();
+    }
+  });
 
+  if (updatedRows.length > 0 && suppressPgPerOpSyncDepth === 0 && isPostgresReplicationEnabled()) {
+    enqueuePgSync('rotateExchangeVaultCredentials', async (q) => {
+      for (const row of updatedRows) {
+        await upsertExchangeRowInPg(q, {
+          id: String(row.id),
+          name: String(row.name),
+          connectionStatus: String(row.connection_status),
+          apiStatus: String(row.api_status),
+          supportedMarketsJson: String(row.supported_markets),
+          wsStatus: String(row.ws_status),
+          apiLatencyMs: Number(row.api_latency_ms ?? 0),
+          lastSyncUtc: String(row.last_sync_utc),
+          dataHealth: String(row.data_health),
+          makerFeeBps: Number(row.maker_fee_bps ?? 0),
+          takerFeeBps: Number(row.taker_fee_bps ?? 0),
+          encryptedCredentials: row.encrypted_credentials ? String(row.encrypted_credentials) : null,
+          maskedApiKey: row.masked_api_key ? String(row.masked_api_key) : null,
+          permissionsJson: String(row.permissions_json),
+          environment: String(row.environment ?? 'MAINNET'),
+          verificationStatus: String(row.verification_status ?? 'NOT_CONFIGURED'),
+          lastVerifiedUtc: row.last_verified_utc ? String(row.last_verified_utc) : null,
+          verificationNote: row.verification_note ? String(row.verification_note) : null,
+          accountEquitySummaryUsd:
+            typeof row.account_equity_summary_usd === 'number' ? row.account_equity_summary_usd : null,
+        });
+      }
+    });
+  }
+
+  return {
+    activeKid,
+    rotatedExchanges,
+    skippedExchanges,
+    failedExchangeIds,
+  };
+}

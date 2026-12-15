@@ -76,7 +76,7 @@ export function isLiveExecutionEnabled(): boolean {
   return process.env.OMNISENT_LIVE_EXECUTION_ENABLED === 'true';
 }
 
-interface InternalLiveArmState {
+export interface InternalLiveArmState {
   armed: boolean;
   exchangeId: string | null;
   environment: ExchangeEnvironment | null;
@@ -85,7 +85,7 @@ interface InternalLiveArmState {
   armedBy: string | null;
 }
 
-let liveArmState: InternalLiveArmState = {
+const DEFAULT_LIVE_ARM_STATE: InternalLiveArmState = {
   armed: false,
   exchangeId: null,
   environment: null,
@@ -94,16 +94,87 @@ let liveArmState: InternalLiveArmState = {
   armedBy: null,
 };
 
-function pruneExpiredArmState(nowMs: number = Date.now()): void {
+interface LiveArmStateStore {
+  load: () => InternalLiveArmState | null;
+  save: (state: InternalLiveArmState) => void;
+}
+
+let liveArmStore: LiveArmStateStore | null = null;
+let liveArmState: InternalLiveArmState = { ...DEFAULT_LIVE_ARM_STATE };
+
+export function registerLiveArmStateStore(store: LiveArmStateStore | null): void {
+  liveArmStore = store;
+  if (store) {
+    try {
+      const persisted = store.load();
+      if (persisted && typeof persisted.armed === 'boolean') {
+        liveArmState = {
+          armed: Boolean(persisted.armed),
+          exchangeId: persisted.exchangeId ?? null,
+          environment: persisted.environment ?? null,
+          armedAtMs: Number(persisted.armedAtMs) || 0,
+          expiresAtMs: Number(persisted.expiresAtMs) || 0,
+          armedBy: persisted.armedBy ?? null,
+        };
+      }
+    } catch {
+      // Keep default disarmed state on cold load failure
+    }
+  }
+}
+
+export function setInMemoryLiveArmStateFromExternal(next: InternalLiveArmState | null): void {
+  if (!next || typeof next.armed !== 'boolean') return;
+  liveArmState = {
+    armed: Boolean(next.armed),
+    exchangeId: next.exchangeId ?? null,
+    environment: next.environment ?? null,
+    armedAtMs: Number(next.armedAtMs) || 0,
+    expiresAtMs: Number(next.expiresAtMs) || 0,
+    armedBy: next.armedBy ?? null,
+  };
+  try {
+    liveArmStore?.save(liveArmState);
+  } catch {
+    // Non-fatal local sync failure
+  }
+}
+
+function readCurrentLiveArmState(nowMs: number = Date.now()): InternalLiveArmState {
+  if (liveArmStore) {
+    try {
+      const persisted = liveArmStore.load();
+      if (persisted && typeof persisted.armed === 'boolean') {
+        liveArmState = {
+          armed: Boolean(persisted.armed),
+          exchangeId: persisted.exchangeId ?? null,
+          environment: persisted.environment ?? null,
+          armedAtMs: Number(persisted.armedAtMs) || 0,
+          expiresAtMs: Number(persisted.expiresAtMs) || 0,
+          armedBy: persisted.armedBy ?? null,
+        };
+      }
+    } catch {
+      // Fallback to in-memory cache
+    }
+  }
   if (liveArmState.armed && liveArmState.expiresAtMs > 0 && nowMs >= liveArmState.expiresAtMs) {
-    liveArmState = {
-      armed: false,
-      exchangeId: null,
-      environment: null,
-      armedAtMs: 0,
-      expiresAtMs: 0,
-      armedBy: null,
-    };
+    liveArmState = { ...DEFAULT_LIVE_ARM_STATE };
+    try {
+      liveArmStore?.save(liveArmState);
+    } catch {
+      // Ignore prune persistence error
+    }
+  }
+  return liveArmState;
+}
+
+function persistLiveArmState(next: InternalLiveArmState): void {
+  liveArmState = { ...next };
+  try {
+    liveArmStore?.save(liveArmState);
+  } catch {
+    // Non-fatal store persistence error
   }
 }
 
@@ -113,7 +184,7 @@ export function getLiveExecutionArmStatus(params: {
   nowMs?: number;
 }): LiveExecutionArmStatus {
   const nowMs = params.nowMs ?? Date.now();
-  pruneExpiredArmState(nowMs);
+  const current = readCurrentLiveArmState(nowMs);
   const envEnabled = isLiveExecutionEnabled();
 
   const supportedConfigured = params.exchanges.filter(
@@ -127,22 +198,22 @@ export function getLiveExecutionArmStatus(params: {
     supportedConfigured.every((ex) => ex.permissions.withdrawalBlocked !== false);
 
   const remainingSeconds =
-    liveArmState.armed && liveArmState.expiresAtMs > nowMs
-      ? Math.max(0, Math.ceil((liveArmState.expiresAtMs - nowMs) / 1000))
+    current.armed && current.expiresAtMs > nowMs
+      ? Math.max(0, Math.ceil((current.expiresAtMs - nowMs) / 1000))
       : 0;
 
   return {
     envEnabled,
-    armed: liveArmState.armed && remainingSeconds > 0,
-    armedEnvironment: liveArmState.armed ? liveArmState.environment : null,
-    armedExchangeId: liveArmState.armed ? liveArmState.exchangeId : null,
-    armedAtUtc: liveArmState.armed && liveArmState.armedAtMs > 0 ? new Date(liveArmState.armedAtMs).toISOString() : null,
+    armed: current.armed && remainingSeconds > 0,
+    armedEnvironment: current.armed ? current.environment : null,
+    armedExchangeId: current.armed ? current.exchangeId : null,
+    armedAtUtc: current.armed && current.armedAtMs > 0 ? new Date(current.armedAtMs).toISOString() : null,
     expiresAtUtc:
-      liveArmState.armed && liveArmState.expiresAtMs > 0
-        ? new Date(liveArmState.expiresAtMs).toISOString()
+      current.armed && current.expiresAtMs > 0
+        ? new Date(current.expiresAtMs).toISOString()
         : null,
     remainingSeconds,
-    armedBy: liveArmState.armed ? liveArmState.armedBy : null,
+    armedBy: current.armed ? current.armedBy : null,
     supportedExchanges: [...SUPPORTED_LIVE_EXCHANGES],
     readyChecks: {
       envMainnetEnabled: envEnabled,
@@ -202,14 +273,14 @@ export function armLiveExecutionGate(params: {
   }
 
   const ttlMs = Math.max(5, Math.min(120, Math.round(params.ttlMinutes ?? 30))) * 60_000;
-  liveArmState = {
+  persistLiveArmState({
     armed: true,
     exchangeId: ex.id,
     environment: ex.environment,
     armedAtMs: nowMs,
     expiresAtMs: nowMs + ttlMs,
     armedBy: params.actor,
-  };
+  });
 
   return {
     ok: true,
@@ -218,14 +289,7 @@ export function armLiveExecutionGate(params: {
 }
 
 export function disarmLiveExecutionGate(): void {
-  liveArmState = {
-    armed: false,
-    exchangeId: null,
-    environment: null,
-    armedAtMs: 0,
-    expiresAtMs: 0,
-    armedBy: null,
-  };
+  persistLiveArmState({ ...DEFAULT_LIVE_ARM_STATE });
 }
 
 export class PaperSimulatedExecutionAdapter {
@@ -525,7 +589,7 @@ export class LiveExchangeExecutionAdapter {
     nowMs?: number;
   }): { allowed: boolean; reason?: string } {
     const nowMs = params.nowMs ?? Date.now();
-    pruneExpiredArmState(nowMs);
+    const current = readCurrentLiveArmState(nowMs);
     if (!params.withdrawalBlocked) {
       return {
         allowed: false,
@@ -538,16 +602,16 @@ export class LiveExchangeExecutionAdapter {
         reason: 'LIVE_BLOCKED_ENV_FLAG: OMNISENT_LIVE_EXECUTION_ENABLED=false cho Mainnet.',
       };
     }
-    if (!liveArmState.armed || liveArmState.expiresAtMs <= nowMs) {
+    if (!current.armed || current.expiresAtMs <= nowMs) {
       return {
         allowed: false,
         reason: 'LIVE_BLOCKED_NOT_ARMED: Chưa mở khóa cổng 2 lớp (2-Step Live Arm Gate).',
       };
     }
-    if (liveArmState.exchangeId && liveArmState.exchangeId !== params.exchangeId.toLowerCase()) {
+    if (current.exchangeId && current.exchangeId !== params.exchangeId.toLowerCase()) {
       return {
         allowed: false,
-        reason: `LIVE_BLOCKED_EXCHANGE_MISMATCH: Cổng đang arm cho ${liveArmState.exchangeId.toUpperCase()}, không phải ${params.exchangeId.toUpperCase()}.`,
+        reason: `LIVE_BLOCKED_EXCHANGE_MISMATCH: Cổng đang arm cho ${current.exchangeId.toUpperCase()}, không phải ${params.exchangeId.toUpperCase()}.`,
       };
     }
     return { allowed: true };

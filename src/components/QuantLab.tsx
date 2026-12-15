@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Activity, Award, CheckCircle2, FlaskConical, Layers, Play, Sparkles } from 'lucide-react';
 import { getStrategyCatalog } from '../engine/adaptiveConfluence';
 import { formatAssetPrice } from '../engine/symbolSearch';
@@ -99,41 +99,48 @@ export const QuantLab: React.FC<QuantLabProps> = ({
   const selectedStrategyMeta =
     strategyCatalog.find((s) => s.id === strategyId) ?? strategyCatalog[0];
 
+  const selectedTickerSymbol = selectedTicker?.symbol;
+  const selectedTickerMarketType = selectedTicker?.marketType;
+  const selectedTickerExchange = selectedTicker?.exchange;
+  const resultRef = useRef(result);
+  resultRef.current = result;
+
   useEffect(() => {
-    if (selectedTicker) {
-      setSymbol(selectedTicker.symbol);
-      setMarketType(selectedTicker.marketType);
-      setExchange(selectedTicker.exchange);
+    if (selectedTickerSymbol && selectedTickerMarketType && selectedTickerExchange) {
+      setSymbol(selectedTickerSymbol);
+      setMarketType(selectedTickerMarketType);
+      setExchange(selectedTickerExchange);
       setError(null);
+      const currentResult = resultRef.current;
       const changedPair =
-        result &&
-        (result.config.symbol !== selectedTicker.symbol ||
-          result.config.marketType !== selectedTicker.marketType ||
+        currentResult &&
+        (currentResult.config.symbol !== selectedTickerSymbol ||
+          currentResult.config.marketType !== selectedTickerMarketType ||
           (resultExchange &&
-            resultExchange.toUpperCase() !== selectedTicker.exchange.toUpperCase()));
+            resultExchange.toUpperCase() !== selectedTickerExchange.toUpperCase()));
       if (changedPair) {
         setResult(null);
       }
       setBenchmark((prev) =>
         prev &&
-        (prev.symbol !== selectedTicker.symbol ||
-          prev.marketType !== selectedTicker.marketType ||
+        (prev.symbol !== selectedTickerSymbol ||
+          prev.marketType !== selectedTickerMarketType ||
           (resultExchange &&
-            resultExchange.toUpperCase() !== selectedTicker.exchange.toUpperCase()))
+            resultExchange.toUpperCase() !== selectedTickerExchange.toUpperCase()))
           ? null
           : prev,
       );
       setOptimization((prev) =>
         prev &&
-        (prev.symbol !== selectedTicker.symbol ||
-          prev.marketType !== selectedTicker.marketType ||
+        (prev.symbol !== selectedTickerSymbol ||
+          prev.marketType !== selectedTickerMarketType ||
           (resultExchange &&
-            resultExchange.toUpperCase() !== selectedTicker.exchange.toUpperCase()))
+            resultExchange.toUpperCase() !== selectedTickerExchange.toUpperCase()))
           ? null
           : prev,
       );
     }
-  }, [selectedTicker?.symbol, selectedTicker?.marketType, selectedTicker?.exchange, resultExchange]);
+  }, [selectedTickerSymbol, selectedTickerMarketType, selectedTickerExchange, resultExchange]);
 
   const handlePairSelectChange = (rawVal: string) => {
     const parsed = parsePairSelection(rawVal);

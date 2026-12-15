@@ -831,6 +831,25 @@ export function runMultiAgentDecisionPipeline(params: {
       ? Math.max(-0.04, Math.min(0.04, ((analogMemorySummary.analogWinRatePct - 50) / 100) * 0.14))
       : 0;
 
+  const l2SlopeShift =
+    hasRealBook && quantV2.vpinMicro.bookDepthSlopeRatio > 0
+      ? (direction === 'LONG' &&
+          quantV2.vpinMicro.bookDepthSlopeRatio >= 1.35 &&
+          quantV2.vpinMicro.microPriceSkewBps >= 0.5) ||
+        (direction === 'SHORT' &&
+          quantV2.vpinMicro.bookDepthSlopeRatio <= 0.74 &&
+          quantV2.vpinMicro.microPriceSkewBps <= -0.5)
+        ? 0.02
+        : (direction === 'LONG' &&
+              quantV2.vpinMicro.bookDepthSlopeRatio <= 0.65 &&
+              quantV2.vpinMicro.microPriceSkewBps <= -0.8) ||
+            (direction === 'SHORT' &&
+              quantV2.vpinMicro.bookDepthSlopeRatio >= 1.54 &&
+              quantV2.vpinMicro.microPriceSkewBps >= 0.8)
+          ? -0.025
+          : 0
+      : 0;
+
   const baseProbFromConfluence = quantAlpha
     ? 0.45 + ((quantAlpha.confluenceScore - 50) / 100) * 0.36
     : Math.min(0.68, (techScore * 0.35 + liqScore * 0.25 + quantEdge * 0.25 + dataQualityScore * 0.15) / 138);
@@ -839,7 +858,10 @@ export function runMultiAgentDecisionPipeline(params: {
     : baseProbFromConfluence;
   const estWinProb = Math.max(
     0.3,
-    Math.min(0.78, blendedBaseProb + htfProbShift + quantV2Shift + fundingFuelShift + whaleFlowShift + analogShift),
+    Math.min(
+      0.78,
+      blendedBaseProb + htfProbShift + quantV2Shift + fundingFuelShift + whaleFlowShift + analogShift + l2SlopeShift,
+    ),
   );
 
   const quantIntel = computeQuantIntelligenceSnapshot({
@@ -898,10 +920,21 @@ export function runMultiAgentDecisionPipeline(params: {
     );
   }
 
+  const crossAssetShift =
+    direction === 'LONG'
+      ? crossAssetAlpha?.spilloverVerdict === 'DECOUPLED_ALPHA_LEADER' ||
+        crossAssetAlpha?.spilloverVerdict === 'BTC_TAILWIND_ALIGNED'
+        ? 0.02
+        : crossAssetAlpha?.spilloverVerdict === 'BTC_HEADWIND_TRAP'
+          ? -0.03
+          : 0
+      : direction === 'SHORT' && crossAssetAlpha?.spilloverVerdict === 'BTC_HEADWIND_TRAP'
+        ? 0.015
+        : 0;
   const effectiveWinProb =
     quantIntel.conformal?.calibrationStatus === 'CONVERGED'
-      ? quantIntel.conformal.calibratedWinProbPct / 100
-      : estWinProb;
+      ? Math.max(0.3, Math.min(0.78, quantIntel.conformal.calibratedWinProbPct / 100 + crossAssetShift * 0.5))
+      : Math.max(0.3, Math.min(0.78, estWinProb + crossAssetShift));
   const effectiveSpreadBps =
     hasRealBook && Number.isFinite(orderBook.spreadBps) && orderBook.spreadBps > 0
       ? orderBook.spreadBps

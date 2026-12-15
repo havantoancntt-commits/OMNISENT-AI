@@ -221,7 +221,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
       {/* Global KPI Strip */}
       <section aria-label={t('cmd.ariaOverview')}>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          <div className="min-w-0 rounded-xl border border-slate-800/80 bg-[#0E1522] p-4">
+          <div className="om-card-surface min-w-0 rounded-xl border border-slate-800/80 bg-[#0E1522] p-4">
             <p className="text-xs text-slate-400">
               {t('cmd.kpi.totalEquity', { mode: portfolio.mode })}
             </p>
@@ -249,7 +249,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
             </div>
           </div>
 
-          <div className="min-w-0 rounded-xl border border-slate-800/80 bg-[#0E1522] p-4">
+          <div className="om-card-surface min-w-0 rounded-xl border border-slate-800/80 bg-[#0E1522] p-4">
             <p className="text-xs text-slate-400">{t('cmd.kpi.pnlTitle')}</p>
             <p
               className={`mt-1.5 font-mono text-xl font-semibold tabular-nums sm:text-2xl ${
@@ -271,7 +271,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
             </p>
           </div>
 
-          <div className="min-w-0 rounded-xl border border-slate-800/80 bg-[#0E1522] p-4">
+          <div className="om-card-surface min-w-0 rounded-xl border border-slate-800/80 bg-[#0E1522] p-4">
             <p className="text-xs text-slate-400">{t('cmd.kpi.coreTitle')}</p>
             <p className="mt-1.5 font-mono text-xl font-semibold tabular-nums text-cyan-400 sm:text-2xl">
               {onlineAgents}/{agents.length}
@@ -287,7 +287,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
             </p>
           </div>
 
-          <div className="min-w-0 rounded-xl border border-slate-800/80 bg-[#0E1522] p-4">
+          <div className="om-card-surface min-w-0 rounded-xl border border-slate-800/80 bg-[#0E1522] p-4">
             <div className="flex items-center justify-between gap-2">
               <p className="min-w-0 truncate text-xs text-slate-400">{t('cmd.kpi.dataFeed')}</p>
               {dataFreshness && (
@@ -383,7 +383,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
               fallback={
                 <div
                   aria-busy="true"
-                  className="flex h-[320px] items-center justify-center rounded-xl border border-slate-800/90 bg-[#090F1A] text-xs text-slate-400 animate-pulse sm:h-[400px]"
+                  className="animate-scan-sweep flex h-[320px] items-center justify-center rounded-xl border border-slate-800/90 bg-[#090F1A] text-xs font-mono text-slate-400 sm:h-[400px]"
                 >
                   {t('cmd.room3d.title')}...
                 </div>
@@ -445,7 +445,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
 
         {/* Right Column: Full-Market Signal Pulse & Quick Multi-Agent Signal */}
         <div className="flex flex-col gap-4 lg:col-span-4">
-          <div className="rounded-xl border border-slate-800/90 bg-[#0E1522] p-4">
+          <div className="om-card-surface rounded-xl border border-slate-800/90 bg-[#0E1522] p-4">
             <div className="flex items-center justify-between gap-2">
               <h2 className="font-display text-sm font-semibold text-slate-100">
                 {t('cmd.market.title')}
@@ -642,7 +642,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
           {/* Unified AI Analysis & 9-Gate Auto-Pilot Engine Card */}
           <div
             data-testid="unified-ai-autopilot-card"
-            className={`rounded-xl border border-slate-800/90 bg-[#0E1522] p-4 ${
+            className={`om-card-surface rounded-xl border border-slate-800/90 bg-[#0E1522] p-4 ${
               pipelineLoading ? 'animate-scan-sweep' : ''
             }`}
           >

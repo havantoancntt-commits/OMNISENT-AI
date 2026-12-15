@@ -1193,5 +1193,236 @@ test('LiveExecutionGate, Multi-Channel Notification Hub, Calibration API & Works
   }
 });
 
+test('AES-256-GCM Vault key rotation (kid v2, VAULT_ENCRYPTION_KEY_PREVIOUS recovery, and POST /api/admin/vault/rotate)', async () => {
+  const {
+    decryptSecretPayload,
+    encryptSecretPayload,
+    getActiveVaultKeyId,
+  } = await import('../server/cryptoVault.ts');
 
+  const prevAdmin = process.env.OMNISENT_ADMIN_TOKEN;
+  const prevTrader = process.env.OMNISENT_TRADER_TOKEN;
+  const prevVault = process.env.VAULT_ENCRYPTION_KEY;
+  const prevOldVault = process.env.VAULT_ENCRYPTION_KEY_PREVIOUS;
+  const prevVaultList = process.env.VAULT_ENCRYPTION_KEYS;
 
+  const oldKey = 'vault-legacy-key-2025-rotation-test-01';
+  const newKey = 'vault-modern-key-2026-rotation-test-02';
+  process.env.OMNISENT_ADMIN_TOKEN = 'vault-rotate-admin-token';
+  process.env.OMNISENT_TRADER_TOKEN = 'vault-rotate-trader-token';
+  process.env.VAULT_ENCRYPTION_KEY = oldKey;
+  delete process.env.VAULT_ENCRYPTION_KEY_PREVIOUS;
+  delete process.env.VAULT_ENCRYPTION_KEYS;
+
+  try {
+    const oldKid = getActiveVaultKeyId();
+    const cipherOld = encryptSecretPayload({
+      apiKey: 'binance-key-rotate-1234',
+      apiSecret: 'binance-secret-rotate-5678',
+    });
+    const parsedOld = JSON.parse(cipherOld) as { v: number; kid: string };
+    assert.equal(parsedOld.v, 2);
+    assert.equal(parsedOld.kid, oldKid);
+
+    dbModule.saveExchangeCredentials({
+      exchangeId: 'binance',
+      encryptedCredentials: cipherOld,
+      maskedApiKey: 'bina••••1234',
+      spotTrade: true,
+      futuresTrade: true,
+      environment: 'TESTNET',
+      verificationStatus: 'VERIFIED_TESTNET',
+      lastVerifiedUtc: new Date().toISOString(),
+      verificationNote: 'Testnet rotation probe',
+    });
+
+    const notifSave = await fetch(`${baseUrl}/api/notifications/config`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer vault-rotate-admin-token',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        discordEnabled: true,
+        discordWebhookUrl: 'https://discord.com/api/webhooks/998877665544332211/rotateSecretTokenXYZ123456',
+      }),
+    });
+    assert.equal(notifSave.status, 200);
+
+    // Rotating VAULT_ENCRYPTION_KEY without VAULT_ENCRYPTION_KEY_PREVIOUS fails closed on legacy blobs
+    process.env.VAULT_ENCRYPTION_KEY = newKey;
+    assert.throws(() => decryptSecretPayload(cipherOld));
+
+    // Providing VAULT_ENCRYPTION_KEY_PREVIOUS allows clean decryption & re-encryption under new active kid
+    process.env.VAULT_ENCRYPTION_KEY_PREVIOUS = oldKey;
+    const decViaFallback = decryptSecretPayload(cipherOld);
+    assert.equal(decViaFallback.apiKey, 'binance-key-rotate-1234');
+
+    const traderDenied = await fetch(`${baseUrl}/api/admin/vault/rotate`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer vault-rotate-trader-token' },
+    });
+    assert.equal(traderDenied.status, 403);
+
+    const rotateRes = await fetch(`${baseUrl}/api/admin/vault/rotate`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer vault-rotate-admin-token' },
+    });
+    assert.equal(rotateRes.status, 200);
+    const rotateJson = (await rotateRes.json()) as {
+      ok: boolean;
+      activeKid: string;
+      rotatedExchanges: number;
+      notificationSecretsRotated: boolean;
+      failedExchangeIds: string[];
+    };
+    assert.equal(rotateJson.ok, true);
+    assert.equal(rotateJson.activeKid, getActiveVaultKeyId());
+    assert.ok(rotateJson.rotatedExchanges >= 1);
+    assert.equal(rotateJson.notificationSecretsRotated, true);
+    assert.deepEqual(rotateJson.failedExchangeIds, []);
+
+    // After removing VAULT_ENCRYPTION_KEY_PREVIOUS, stored exchange + notification blobs still decrypt under newKey alone
+    delete process.env.VAULT_ENCRYPTION_KEY_PREVIOUS;
+    const reloadedEx = dbModule.getExchangeEncryptedCredentials('binance');
+    assert.ok(reloadedEx?.encryptedCredentials);
+    const reloadedPlain = decryptSecretPayload(reloadedEx.encryptedCredentials);
+    assert.equal(reloadedPlain.apiSecret, 'binance-secret-rotate-5678');
+
+    const { getNotificationChannelConfigSummary } = await import('../server/notificationHub.ts');
+    const notifAfter = getNotificationChannelConfigSummary();
+    assert.equal(notifAfter.hasDiscordWebhook, true);
+  } finally {
+    dbModule.disconnectExchange('binance');
+    dbModule.setAppStateJson('notification_channels_v1', {
+      telegramEnabled: false,
+      discordEnabled: false,
+      webPushEnabled: false,
+      minPriority: 'HIGH_ONLY',
+      cooldownSec: 45,
+      events: { whaleTransfers: true, highEvSignals: true, orderFills: true, riskEmergency: true },
+      encryptedSecrets: null,
+      updatedAtUtc: null,
+    });
+    if (prevVault !== undefined) process.env.VAULT_ENCRYPTION_KEY = prevVault;
+    else delete process.env.VAULT_ENCRYPTION_KEY;
+    if (prevOldVault !== undefined) process.env.VAULT_ENCRYPTION_KEY_PREVIOUS = prevOldVault;
+    else delete process.env.VAULT_ENCRYPTION_KEY_PREVIOUS;
+    if (prevVaultList !== undefined) process.env.VAULT_ENCRYPTION_KEYS = prevVaultList;
+    else delete process.env.VAULT_ENCRYPTION_KEYS;
+    if (prevAdmin !== undefined) process.env.OMNISENT_ADMIN_TOKEN = prevAdmin;
+    else delete process.env.OMNISENT_ADMIN_TOKEN;
+    if (prevTrader !== undefined) process.env.OMNISENT_TRADER_TOKEN = prevTrader;
+    else delete process.env.OMNISENT_TRADER_TOKEN;
+  }
+});
+
+test('Live Execution Arm Gate persists to SQLite app_state store and survives in-memory reload', async () => {
+  const {
+    armLiveExecutionGate,
+    disarmLiveExecutionGate,
+    getLiveExecutionArmStatus,
+    registerLiveArmStateStore,
+  } = await import('../server/executionAdapter.ts');
+
+  const verifiedTestnetEx = {
+    id: 'binance',
+    name: 'Binance',
+    supportedMarkets: ['SPOT', 'FUTURES'],
+    connectionStatus: 'CONNECTED',
+    apiStatus: 'OPERATIONAL',
+    wsStatus: 'CONNECTED',
+    verificationStatus: 'VERIFIED_TESTNET',
+    environment: 'TESTNET',
+    hasApiKeyConfigured: true,
+    maskedApiKey: 'test••••key',
+    lastVerifiedUtc: new Date().toISOString(),
+    verificationNote: null,
+    accountEquitySummaryUsd: 1000,
+    permissions: { read: true, spotTrade: true, futuresTrade: true, withdrawalBlocked: true },
+    apiLatencyMs: 20,
+    lastSyncUtc: new Date().toISOString(),
+    dataHealth: 'HEALTHY',
+    makerFeeBps: 2,
+    takerFeeBps: 4,
+  } as any;
+
+  try {
+    const armed = armLiveExecutionGate({
+      exchangeId: 'binance',
+      exchanges: [verifiedTestnetEx],
+      actor: 'STORE_TEST_ADMIN',
+      ttlMinutes: 20,
+    });
+    assert.equal(armed.ok, true);
+
+    const persisted = dbModule.getAppStateJson<{ armed: boolean; exchangeId: string | null } | null>(
+      'live_execution_arm_v1',
+      null,
+    );
+    assert.ok(persisted && persisted.armed === true && persisted.exchangeId === 'binance');
+
+    // Simulate cold reload by re-registering store from SQLite
+    registerLiveArmStateStore({
+      load: () =>
+        dbModule.getAppStateJson<import('../server/executionAdapter.ts').InternalLiveArmState | null>(
+          'live_execution_arm_v1',
+          null,
+        ),
+      save: (st) => dbModule.setAppStateJson('live_execution_arm_v1', st, true),
+    });
+    const statusAfterReload = getLiveExecutionArmStatus({
+      exchanges: [verifiedTestnetEx],
+      authEnforced: true,
+    });
+    assert.equal(statusAfterReload.armed, true);
+    assert.equal(statusAfterReload.armedExchangeId, 'binance');
+  } finally {
+    disarmLiveExecutionGate();
+  }
+});
+
+test('verifyProductionConfiguration detects placeholders/missing env vars and passes only when all production bindings are clean', async () => {
+  const { verifyProductionConfiguration } = await import('../scripts/verify-prod-config.mjs');
+  const blocked = verifyProductionConfiguration({
+    rootDir: process.cwd(),
+    env: {},
+    strict: true,
+  });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.placeholdersOk, false);
+  assert.ok(blocked.blockers.some((b: { id: string }) => b.id === 'CF_PLACEHOLDER_D1_ID'));
+  assert.ok(blocked.blockers.some((b: { id: string }) => b.id === 'ENV_CRON_SECRET_MISSING'));
+
+  const cleanDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnisent-clean-cfg-'));
+  try {
+    fs.mkdirSync(path.join(cleanDir, 'cloudflare'), { recursive: true });
+    fs.writeFileSync(
+      path.join(cleanDir, 'cloudflare', 'wrangler.toml'),
+      'APP_ORIGIN = "https://omnisent.example.com"\ndatabase_id = "11111111-2222-3333-4444-555555555555"\nid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"\n',
+    );
+    fs.writeFileSync(path.join(cleanDir, 'vercel.json'), '{"crons":[]}');
+
+    const clean = verifyProductionConfiguration({
+      rootDir: cleanDir,
+      strict: true,
+      env: {
+        DATABASE_URL: 'postgresql://user:pass@ep-cool.neon.tech/omnisent?sslmode=require',
+        UPSTASH_REDIS_REST_URL: 'https://us1-sample.upstash.io',
+        UPSTASH_REDIS_REST_TOKEN: 'upstash-token-secret-123456',
+        CRON_SECRET: 'cron-secret-value-1234567890',
+        VAPID_PUBLIC_KEY: 'BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nksh8',
+        VAPID_PRIVATE_KEY: 'clean-vapid-private-key-sample-1234567890',
+        VAULT_ENCRYPTION_KEY: 'clean-vault-master-key-1234567890',
+        OMNISENT_ADMIN_TOKEN: 'clean-admin-bearer-token-1234567890',
+        ALLOWED_ORIGIN: 'https://omnisent.example.com',
+        OMNISENT_LIVE_EXECUTION_ENABLED: 'false',
+      },
+    });
+    assert.equal(clean.ok, true);
+    assert.equal(clean.placeholdersOk, true);
+    assert.equal(clean.blockers.length, 0);
+  } finally {
+    fs.rmSync(cleanDir, { recursive: true, force: true });
+  }
+});

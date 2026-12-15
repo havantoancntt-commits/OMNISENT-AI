@@ -1,8 +1,10 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
+  buildSmoothAreaPath,
   buildSparklineGeometry,
   computeAgentCouncilChartStats,
   computeCumulativeDepthCurve,
+  summarizeCapitalFlowInsight,
 } from '../engine/realtimeCharts';
 import { formatChartPrice } from '../engine/chartGeometry';
 import { formatCompactUsd, getSmartPriceDecimals } from '../engine/symbolSearch';
@@ -414,7 +416,7 @@ export const OrderBookDepthChart: React.FC<OrderBookDepthChartProps> = ({
 };
 
 /* ============================================================================
- * 3. CapitalFlowRealtimeChart — Live Venue Share & Rotation Trajectory
+ * 3. CapitalFlowRealtimeChart — Smart Rotation Trajectory & Bipolar Venue Flow
  * ========================================================================== */
 
 export interface CapitalFlowHistorySample {
@@ -427,172 +429,696 @@ export interface CapitalFlowHistorySample {
 interface CapitalFlowRealtimeChartProps {
   venueFlows: MarketWideCapitalFlowSnapshot['venueFlows'];
   history: CapitalFlowHistorySample[];
+  snapshot?: MarketWideCapitalFlowSnapshot | null;
+}
+
+const VENUE_ALLOCATION_COLORS = ['#22d3ee', '#38bdf8', '#818cf8', '#a78bfa', '#f59e0b'];
+
+function getVenueBiasCueKey(score: number): string {
+  if (score >= 25) return 'chart.flowVenueInflowStrong';
+  if (score >= 8) return 'chart.flowVenueInflowMild';
+  if (score <= -25) return 'chart.flowVenueOutflowStrong';
+  if (score <= -8) return 'chart.flowVenueOutflowMild';
+  return 'chart.flowVenueNeutral';
 }
 
 export const CapitalFlowRealtimeChart: React.FC<CapitalFlowRealtimeChartProps> = ({
   venueFlows,
   history,
+  snapshot = null,
 }) => {
   const { t } = useI18n();
   const [containerRef, width] = useContainerWidth(640);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [viewMode, setViewMode] = useState<'FLOW' | 'STRUCTURE'>('FLOW');
+  const [showDeltaSeries, setShowDeltaSeries] = useState(true);
+  const [showSpotSeries, setShowSpotSeries] = useState(true);
+  const [focusedVenue, setFocusedVenue] = useState<string | null>(null);
 
-  const svgW = Math.max(280, width);
-  const isCompact = svgW < 520;
-  const streamW = isCompact ? svgW : Math.floor(svgW * 0.56);
-  const streamH = 148;
-  const padL = 34;
-  const padR = 14;
-  const padTop = 16;
-  const padBot = 20;
-  const innerW = Math.max(80, streamW - padL - padR);
-  const innerH = streamH - padTop - padBot;
+  const uid = useId().replace(/:/g, '');
+  const altPosGradId = `capAltPos-${uid}`;
+  const altNegGradId = `capAltNeg-${uid}`;
+  const spotAreaGradId = `capSpotArea-${uid}`;
 
-  const pts = history.length >= 2 ? history : history.length === 1 ? [history[0], history[0]] : [];
+  const pts = useMemo(
+    () => (history.length >= 2 ? history : history.length === 1 ? [history[0], history[0]] : []),
+    [history],
+  );
+  const isInitialWarmup = history.length <= 2;
+
   const activeIdx =
     hoverIdx !== null && hoverIdx >= 0 && hoverIdx < pts.length ? hoverIdx : pts.length - 1;
   const activePt = pts[activeIdx] ?? null;
 
+  const insight = useMemo(() => {
+    const majorsBias = snapshot?.majorsNetFlowBiasPct ?? 0;
+    const altsBias =
+      snapshot?.altcoinsNetFlowBiasPct ??
+      (activePt ? majorsBias + activePt.altMinusMajorPct : 0);
+    const spotLead = snapshot?.spotLeadBiasPct ?? activePt?.spotLeadPct ?? 0;
+    const spotShare = snapshot?.spotVolumeSharePct ?? activePt?.spotSharePct;
+    return summarizeCapitalFlowInsight({
+      majorsNetFlowBiasPct: majorsBias,
+      altcoinsNetFlowBiasPct: altsBias,
+      spotLeadBiasPct: spotLead,
+      spotVolumeSharePct: spotShare,
+      venueFlows,
+    });
+  }, [snapshot, venueFlows, activePt]);
+
+  const spotShareLive = snapshot?.spotVolumeSharePct ?? activePt?.spotSharePct ?? 0;
+  const perpShareLive =
+    snapshot?.perpVolumeSharePct ?? Math.max(0, Math.min(100, 100 - spotShareLive));
+  const deltaLive = activePt?.altMinusMajorPct ?? insight.altDeltaPct;
+
+  const svgW = Math.max(280, width);
+  const isCompact = svgW < 540;
+  const streamW = isCompact ? svgW - 16 : Math.floor((svgW - 24) * 0.57);
+  const streamH = isCompact ? 172 : 182;
+  const padL = 38;
+  const padR = 38;
+  const padTop = 18;
+  const padBot = 24;
+  const innerW = Math.max(90, streamW - padL - padR);
+  const innerH = streamH - padTop - padBot;
+
   const deltas = pts.map((p) => p.altMinusMajorPct);
-  const minD = Math.min(-4, ...(deltas.length ? deltas : [0]));
-  const maxD = Math.max(4, ...(deltas.length ? deltas : [0]));
-  const spanD = Math.max(1, maxD - minD);
+  const peakObservedDelta = Math.max(...deltas.map((d) => Math.abs(d)), Math.abs(deltaLive), 1);
+  const absPeakDelta = Math.max(8, Math.ceil(peakObservedDelta * 1.38));
+  const minD = -absPeakDelta;
+  const maxD = absPeakDelta;
+  const spanD = Math.max(2, maxD - minD);
 
   const toX = (i: number) => padL + (i / Math.max(1, pts.length - 1)) * innerW;
   const toYDelta = (d: number) => padTop + ((maxD - d) / spanD) * innerH;
-  const toYSpot = (pct: number) => padTop + ((100 - Math.max(0, Math.min(100, pct))) / 100) * innerH;
-  const zeroY = toYDelta(0);
+  const toYSpot = (pct: number) =>
+    padTop + ((100 - Math.max(0, Math.min(100, pct))) / 100) * innerH;
 
-  const deltaPath = pts
-    .map((p, i) => `${i === 0 ? 'M' : 'L'}${toX(i).toFixed(1)},${toYDelta(p.altMinusMajorPct).toFixed(1)}`)
-    .join(' ');
-  const spotPath = pts
-    .map((p, i) => `${i === 0 ? 'M' : 'L'}${toX(i).toFixed(1)},${toYSpot(p.spotSharePct).toFixed(1)}`)
-    .join(' ');
+  const zeroY = toYDelta(0);
+  const bottomY = padTop + innerH;
+
+  const deltaCoords = pts.map((p, i) => ({
+    x: toX(i),
+    y: toYDelta(p.altMinusMajorPct),
+  }));
+  const spotCoords = pts.map((p, i) => ({
+    x: toX(i),
+    y: toYSpot(p.spotSharePct),
+  }));
+
+  const deltaGeom = buildSmoothAreaPath(deltaCoords, zeroY, 0.24);
+  const spotGeom = buildSmoothAreaPath(spotCoords, bottomY, 0.24);
+  const deltaPositiveTone = (activePt?.altMinusMajorPct ?? deltaLive) >= 0;
+  const deltaStroke = deltaPositiveTone ? '#10b981' : '#f43f5e';
+
+  const activeTimeStr = activePt
+    ? new Date(activePt.timestampMs).toISOString().slice(11, 19) + ' UTC'
+    : '--:--:--';
+
+  const deltaFmt = `${deltaLive >= 0 ? '+' : ''}${deltaLive.toFixed(2)}%`;
+  const weightedScoreFmt = `${insight.weightedFlowScore >= 0 ? '+' : ''}${insight.weightedFlowScore}`;
+
+  const toggleSeries = (target: 'DELTA' | 'SPOT') => {
+    if (target === 'DELTA') {
+      if (showDeltaSeries && !showSpotSeries) return;
+      setShowDeltaSeries((prev) => !prev);
+    } else {
+      if (showSpotSeries && !showDeltaSeries) return;
+      setShowSpotSeries((prev) => !prev);
+    }
+  };
+
+  const handleSvgPointer = (clientX: number, rect: DOMRect) => {
+    if (pts.length < 2) return;
+    const xSvg = ((clientX - rect.left) / Math.max(1, rect.width)) * streamW;
+    const rel = Math.max(0, Math.min(1, (xSvg - padL) / Math.max(1, innerW)));
+    setHoverIdx(Math.round(rel * (pts.length - 1)));
+  };
 
   return (
     <div
       ref={containerRef}
       data-testid="capital-flow-realtime-chart"
-      className="rounded-lg border border-slate-800/80 bg-[#070B12] p-3"
+      className="rounded-xl border border-slate-800/80 bg-[#070B12] p-3.5 sm:p-4"
     >
-      <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-        <span className="font-semibold text-slate-200">{t('chart.flowStreamTitle')}</span>
-        {activePt && (
-          <div className="flex flex-wrap items-center gap-3 font-mono tabular-nums">
-            <span className="text-cyan-300">
-              {t('chart.flowSpotShare')} {activePt.spotSharePct.toFixed(1)}%
-            </span>
-            <span className={activePt.altMinusMajorPct >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
-              {t('chart.flowAltDelta')} {activePt.altMinusMajorPct >= 0 ? '+' : ''}
-              {activePt.altMinusMajorPct.toFixed(2)}%
-            </span>
-          </div>
-        )}
-      </div>
-
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 lg:items-center">
-        {/* Live Streaming Rotation Curves */}
-        <div className="lg:col-span-7">
-          {pts.length >= 2 && (
-            <svg
-              width={streamW}
-              height={streamH}
-              viewBox={`0 0 ${streamW} ${streamH}`}
-              role="img"
-              aria-label={t('chart.flowStreamTitle')}
-              className="block w-full cursor-crosshair select-none"
-              onPointerMove={(e) => {
-                const rect = e.currentTarget.getBoundingClientRect();
-                const xSvg = ((e.clientX - rect.left) / Math.max(1, rect.width)) * streamW;
-                const rel = Math.max(0, Math.min(1, (xSvg - padL) / Math.max(1, innerW)));
-                setHoverIdx(Math.round(rel * (pts.length - 1)));
-              }}
-              onPointerLeave={() => setHoverIdx(null)}
-            >
-              <line x1={padL} y1={zeroY} x2={streamW - padR} y2={zeroY} stroke="#1e293b" strokeDasharray="3 3" strokeWidth="1" />
-              <text x="2" y={zeroY + 3} fill="#64748b" fontSize="9" fontFamily="JetBrains Mono, monospace">
-                0%
-              </text>
-              <text x="2" y={padTop + 6} fill="#64748b" fontSize="9" fontFamily="JetBrains Mono, monospace">
-                +{maxD.toFixed(0)}%
-              </text>
-              <text x="2" y={padTop + innerH} fill="#64748b" fontSize="9" fontFamily="JetBrains Mono, monospace">
-                {minD.toFixed(0)}%
-              </text>
-
-              <path
-                d={spotPath}
-                fill="none"
-                stroke="#22d3ee"
-                strokeWidth="1.5"
-                strokeDasharray="4 4"
-                className="animate-flow-dash"
-                opacity="0.82"
-              />
-              <path d={deltaPath} fill="none" stroke="#10b981" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-
-              {activePt && (
-                <>
-                  <line
-                    x1={toX(activeIdx)}
-                    y1={padTop}
-                    x2={toX(activeIdx)}
-                    y2={padTop + innerH}
-                    stroke="#64748b"
-                    strokeDasharray="2 2"
-                    strokeWidth="1"
-                  />
-                  {hoverIdx === null && (
-                    <circle cx={toX(activeIdx)} cy={toYDelta(activePt.altMinusMajorPct)} r="5" fill="#10b981" className="animate-live-ping" />
-                  )}
-                  <circle cx={toX(activeIdx)} cy={toYDelta(activePt.altMinusMajorPct)} r="3.5" fill="#10b981" stroke="#070B12" strokeWidth="1.2" />
-                  <circle cx={toX(activeIdx)} cy={toYSpot(activePt.spotSharePct)} r="3" fill="#22d3ee" stroke="#070B12" strokeWidth="1.2" />
-                </>
-              )}
-
-              <text x={padL} y={streamH - 4} fill="#64748b" fontSize="9" fontFamily="JetBrains Mono, monospace">
-                {pts.length} snaps
-              </text>
-              <text x={streamW - padR} y={streamH - 4} textAnchor="end" fill="#94a3b8" fontSize="9" fontFamily="JetBrains Mono, monospace">
-                {activePt ? new Date(activePt.timestampMs).toISOString().slice(11, 19) + ' UTC' : ''}
-              </text>
-            </svg>
+      {/* Top Header & Interactive Mode Switcher */}
+      <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h3 className="font-display text-sm font-semibold text-slate-100">
+            {t('chart.flowStreamTitle')}
+          </h3>
+          {activePt && (
+            <p className="mt-0.5 font-mono text-[11px] tabular-nums text-slate-400">
+              {t('chart.flowSamplesMeta', {
+                count: history.length,
+                time: activeTimeStr,
+              })}
+            </p>
           )}
         </div>
 
-        {/* Venue Share & Flow Bias Horizontal Visualizer */}
-        <div className="space-y-2 lg:col-span-5">
-          {venueFlows.slice(0, 5).map((v) => {
-            const shareW = Math.max(4, Math.min(100, v.sharePct));
-            const bull = v.flowBiasScore >= 0;
-            return (
-              <div key={v.exchange} className="font-mono text-[11px] tabular-nums">
-                <div className="mb-0.5 flex items-center justify-between gap-2">
-                  <span className="font-sans font-semibold text-slate-200">{v.exchange}</span>
-                  <span className="text-slate-400">
-                    {v.sharePct.toFixed(1)}% ·{' '}
-                    <span className={bull ? 'text-emerald-400' : 'text-rose-400'}>
-                      {v.flowBiasScore >= 0 ? '+' : ''}
-                      {v.flowBiasScore.toFixed(0)}
-                    </span>
-                  </span>
-                </div>
-                <svg className="h-2 w-full overflow-hidden rounded bg-slate-900" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true">
-                  <rect
-                    x="0"
-                    y="0"
-                    width={shareW}
-                    height="6"
-                    rx="2"
-                    className={bull ? 'fill-emerald-500/80' : 'fill-rose-500/80'}
-                  />
-                </svg>
-              </div>
-            );
-          })}
+        <div className="inline-flex self-start rounded-lg border border-slate-800 bg-[#0E1522] p-0.5 sm:self-auto">
+          <button
+            type="button"
+            onClick={() => setViewMode('FLOW')}
+            data-testid="capital-flow-tab-trajectory"
+            className={`min-h-[34px] rounded-md px-3 text-xs font-medium transition-colors ${
+              viewMode === 'FLOW'
+                ? 'bg-cyan-500/20 text-cyan-300'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            {t('chart.flowTabTrajectory')}
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewMode('STRUCTURE')}
+            data-testid="capital-flow-tab-structure"
+            className={`min-h-[34px] rounded-md px-3 text-xs font-medium transition-colors ${
+              viewMode === 'STRUCTURE'
+                ? 'bg-cyan-500/20 text-cyan-300'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            {t('chart.flowTabStructure')}
+          </button>
         </div>
       </div>
+
+      {/* Plain-Language Smart AI Synthesis */}
+      <p
+        data-testid="capital-flow-insight-summary"
+        className="mt-2.5 border-l-2 border-cyan-400/70 pl-3 text-xs leading-relaxed text-slate-200"
+      >
+        {t(`chart.flowInsight.${insight.rotationDirection}` as Parameters<typeof t>[0], {
+          delta: deltaFmt,
+        })}
+        {' — '}
+        <span
+          className={
+            insight.flowBalanceDirection === 'INFLOW'
+              ? 'font-medium text-emerald-400'
+              : insight.flowBalanceDirection === 'OUTFLOW'
+                ? 'font-medium text-rose-400'
+                : 'font-medium text-amber-300'
+          }
+        >
+          {t(`chart.flowInsightFlow.${insight.flowBalanceDirection}` as Parameters<typeof t>[0], {
+            score: weightedScoreFmt,
+          })}
+        </span>
+        {' · '}
+        <span className="text-cyan-300">
+          {t(`chart.flowInsightSpot.${insight.spotBiasDirection}` as Parameters<typeof t>[0], {
+            spot: spotShareLive.toFixed(1),
+          })}
+        </span>
+      </p>
+
+      {viewMode === 'FLOW' ? (
+        <div className="mt-3.5 grid grid-cols-1 gap-4 lg:grid-cols-12 lg:items-start">
+          {/* LEFT: Dual-Axis Smooth Rotation & Spot Trajectory */}
+          <div className="lg:col-span-7">
+            {/* Interactive Legend Controls */}
+            <div className="mb-2 flex flex-wrap items-center gap-1.5 font-mono text-[10.5px] sm:text-[11px] tabular-nums">
+              <button
+                type="button"
+                onClick={() => toggleSeries('DELTA')}
+                aria-pressed={showDeltaSeries}
+                className={`inline-flex min-h-[30px] items-center gap-1.5 rounded-md border px-2 py-1 transition-colors ${
+                  showDeltaSeries
+                    ? 'border-slate-700 bg-[#0E1522] text-slate-100'
+                    : 'border-slate-800/70 bg-transparent text-slate-500 opacity-60'
+                }`}
+              >
+                <span
+                  className="h-2 w-2 rounded-full"
+                  style={{ backgroundColor: deltaStroke }}
+                />
+                <span>{t('chart.flowAltDelta')}</span>
+                <span className={deltaPositiveTone ? 'font-semibold text-emerald-400' : 'font-semibold text-rose-400'}>
+                  {deltaFmt}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => toggleSeries('SPOT')}
+                aria-pressed={showSpotSeries}
+                className={`inline-flex min-h-[30px] items-center gap-1.5 rounded-md border px-2 py-1 transition-colors ${
+                  showSpotSeries
+                    ? 'border-slate-700 bg-[#0E1522] text-slate-100'
+                    : 'border-slate-800/70 bg-transparent text-slate-500 opacity-60'
+                }`}
+              >
+                <span className="h-0.5 w-3 border-b-2 border-dashed border-cyan-400" />
+                <span>{t('chart.flowSpotShare')}</span>
+                <span className="font-semibold text-cyan-300">
+                  {(activePt?.spotSharePct ?? spotShareLive).toFixed(1)}%
+                </span>
+              </button>
+            </div>
+
+            {pts.length >= 2 && (
+              <svg
+                width={streamW}
+                height={streamH}
+                viewBox={`0 0 ${streamW} ${streamH}`}
+                role="img"
+                aria-label={t('chart.flowStreamTitle')}
+                className="block w-full touch-pan-y cursor-crosshair select-none rounded-lg border border-slate-800/70 bg-[#050910]"
+                onPointerDown={(e) => handleSvgPointer(e.clientX, e.currentTarget.getBoundingClientRect())}
+                onPointerMove={(e) => handleSvgPointer(e.clientX, e.currentTarget.getBoundingClientRect())}
+                onPointerLeave={() => setHoverIdx(null)}
+              >
+                <defs>
+                  <linearGradient id={altPosGradId} x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor="#10b981" stopOpacity="0.28" />
+                    <stop offset="100%" stopColor="#10b981" stopOpacity="0.02" />
+                  </linearGradient>
+                  <linearGradient id={altNegGradId} x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor="#f43f5e" stopOpacity="0.03" />
+                    <stop offset="100%" stopColor="#f43f5e" stopOpacity="0.28" />
+                  </linearGradient>
+                  <linearGradient id={spotAreaGradId} x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor="#22d3ee" stopOpacity="0.16" />
+                    <stop offset="100%" stopColor="#22d3ee" stopOpacity="0.01" />
+                  </linearGradient>
+                </defs>
+
+                {/* Semantic Zones above / below 0% Delta */}
+                <rect
+                  x={padL}
+                  y={padTop}
+                  width={innerW}
+                  height={Math.max(0, zeroY - padTop)}
+                  fill="#10b981"
+                  opacity="0.04"
+                />
+                <rect
+                  x={padL}
+                  y={zeroY}
+                  width={innerW}
+                  height={Math.max(0, bottomY - zeroY)}
+                  fill="#f43f5e"
+                  opacity="0.04"
+                />
+
+                {/* Horizontal Grid & Left Delta Labels */}
+                <line x1={padL} y1={padTop} x2={streamW - padR} y2={padTop} stroke="#131D2E" strokeWidth="1" />
+                <line x1={padL} y1={zeroY} x2={streamW - padR} y2={zeroY} stroke="#334155" strokeDasharray="3 3" strokeWidth="1" />
+                <line x1={padL} y1={bottomY} x2={streamW - padR} y2={bottomY} stroke="#131D2E" strokeWidth="1" />
+
+                <text x={padL - 4} y={padTop + 7} textAnchor="end" fill="#10b981" fontSize="9" fontFamily="JetBrains Mono, monospace">
+                  +{maxD}%
+                </text>
+                <text x={padL - 4} y={zeroY + 3} textAnchor="end" fill="#94a3b8" fontSize="9" fontFamily="JetBrains Mono, monospace">
+                  0%
+                </text>
+                <text x={padL - 4} y={bottomY - 1} textAnchor="end" fill="#f43f5e" fontSize="9" fontFamily="JetBrains Mono, monospace">
+                  {minD}%
+                </text>
+
+                {/* Dedicated Right-Hand Axis for Spot Share % (0% -> 100%) */}
+                <text x={streamW - padR + 4} y={padTop + 7} fill="#22d3ee" fontSize="8.5" fontFamily="JetBrains Mono, monospace" opacity="0.85">
+                  100%
+                </text>
+                <text x={streamW - padR + 4} y={zeroY + 3} fill="#22d3ee" fontSize="8.5" fontFamily="JetBrains Mono, monospace" opacity="0.65">
+                  50%
+                </text>
+                <text x={streamW - padR + 4} y={bottomY - 1} fill="#22d3ee" fontSize="8.5" fontFamily="JetBrains Mono, monospace" opacity="0.85">
+                  0%
+                </text>
+
+                {/* Zone Micro-Context cleanly placed without curve collision */}
+                <text x={padL + 6} y={padTop + 10} fill="#34d399" fontSize="8.5" fontFamily="Inter, sans-serif" opacity="0.72">
+                  {t('chart.flowZoneAlt')}
+                </text>
+                <text x={padL + 6} y={zeroY + 12} fill="#fb7185" fontSize="8.5" fontFamily="Inter, sans-serif" opacity="0.68">
+                  {t('chart.flowZoneMajor')}
+                </text>
+
+                {/* Spot Share % Trajectory (Dedicated 0..100% Right Axis) */}
+                {showSpotSeries && (
+                  <>
+                    <path d={spotGeom.areaPath} fill={`url(#${spotAreaGradId})`} />
+                    <path
+                      d={spotGeom.linePath}
+                      fill="none"
+                      stroke="#22d3ee"
+                      strokeWidth="1.6"
+                      strokeDasharray="4 4"
+                      className="animate-flow-dash"
+                      opacity="0.9"
+                    />
+                  </>
+                )}
+
+                {/* Δ Alt-Major Trajectory (Left Symmetric Axis) */}
+                {showDeltaSeries && (
+                  <>
+                    <path
+                      d={deltaGeom.areaPath}
+                      fill={`url(#${deltaPositiveTone ? altPosGradId : altNegGradId})`}
+                    />
+                    <path
+                      d={deltaGeom.linePath}
+                      fill="none"
+                      stroke={deltaStroke}
+                      strokeWidth="2.2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </>
+                )}
+
+                {/* Baseline Anchor Ring & Live Interactive Focus */}
+                {activePt && (
+                  <>
+                    <line
+                      x1={toX(activeIdx)}
+                      y1={padTop}
+                      x2={toX(activeIdx)}
+                      y2={bottomY}
+                      stroke="#64748b"
+                      strokeDasharray="2 2"
+                      strokeWidth="1"
+                    />
+                    {showDeltaSeries && (
+                      <>
+                        <circle
+                          cx={toX(0)}
+                          cy={toYDelta(pts[0].altMinusMajorPct)}
+                          r="2.8"
+                          fill="#050910"
+                          stroke={deltaStroke}
+                          strokeWidth="1.4"
+                          opacity="0.8"
+                        />
+                        {hoverIdx === null && (
+                          <circle
+                            cx={toX(activeIdx)}
+                            cy={toYDelta(activePt.altMinusMajorPct)}
+                            r="6"
+                            fill={deltaStroke}
+                            className="animate-live-ping"
+                          />
+                        )}
+                        <circle
+                          cx={toX(activeIdx)}
+                          cy={toYDelta(activePt.altMinusMajorPct)}
+                          r="3.8"
+                          fill={deltaStroke}
+                          stroke="#f8fafc"
+                          strokeWidth="1.2"
+                        />
+                      </>
+                    )}
+                    {showSpotSeries && (
+                      <circle
+                        cx={toX(activeIdx)}
+                        cy={toYSpot(activePt.spotSharePct)}
+                        r="3.2"
+                        fill="#22d3ee"
+                        stroke="#050910"
+                        strokeWidth="1.2"
+                      />
+                    )}
+                  </>
+                )}
+
+                {/* Bottom Timeline Markers */}
+                <text x={padL} y={streamH - 6} fill="#64748b" fontSize="9" fontFamily="JetBrains Mono, monospace">
+                  {pts[0] ? new Date(pts[0].timestampMs).toISOString().slice(11, 19) : ''}
+                </text>
+                <text x={streamW - padR} y={streamH - 6} textAnchor="end" fill="#94a3b8" fontSize="9" fontFamily="JetBrains Mono, monospace">
+                  {activeTimeStr}
+                </text>
+              </svg>
+            )}
+
+            {isInitialWarmup && (
+              <p className="mt-1.5 text-[11px] text-slate-400">
+                {t('chart.flowBaselineNote')}
+              </p>
+            )}
+          </div>
+
+          {/* RIGHT: Proportional Liquidity Allocation + Bipolar Flow Gauges */}
+          <div className="space-y-3 lg:col-span-5">
+            {/* Stacked Proportional Market Share Bar */}
+            {insight.activeVenues.length > 0 && (
+              <div>
+                <div className="mb-1.5 flex items-center justify-between text-[11px]">
+                  <span className="font-medium text-slate-300">
+                    {t('chart.flowVenueShareTitle')}
+                  </span>
+                  {snapshot && (
+                    <span className="font-mono tabular-nums text-cyan-300">
+                      {formatCompactUsd(snapshot.totalVolume24hUsd)}
+                    </span>
+                  )}
+                </div>
+
+                <div
+                  className="flex h-2.5 w-full overflow-hidden rounded-full bg-slate-900"
+                  role="img"
+                  aria-label={t('chart.flowVenueShareTitle')}
+                >
+                  {insight.activeVenues.map((v, idx) => {
+                    const color = VENUE_ALLOCATION_COLORS[idx % VENUE_ALLOCATION_COLORS.length];
+                    const dim = focusedVenue !== null && focusedVenue !== v.exchange;
+                    return (
+                      <button
+                        key={v.exchange}
+                        type="button"
+                        onMouseEnter={() => setFocusedVenue(v.exchange)}
+                        onMouseLeave={() => setFocusedVenue(null)}
+                        onClick={() =>
+                          setFocusedVenue((prev) => (prev === v.exchange ? null : v.exchange))
+                        }
+                        title={`${v.exchange}: ${v.sharePct.toFixed(1)}%`}
+                        style={{
+                          width: `${Math.max(2, v.sharePct)}%`,
+                          backgroundColor: color,
+                          opacity: dim ? 0.35 : 0.92,
+                        }}
+                        className="h-full transition-opacity"
+                      />
+                    );
+                  })}
+                </div>
+
+                <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[10px] tabular-nums text-slate-400">
+                  {insight.activeVenues.slice(0, 4).map((v, idx) => {
+                    const color = VENUE_ALLOCATION_COLORS[idx % VENUE_ALLOCATION_COLORS.length];
+                    return (
+                      <button
+                        key={v.exchange}
+                        type="button"
+                        onMouseEnter={() => setFocusedVenue(v.exchange)}
+                        onMouseLeave={() => setFocusedVenue(null)}
+                        onClick={() =>
+                          setFocusedVenue((prev) => (prev === v.exchange ? null : v.exchange))
+                        }
+                        className={`inline-flex items-center gap-1 transition-colors ${
+                          focusedVenue === v.exchange ? 'text-slate-100' : 'hover:text-slate-200'
+                        }`}
+                      >
+                        <span
+                          className="h-2 w-2 rounded-xs"
+                          style={{ backgroundColor: color }}
+                        />
+                        <span className="font-sans">{v.exchange}</span>
+                        <span>{v.sharePct.toFixed(1)}%</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Two-Column Header for Disambiguating Share % vs Flow Bias */}
+            <div className="flex items-center justify-between border-b border-slate-800/80 pb-1 text-[10px] text-slate-400">
+              <span>{t('chart.flowVenueColLeft')}</span>
+              <span>{t('chart.flowVenueColRight')}</span>
+            </div>
+
+            {/* Active Venues with Zero-Centered Bipolar Flow Meter */}
+            <div className="space-y-2.5">
+              {insight.activeVenues.map((v) => {
+                const bull = v.flowBiasScore >= 0;
+                const halfW = Math.min(48, (Math.abs(v.flowBiasScore) / 100) * 48);
+                const barX = bull ? 50 : 50 - halfW;
+                const isFocused = focusedVenue === v.exchange;
+                const dim = focusedVenue !== null && !isFocused;
+
+                return (
+                  <div
+                    key={v.exchange}
+                    onMouseEnter={() => setFocusedVenue(v.exchange)}
+                    onMouseLeave={() => setFocusedVenue(null)}
+                    className={`rounded-md px-1.5 py-1 transition-colors ${
+                      isFocused ? 'bg-slate-800/45' : ''
+                    } ${dim ? 'opacity-55' : ''}`}
+                  >
+                    <div className="flex items-baseline justify-between gap-2 text-[11px]">
+                      <div className="min-w-0 truncate">
+                        <span className="font-semibold text-slate-100">{v.exchange}</span>
+                        <span className="ml-1.5 font-mono text-[10px] tabular-nums text-slate-400">
+                          {formatCompactUsd(v.volume24hUsd)} · {v.sharePct.toFixed(1)}%
+                        </span>
+                      </div>
+                      <span
+                        className={`shrink-0 font-mono text-[11px] font-semibold tabular-nums ${
+                          bull ? 'text-emerald-400' : 'text-rose-400'
+                        }`}
+                      >
+                        {v.flowBiasScore >= 0 ? '+' : ''}
+                        {v.flowBiasScore.toFixed(0)} · {t(getVenueBiasCueKey(v.flowBiasScore) as Parameters<typeof t>[0])}
+                      </span>
+                    </div>
+
+                    {/* Zero-Centered Bipolar Gauge (-100 <- 0 -> +100) */}
+                    <svg
+                      className="mt-1 h-2 w-full overflow-hidden rounded bg-slate-900"
+                      viewBox="0 0 100 6"
+                      preserveAspectRatio="none"
+                      aria-hidden="true"
+                    >
+                      <line x1="50" y1="0" x2="50" y2="6" stroke="#475569" strokeWidth="1.2" />
+                      <rect
+                        x={barX}
+                        y="0.6"
+                        width={Math.max(1.5, halfW)}
+                        height="4.8"
+                        rx="1.2"
+                        className={bull ? 'fill-emerald-400' : 'fill-rose-400'}
+                      />
+                    </svg>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Trace-Share Venues (<0.2%) listed cleanly without misleading stub bars */}
+            {insight.traceVenues.length > 0 && (
+              <div className="border-t border-slate-800/70 pt-2 text-[10px] text-slate-400">
+                <p className="mb-1 text-slate-500">{t('chart.flowTraceVenues')}</p>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono tabular-nums">
+                  {insight.traceVenues.map((v) => (
+                    <span key={v.exchange}>
+                      <span className="font-sans text-slate-300">{v.exchange}</span>{' '}
+                      <span className={v.flowBiasScore >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
+                        {v.flowBiasScore >= 0 ? '+' : ''}
+                        {v.flowBiasScore.toFixed(0)}
+                      </span>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      ) : (
+        /* STRUCTURE TAB: Direct Spot vs Perp & Majors vs Altcoins Comparative Visuals */
+        <div
+          data-testid="capital-flow-structure-view"
+          className="mt-3.5 grid grid-cols-1 gap-4 md:grid-cols-2"
+        >
+          {/* Spot vs Perpetual Volume & Premium */}
+          <div className="rounded-lg border border-slate-800/75 bg-[#050910] p-3">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-semibold text-slate-200">
+                {t('chart.flowStructSpotPerp')}
+              </span>
+              <span className="font-mono tabular-nums text-cyan-300">
+                Spot {spotShareLive.toFixed(1)}% · Perp {perpShareLive.toFixed(1)}%
+              </span>
+            </div>
+
+            <div className="mt-2.5 flex h-3 w-full overflow-hidden rounded-full bg-slate-900">
+              <div
+                style={{ width: `${Math.max(1.5, Math.min(98.5, spotShareLive))}%` }}
+                className="h-full bg-cyan-400"
+              />
+              <div
+                style={{ width: `${Math.max(1.5, Math.min(98.5, perpShareLive))}%` }}
+                className="h-full bg-indigo-500/80"
+              />
+            </div>
+
+            <div className="mt-3 flex items-center justify-between border-t border-slate-800/70 pt-2.5 text-xs">
+              <span className="text-slate-400">{t('chart.flowStructSpotLead')}</span>
+              <span
+                className={`font-mono font-semibold tabular-nums ${
+                  (snapshot?.spotLeadBiasPct ?? activePt?.spotLeadPct ?? 0) >= 0
+                    ? 'text-emerald-400'
+                    : 'text-rose-400'
+                }`}
+              >
+                {(snapshot?.spotLeadBiasPct ?? activePt?.spotLeadPct ?? 0) >= 0 ? '+' : ''}
+                {(snapshot?.spotLeadBiasPct ?? activePt?.spotLeadPct ?? 0).toFixed(2)}%
+              </span>
+            </div>
+          </div>
+
+          {/* Majors vs Altcoins Side-by-Side Bipolar Performance */}
+          <div className="rounded-lg border border-slate-800/75 bg-[#050910] p-3">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-semibold text-slate-200">
+                {t('chart.flowStructMajorsAlts')}
+              </span>
+              <span
+                className={`font-mono font-semibold tabular-nums ${
+                  deltaLive >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                }`}
+              >
+                {t('chart.flowAltDelta')} {deltaFmt}
+              </span>
+            </div>
+
+            <div className="mt-2.5 space-y-2.5 font-mono text-[11px] tabular-nums">
+              {[
+                {
+                  label: t('marketFlow.majorsLabel'),
+                  val: snapshot?.majorsNetFlowBiasPct ?? 0,
+                },
+                {
+                  label: t('marketFlow.altsLabel'),
+                  val: snapshot?.altcoinsNetFlowBiasPct ?? deltaLive,
+                },
+              ].map((item) => {
+                const pos = item.val >= 0;
+                const halfW = Math.min(48, (Math.abs(item.val) / 12) * 48);
+                const xPos = pos ? 50 : 50 - halfW;
+                return (
+                  <div key={item.label}>
+                    <div className="mb-1 flex items-center justify-between">
+                      <span className="font-sans text-slate-300">{item.label}</span>
+                      <span className={pos ? 'text-emerald-400' : 'text-rose-400'}>
+                        {pos ? '+' : ''}
+                        {item.val.toFixed(2)}%
+                      </span>
+                    </div>
+                    <svg className="h-2 w-full overflow-hidden rounded bg-slate-900" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true">
+                      <line x1="50" y1="0" x2="50" y2="6" stroke="#475569" strokeWidth="1.2" />
+                      <rect
+                        x={xPos}
+                        y="0.5"
+                        width={Math.max(1.5, halfW)}
+                        height="5"
+                        rx="1.2"
+                        className={pos ? 'fill-emerald-400' : 'fill-rose-400'}
+                      />
+                    </svg>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
@@ -619,13 +1145,16 @@ export const WhalePressureChart: React.FC<WhalePressureChartProps> = ({
   const { t } = useI18n();
   const [containerRef, width] = useContainerWidth(540);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const uid = useId().replace(/:/g, '');
+  const smartAreaId = `whaleSmartArea-${uid}`;
+  const riskAreaId = `whaleRiskArea-${uid}`;
 
   const svgW = Math.max(240, Math.floor(width > 560 ? width * 0.56 : width));
-  const svgH = 128;
-  const padL = 26;
+  const svgH = 136;
+  const padL = 28;
   const padR = 10;
   const padTop = 14;
-  const padBot = 18;
+  const padBot = 20;
   const innerW = Math.max(80, svgW - padL - padR);
   const innerH = svgH - padTop - padBot;
 
@@ -636,13 +1165,18 @@ export const WhalePressureChart: React.FC<WhalePressureChartProps> = ({
 
   const toX = (i: number) => padL + (i / Math.max(1, pts.length - 1)) * innerW;
   const toY = (score: number) => padTop + ((100 - Math.max(0, Math.min(100, score))) / 100) * innerH;
+  const bottomY = padTop + innerH;
 
-  const smartPath = pts
-    .map((p, i) => `${i === 0 ? 'M' : 'L'}${toX(i).toFixed(1)},${toY(p.smartScore).toFixed(1)}`)
-    .join(' ');
-  const riskPath = pts
-    .map((p, i) => `${i === 0 ? 'M' : 'L'}${toX(i).toFixed(1)},${toY(p.riskScore).toFixed(1)}`)
-    .join(' ');
+  const smartGeom = buildSmoothAreaPath(
+    pts.map((p, i) => ({ x: toX(i), y: toY(p.smartScore) })),
+    bottomY,
+    0.22,
+  );
+  const riskGeom = buildSmoothAreaPath(
+    pts.map((p, i) => ({ x: toX(i), y: toY(p.riskScore) })),
+    bottomY,
+    0.22,
+  );
 
   const takerBiasVal = whaleFlow.takerBuyPct !== null ? (whaleFlow.takerBuyPct - 50) * 2 : 0;
   const smartSpreadVal =
@@ -662,10 +1196,12 @@ export const WhalePressureChart: React.FC<WhalePressureChartProps> = ({
         <span className="font-semibold text-slate-200">{t('chart.whaleStreamTitle')}</span>
         {activePt && (
           <div className="flex items-center gap-3 font-mono tabular-nums">
-            <span className="text-emerald-400">
+            <span className="inline-flex items-center gap-1.5 text-emerald-400">
+              <span className="h-2 w-2 rounded-full bg-emerald-400" />
               {t('chart.whaleSmartLine')} {activePt.smartScore}/100
             </span>
-            <span className="text-rose-400">
+            <span className="inline-flex items-center gap-1.5 text-rose-400">
+              <span className="h-2 w-2 rounded-full bg-rose-400" />
               {t('chart.whaleRiskLine')} {activePt.riskScore}/100
             </span>
           </div>
@@ -682,7 +1218,7 @@ export const WhalePressureChart: React.FC<WhalePressureChartProps> = ({
               viewBox={`0 0 ${svgW} ${svgH}`}
               role="img"
               aria-label={t('chart.whaleStreamTitle')}
-              className="block w-full cursor-crosshair select-none"
+              className="block w-full cursor-crosshair select-none rounded-md border border-slate-800/60 bg-[#050910]"
               onPointerMove={(e) => {
                 const rect = e.currentTarget.getBoundingClientRect();
                 const xSvg = ((e.clientX - rect.left) / Math.max(1, rect.width)) * svgW;
@@ -691,20 +1227,33 @@ export const WhalePressureChart: React.FC<WhalePressureChartProps> = ({
               }}
               onPointerLeave={() => setHoverIdx(null)}
             >
+              <defs>
+                <linearGradient id={smartAreaId} x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stopColor="#10b981" stopOpacity="0.26" />
+                  <stop offset="100%" stopColor="#10b981" stopOpacity="0.01" />
+                </linearGradient>
+                <linearGradient id={riskAreaId} x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stopColor="#f43f5e" stopOpacity="0.2" />
+                  <stop offset="100%" stopColor="#f43f5e" stopOpacity="0.01" />
+                </linearGradient>
+              </defs>
+
               {[25, 50, 75].map((lvl) => {
                 const y = toY(lvl);
                 return (
                   <g key={lvl}>
                     <line x1={padL} y1={y} x2={svgW - padR} y2={y} stroke="#131D2E" strokeDasharray="2 3" strokeWidth="1" />
-                    <text x="2" y={y + 3} fill="#64748b" fontSize="8.5" fontFamily="JetBrains Mono, monospace">
+                    <text x="3" y={y + 3} fill="#64748b" fontSize="8.5" fontFamily="JetBrains Mono, monospace">
                       {lvl}
                     </text>
                   </g>
                 );
               })}
 
-              <path d={riskPath} fill="none" stroke="#f43f5e" strokeWidth="1.65" opacity="0.9" />
-              <path d={smartPath} fill="none" stroke="#10b981" strokeWidth="2" />
+              <path d={riskGeom.areaPath} fill={`url(#${riskAreaId})`} />
+              <path d={riskGeom.linePath} fill="none" stroke="#f43f5e" strokeWidth="1.65" opacity="0.9" />
+              <path d={smartGeom.areaPath} fill={`url(#${smartAreaId})`} />
+              <path d={smartGeom.linePath} fill="none" stroke="#10b981" strokeWidth="2.1" />
 
               {activePt && (
                 <>
@@ -712,7 +1261,7 @@ export const WhalePressureChart: React.FC<WhalePressureChartProps> = ({
                     x1={toX(activeIdx)}
                     y1={padTop}
                     x2={toX(activeIdx)}
-                    y2={padTop + innerH}
+                    y2={bottomY}
                     stroke="#64748b"
                     strokeDasharray="2 2"
                     strokeWidth="1"
@@ -720,10 +1269,17 @@ export const WhalePressureChart: React.FC<WhalePressureChartProps> = ({
                   {hoverIdx === null && (
                     <circle cx={toX(activeIdx)} cy={toY(activePt.smartScore)} r="5" fill="#10b981" className="animate-live-ping" />
                   )}
-                  <circle cx={toX(activeIdx)} cy={toY(activePt.smartScore)} r="3.4" fill="#10b981" stroke="#070B12" strokeWidth="1" />
+                  <circle cx={toX(activeIdx)} cy={toY(activePt.smartScore)} r="3.4" fill="#10b981" stroke="#f8fafc" strokeWidth="1" />
                   <circle cx={toX(activeIdx)} cy={toY(activePt.riskScore)} r="3.2" fill="#f43f5e" stroke="#070B12" strokeWidth="1" />
                 </>
               )}
+
+              <text x={padL} y={svgH - 5} fill="#64748b" fontSize="8.5" fontFamily="JetBrains Mono, monospace">
+                {pts[0] ? new Date(pts[0].timestampMs).toISOString().slice(11, 19) : ''}
+              </text>
+              <text x={svgW - padR} y={svgH - 5} textAnchor="end" fill="#94a3b8" fontSize="8.5" fontFamily="JetBrains Mono, monospace">
+                {activePt ? `${new Date(activePt.timestampMs).toISOString().slice(11, 19)} UTC` : ''}
+              </text>
             </svg>
           )}
         </div>
@@ -732,14 +1288,14 @@ export const WhalePressureChart: React.FC<WhalePressureChartProps> = ({
         <div className="space-y-2.5 md:col-span-5">
           {[
             {
-              label: 'Taker Buy Share',
+              label: t('chart.whaleTakerBuy'),
               val: takerBiasVal,
               rawText: whaleFlow.takerBuyPct !== null ? `${whaleFlow.takerBuyPct.toFixed(1)}%` : 'N/A',
               color: takerBiasVal >= 0 ? 'fill-emerald-400' : 'fill-rose-400',
               textCls: takerBiasVal >= 0 ? 'text-emerald-400' : 'text-rose-400',
             },
             {
-              label: 'Smart vs Retail',
+              label: t('chart.whaleSmartRetail'),
               val: smartSpreadVal,
               rawText:
                 whaleFlow.smartVsRetailSpread !== null
@@ -749,24 +1305,24 @@ export const WhalePressureChart: React.FC<WhalePressureChartProps> = ({
               textCls: smartSpreadVal >= 0 ? 'text-cyan-300' : 'text-amber-300',
             },
             {
-              label: 'L2 Wall Balance',
+              label: t('chart.whaleWallBalance'),
               val: wallImbPct,
               rawText: `${wallImbPct >= 0 ? '+' : ''}${wallImbPct.toFixed(1)}%`,
               color: wallImbPct >= 0 ? 'fill-emerald-400' : 'fill-rose-400',
               textCls: wallImbPct >= 0 ? 'text-emerald-400' : 'text-rose-400',
             },
           ].map((row) => {
-            const pctWidth = Math.min(50, (Math.abs(row.val) / maxAbsPressure) * 50);
+            const pctWidth = Math.min(48, (Math.abs(row.val) / maxAbsPressure) * 48);
             const xPos = row.val >= 0 ? 50 : 50 - pctWidth;
             return (
               <div key={row.label} className="font-mono text-[11px] tabular-nums">
-                <div className="mb-0.5 flex items-center justify-between">
-                  <span className="text-slate-400">{row.label}</span>
-                  <span className={`font-semibold ${row.textCls}`}>{row.rawText}</span>
+                <div className="mb-0.5 flex items-center justify-between gap-2">
+                  <span className="truncate font-sans text-slate-300">{row.label}</span>
+                  <span className={`shrink-0 font-semibold ${row.textCls}`}>{row.rawText}</span>
                 </div>
                 <svg className="h-2 w-full overflow-hidden rounded bg-slate-900" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true">
-                  <line x1="50" y1="0" x2="50" y2="6" stroke="#334155" strokeWidth="1" />
-                  <rect x={xPos} y="0.5" width={Math.max(1.5, pctWidth)} height="5" rx="1" className={row.color} />
+                  <line x1="50" y1="0" x2="50" y2="6" stroke="#475569" strokeWidth="1.1" />
+                  <rect x={xPos} y="0.5" width={Math.max(1.5, pctWidth)} height="5" rx="1.2" className={row.color} />
                 </svg>
               </div>
             );

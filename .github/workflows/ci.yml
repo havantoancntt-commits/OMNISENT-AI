@@ -42,8 +42,8 @@ jobs:
           grep -q "CRON_SECRET" .env.example
           grep -q "VAPID_PUBLIC_KEY" .env.example
 
-      - name: Inspect Cloudflare & production placeholder config status
-        run: node scripts/verify-prod-config.mjs
+      - name: Enforce Cloudflare & production placeholder config check
+        run: node scripts/verify-prod-config.mjs --strict
 
       - name: Production dependency vulnerability audit
         run: npm audit --omit=dev --audit-level=high

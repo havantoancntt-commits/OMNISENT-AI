@@ -1,6 +1,5 @@
 import {
   Behavior,
-  FunctionResponseScheduling,
   GoogleGenAI,
   InteractionStatus,
   Modality,
@@ -20,6 +19,17 @@ import type {
   TechnicalIndicators,
   TradingSignal,
 } from '../src/engine/types.ts';
+
+export const GEMINI_MODELS = {
+  synthesisPrimary: 'gemini-4-hydrogen',
+  synthesisFallback: 'gemini-3.5-flash-lite',
+  copilotPrimary: 'gemini-4-hydrogen',
+  copilotFallback: 'gemini-3.5-flash-lite',
+  tts: 'gemini-3.8-flash-lite-tts',
+  liveVoice: 'gemini-4-live',
+  decisions: 'gemini-decision-1',
+  embedding: 'gemini-embedding-2',
+} as const;
 
 export interface GeminiSynthesisResponse {
   status: 'OK' | 'UNCONFIGURED' | 'ERROR';
@@ -297,8 +307,13 @@ function extractReadableGeminiError(
   };
 }
 
-function createStandardAi(apiKey: string): GoogleGenAI {
-  return new GoogleGenAI({
+const standardAiCache = new Map<string, GoogleGenAI>();
+const v1BetaAiCache = new Map<string, GoogleGenAI>();
+
+function getStandardAiClient(apiKey: string): GoogleGenAI {
+  const existing = standardAiCache.get(apiKey);
+  if (existing) return existing;
+  const client = new GoogleGenAI({
     apiKey,
     httpOptions: {
       headers: {
@@ -306,10 +321,15 @@ function createStandardAi(apiKey: string): GoogleGenAI {
       },
     },
   });
+  if (standardAiCache.size > 4) standardAiCache.clear();
+  standardAiCache.set(apiKey, client);
+  return client;
 }
 
-function createDecisionsAi(apiKey: string): GoogleGenAI {
-  return new GoogleGenAI({
+function getV1BetaAiClient(apiKey: string): GoogleGenAI {
+  const existing = v1BetaAiCache.get(apiKey);
+  if (existing) return existing;
+  const client = new GoogleGenAI({
     apiKey,
     apiVersion: 'v1beta',
     httpOptions: {
@@ -318,6 +338,9 @@ function createDecisionsAi(apiKey: string): GoogleGenAI {
       },
     },
   });
+  if (v1BetaAiCache.size > 4) v1BetaAiCache.clear();
+  v1BetaAiCache.set(apiKey, client);
+  return client;
 }
 
 export function extractGroundingSources(
@@ -358,7 +381,7 @@ async function calibrateWithDecisionsApi(params: {
   signal: TradingSignal;
   quantIntel?: QuantIntelligenceSnapshot;
 }): Promise<GeminiDecisionCalibration | null> {
-  const decisionsAi = createDecisionsAi(params.apiKey);
+  const decisionsAi = getV1BetaAiClient(params.apiKey);
   const payload = {
     symbol: params.ticker.symbol,
     exchange: params.ticker.exchange,
@@ -383,13 +406,20 @@ async function calibrateWithDecisionsApi(params: {
     vwapZScore: params.quantIntel?.microstructure.vwapZScore,
     orderFlowBias: params.quantIntel?.microstructure.orderFlowBias,
     quarterKellyPct: params.quantIntel?.kelly.quarterKellyPct,
+    calibratedWinProbPct: params.quantIntel?.conformal?.calibratedWinProbPct,
+    vpinToxicity: params.quantIntel?.quantV2?.vpinMicro.vpinScore,
+    spotOiRegime: params.quantIntel?.spotOiDivergence?.regime,
+    whaleFlowPhase: params.quantIntel?.whaleFlow?.phase,
+    crossAssetBias: params.quantIntel?.crossAssetAlpha?.spilloverVerdict,
+    strategyHealthStatus: params.signal.strategyHealthStatus,
+    empiricalProfitFactor: params.signal.empiricalProfitFactor,
     rsi14: Number(params.indicators.rsi14.toFixed(2)),
     adx14: Number(params.indicators.adx14.toFixed(2)),
     conflicts: params.signal.conflictsDetected,
   };
 
   const result = await decisionsAi.decisions.create({
-    model: 'gemini-decision-1',
+    model: GEMINI_MODELS.decisions,
     input: [{ type: 'text', text: JSON.stringify(payload) }],
     questions: {
       setup_edge_valid: {
@@ -449,7 +479,7 @@ async function calibrateWithDecisionsApi(params: {
   }
 
   return {
-    model: 'gemini-decision-1',
+    model: GEMINI_MODELS.decisions,
     winEdgeProbability: edgeAns?.type === 'noul' ? Number(edgeAns.noul.toFixed(4)) : 0.5,
     winEdgeConfidence: edgeAns?.type === 'noul' ? Number(edgeAns.confidence.toFixed(4)) : 0.5,
     liquiditySafetyProbability: liqAns?.type === 'noul' ? Number(liqAns.noul.toFixed(4)) : 0.5,
@@ -496,12 +526,16 @@ export async function synthesizeWithGemini(params: {
   }
 
   try {
-    const ai = createStandardAi(apiKey);
+    const ai = getStandardAiClient(apiKey);
     const qi = params.quantIntel ?? params.signal.quantIntel;
+    const analogSummary = params.signal.analogMemorySummary;
     const quantSummaryLines = qi
       ? `- Hurst Exponent: H=${qi.hurst.hurstExponent} (${qi.hurst.regimeClass}, EfficiencyRatio=${qi.hurst.efficiencyRatio})
 - Microstructure: Squeeze=${qi.microstructure.squeezeState} (ratio=${qi.microstructure.squeezeCompressionRatio}), VWAP Z=${qi.microstructure.vwapZScore}, VolDelta=${qi.microstructure.signedVolumeDeltaPct}%, OrderFlow=${qi.microstructure.orderFlowBias}, FVG=${qi.microstructure.fvgSignal}, Sweep=${qi.microstructure.liquiditySweep}
-- Fractional Quarter-Kelly: WinProb=${(qi.kelly.winProbabilityUsed * 100).toFixed(1)}%, QuarterKelly=${qi.kelly.quarterKellyPct}%, VolAdjustedRisk=${qi.kelly.volAdjustedRiskPct}%`
+- Conformal & VPIN: CalibratedWinProb=${qi.conformal ? `${qi.conformal.calibratedWinProbPct.toFixed(1)}% [${qi.conformal.lowerBoundPct.toFixed(1)}-${qi.conformal.upperBoundPct.toFixed(1)}%]` : 'N/A'}, VPIN=${qi.quantV2 ? `${qi.quantV2.vpinMicro.vpinScore.toFixed(2)} (${qi.quantV2.vpinMicro.toxicityRegime})` : 'N/A'}, Kalman=${qi.quantV2?.kalman.regimeSignal ?? 'N/A'}
+- Cross-Market & Flow: Spot-OI=${qi.spotOiDivergence?.regime ?? 'N/A'} (SpotCVD=${qi.spotOiDivergence?.spotCvdDeltaPct ?? 'N/A'}%), WhalePhase=${qi.whaleFlow?.phase ?? 'N/A'} (Net$${Math.round(qi.whaleFlow?.whaleNetFlowUsd ?? 0)}), CrossAsset=${qi.crossAssetAlpha?.spilloverVerdict ?? 'N/A'} (BetaToBTC=${qi.crossAssetAlpha?.betaToBtc?.toFixed(2) ?? 'N/A'})
+- Fractional Quarter-Kelly: WinProb=${(qi.kelly.winProbabilityUsed * 100).toFixed(1)}%, QuarterKelly=${qi.kelly.quarterKellyPct}%, VolAdjustedRisk=${qi.kelly.volAdjustedRiskPct}%
+- Empirical Strategy & Analog: Status=${params.signal.strategyHealthStatus ?? 'UNPROVEN'}, PF=${params.signal.empiricalProfitFactor ?? 'N/A'}, AnalogSamples=${analogSummary?.resolvedCount ?? 0}${analogSummary && analogSummary.resolvedCount > 0 ? ` (WinRate=${analogSummary.analogWinRatePct ?? 'N/A'}%, AvgR=${analogSummary.avgRMultiple ?? 'N/A'})` : ''}`
       : '';
 
     const langDirective =
@@ -534,7 +568,7 @@ ${quantSummaryLines}
     const [synthSettlement, searchSettlement, decisionsSettlement] = await withAiTimeout(
       Promise.allSettled([
         ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
+          model: GEMINI_MODELS.synthesisPrimary,
           contents: quantPrompt,
           config: {
             thinkingConfig: { thinkingLevel: ThinkingLevel.XHIGH },
@@ -596,7 +630,7 @@ ${quantSummaryLines}
       if (parsedErr.isRetryable) {
         try {
           synthValue = await ai.models.generateContent({
-            model: 'gemini-3.1-flash-lite',
+            model: GEMINI_MODELS.synthesisFallback,
             contents: quantPrompt,
             config: {
               systemInstruction:
@@ -626,7 +660,7 @@ ${quantSummaryLines}
               },
             },
           });
-          activeModel = 'gemini-3.1-flash-lite';
+          activeModel = GEMINI_MODELS.synthesisFallback;
           activeThinkingLevel = undefined;
           synthErrorMsg = undefined;
         } catch (fallbackErr) {
@@ -798,11 +832,11 @@ export async function streamQuantCopilot(params: {
     return;
   }
 
-  const model = 'gemini-4-hydrogen';
+  const model = GEMINI_MODELS.copilotPrimary;
   params.handlers.onMeta?.({ model, thinkingLevel: 'HIGH' });
 
   try {
-    const ai = createStandardAi(apiKey);
+    const ai = getStandardAiClient(apiKey);
     const tools = [
       { googleSearch: {} },
       {
@@ -828,7 +862,10 @@ export async function streamQuantCopilot(params: {
     const safeSymbol = sanitizeUntrustedText(params.symbol, 24);
     const safeExchange = sanitizeUntrustedText(params.exchange, 32);
     const safeQuestion = sanitizeUntrustedText(params.question, 1200);
-    const userContextMsg = `Active Pair: ${safeSymbol} (${params.marketType} on ${safeExchange})
+    const snapQuant = params.contextSnapshot.quantIntel;
+    const snapSig = params.contextSnapshot.signal;
+    const contextDigest = `Pair: ${safeSymbol} (${params.marketType} on ${safeExchange}) | Price=${params.contextSnapshot.ticker.lastPrice} | Equity=$${params.contextSnapshot.portfolio.totalEquityUsd.toFixed(2)} | OpenPos=${params.contextSnapshot.positions.length}${snapSig ? ` | Signal=${snapSig.direction} (${snapSig.state}, RR=${snapSig.riskReward}, EV=${snapSig.expectedValueR ?? 0}R, StrategyHealth=${snapSig.strategyHealthStatus ?? 'UNPROVEN'})` : ''}${snapQuant?.conformal ? ` | CalibratedWin=${snapQuant.conformal.calibratedWinProbPct.toFixed(1)}%` : ''}${snapQuant?.spotOiDivergence ? ` | SpotOI=${snapQuant.spotOiDivergence.regime}` : ''}`;
+    const userContextMsg = `Active Snapshot: ${contextDigest}
 <UNTRUSTED_USER_QUESTION>
 ${safeQuestion}
 </UNTRUSTED_USER_QUESTION>`;
@@ -841,7 +878,7 @@ ${safeQuestion}
     const toolsUsed: string[] = [];
     const collectedSources: GeminiGroundingSource[] = [];
 
-    let activeModel = model;
+    let activeModel: string = model;
     let firstTurn;
     try {
       firstTurn = await ai.models.generateContent({
@@ -857,7 +894,7 @@ ${safeQuestion}
     } catch (primaryErr) {
       const parsedPrimary = extractReadableGeminiError(primaryErr, params.locale);
       if (!parsedPrimary.isRetryable) throw primaryErr;
-      activeModel = 'gemini-3.1-flash-lite';
+      activeModel = GEMINI_MODELS.copilotFallback;
       params.handlers.onMeta?.({ model: activeModel, thinkingLevel: 'STANDARD' });
       firstTurn = await ai.models.generateContent({
         model: activeModel,
@@ -1018,7 +1055,7 @@ export async function embedSetupSignatureWithGemini(params: {
   }
 
   try {
-    const ai = createStandardAi(apiKey);
+    const ai = getStandardAiClient(apiKey);
     const cleanText = sanitizeUntrustedText(params.text, 2400);
     const res = await withAiTimeout(
       ai.models.embedContent({
@@ -1102,7 +1139,7 @@ export async function generateMarketBriefingAudio(params: {
   }
 
   try {
-    const ai = createStandardAi(apiKey);
+    const ttsAi = getV1BetaAiClient(apiKey);
     const safeThesis = params.thesisText ? sanitizeUntrustedText(params.thesisText, 650) : '';
     const sig = params.signal;
     const tkr = params.ticker;
@@ -1121,8 +1158,8 @@ export async function generateMarketBriefingAudio(params: {
         : 'Giọng chuyên gia phân tích định lượng tổ chức rõ ràng, điềm tĩnh, chuyên nghiệp';
 
     const response = await withAiTimeout(
-      ai.models.generateContent({
-        model: 'gemini-3.8-flash-lite-tts',
+      ttsAi.models.generateContent({
+        model: GEMINI_MODELS.tts,
         contents: [
           {
             role: 'user',
@@ -1214,8 +1251,8 @@ export async function openLiveQuantVoiceSession(params: {
       status: 'UNCONFIGURED',
       message:
         params.locale === 'en'
-          ? 'GEMINI_API_KEY is not configured in Settings > Secrets. Add a Gemini key to enable the Gemini 3.8 Live Extended Thinking Voice Desk.'
-          : 'GEMINI_API_KEY chưa được cấu hình trong Settings > Secrets. Vui lòng thiết lập khóa Gemini để bật Bàn Thoại Trực Tiếp Gemini 3.8 Live.',
+          ? 'GEMINI_API_KEY is not configured in Settings > Secrets. Add a Gemini key to enable the Gemini 4 Live Voice Desk.'
+          : 'GEMINI_API_KEY chưa được cấu hình trong Settings > Secrets. Vui lòng thiết lập khóa Gemini để bật Bàn Thoại Trực Tiếp Gemini 4 Live.',
     });
     return null;
   }
@@ -1239,7 +1276,7 @@ export async function openLiveQuantVoiceSession(params: {
   };
 
   try {
-    const ai = createStandardAi(apiKey);
+    const liveAi = getV1BetaAiClient(apiKey);
     const liveTools: FunctionDeclaration[] = [
       { ...getLiveMarketSnapshotFn, behavior: Behavior.NON_BLOCKING },
       { ...getQuantMicrostructureFn, behavior: Behavior.NON_BLOCKING },
@@ -1256,8 +1293,8 @@ export async function openLiveQuantVoiceSession(params: {
         ? `You are OMNISENT AI Live Quant Desk Analyst speaking with a portfolio manager monitoring ${safeSymbol} (${params.marketType} on ${safeExchange}). Keep spoken answers crisp, precise, and data-grounded. Always call non-blocking tools to check live market prices, Hurst/Microstructure/Kelly metrics, portfolio risk, or Vector Regime Memory before citing numbers. Never invent prices or promise guaranteed returns.`
         : `Bạn là Chuyên Gia Định Lượng OMNISENT AI đang trao đổi trực tiếp qua giọng nói với nhà giao dịch theo dõi ${safeSymbol} (${params.marketType} trên ${safeExchange}). Trả lời bằng tiếng Việt ngắn gọn, súc tích, chuẩn thuật ngữ định lượng. Luôn gọi các công cụ non-blocking để lấy giá sàn trực tiếp, chỉ số Hurst/Microstructure/Kelly, trạng thái danh mục hoặc Vector Regime Memory trước khi đọc số liệu. Tuyệt đối không bịa số liệu hay cam kết lợi nhuận.`;
 
-    const model = 'gemini-3.8-live-extended-thinking';
-    const session = await ai.live.connect({
+    const model = GEMINI_MODELS.liveVoice;
+    const session = await liveAi.live.connect({
       model,
       config: {
         responseModalities: [Modality.AUDIO],
@@ -1332,7 +1369,6 @@ export async function openLiveQuantVoiceSession(params: {
                     id: call.id,
                     name,
                     response: { result },
-                    scheduling: FunctionResponseScheduling.WHEN_IDLE,
                   };
                 }),
               );

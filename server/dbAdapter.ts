@@ -285,6 +285,64 @@ export function listPostgresMigrationFiles(migDir = path.resolve(process.cwd(), 
     .sort();
 }
 
+export function stripOuterTransactionSql(sql: string): string {
+  return sql
+    .replace(/^\s*BEGIN\s*;?\s*$/gim, '')
+    .replace(/^\s*COMMIT\s*;?\s*$/gim, '')
+    .trim();
+}
+
+export async function runPostgresMigrationsOnClient(
+  client: {
+    query: <T extends QueryResultRow = QueryResultRow>(
+      sql: string,
+      params?: unknown[],
+    ) => Promise<{ rows: T[]; rowCount?: number | null }>;
+  },
+  migDir = path.resolve(process.cwd(), 'server/migrations/postgres'),
+): Promise<{
+  appliedVersions: number[];
+  currentVersion: number;
+}> {
+  const files = listPostgresMigrationFiles(migDir);
+  const appliedVersions: number[] = [];
+  let currentVersion = 0;
+
+  await client.query(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      version INTEGER PRIMARY KEY,
+      name TEXT NOT NULL,
+      applied_at_utc TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+
+  const existing = await client.query<{ version: number }>('SELECT version FROM schema_migrations');
+  const appliedSet = new Set(existing.rows.map((r) => Number(r.version)));
+  for (const v of appliedSet) {
+    if (v > currentVersion) currentVersion = v;
+  }
+
+  for (const file of files) {
+    const m = file.match(/^(\d+)_/);
+    const version = m ? Number(m[1]) : NaN;
+    if (!Number.isFinite(version) || appliedSet.has(version)) continue;
+    const rawSql = fs.readFileSync(path.join(migDir, file), 'utf8');
+    const executableSql = stripOuterTransactionSql(rawSql);
+    if (executableSql) {
+      await client.query(executableSql);
+    }
+    await client.query(
+      'INSERT INTO schema_migrations (version, name) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING',
+      [version, file.replace(/\.sql$/i, '')],
+    );
+    appliedSet.add(version);
+    appliedVersions.push(version);
+    if (version > currentVersion) currentVersion = version;
+  }
+
+  return { appliedVersions, currentVersion };
+}
+
 export async function applyPostgresMigrations(): Promise<{
   appliedVersions: number[];
   currentVersion: number;
@@ -294,44 +352,11 @@ export async function applyPostgresMigrations(): Promise<{
     throw new Error('Cannot apply PostgreSQL migrations: DATABASE_URL is not configured.');
   }
   const migDir = path.resolve(process.cwd(), 'server/migrations/postgres');
-  const files = listPostgresMigrationFiles(migDir);
-
-  const appliedVersions: number[] = [];
-  let currentVersion = 0;
-
-  await withPostgresTransaction(async (client) => {
-    await client.query(`
-      CREATE TABLE IF NOT EXISTS schema_migrations (
-        version INTEGER PRIMARY KEY,
-        name TEXT NOT NULL,
-        applied_at_utc TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );
-    `);
-
-    const existing = await client.query<{ version: number }>('SELECT version FROM schema_migrations');
-    const appliedSet = new Set(existing.rows.map((r) => Number(r.version)));
-    for (const v of appliedSet) {
-      if (v > currentVersion) currentVersion = v;
-    }
-
-    for (const file of files) {
-      const m = file.match(/^(\d+)_/);
-      const version = m ? Number(m[1]) : NaN;
-      if (!Number.isFinite(version) || appliedSet.has(version)) continue;
-      const sql = fs.readFileSync(path.join(migDir, file), 'utf8');
-      await client.query(sql);
-      await client.query(
-        'INSERT INTO schema_migrations (version, name) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING',
-        [version, file.replace(/\.sql$/i, '')],
-      );
-      appliedSet.add(version);
-      appliedVersions.push(version);
-      if (version > currentVersion) currentVersion = version;
-    }
-  });
-
+  const result = await withPostgresTransaction((client) =>
+    runPostgresMigrationsOnClient(client, migDir),
+  );
   await verifyPostgresConnection();
-  return { appliedVersions, currentVersion };
+  return result;
 }
 
 // --- Distributed Session & Lock Adapter (Upstash Redis REST + Single-Instance Honest Fallback) ---
@@ -593,6 +618,108 @@ export async function releaseDistributedLock(lockKey: string, ownerId: string): 
   const lua =
     "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
   await upstashPipeline([['EVAL', lua, 1, `omnisent:lock:${lockKey}`, ownerId]]);
+}
+
+export async function putDistributedJsonState(
+  stateKey: string,
+  payload: unknown,
+  ttlSec = 7200,
+): Promise<boolean> {
+  if (!getUpstashRestConfig()) return false;
+  const safeTtl = Math.max(30, Math.min(30 * 86_400, Math.round(ttlSec)));
+  const out = await upstashPipeline([
+    ['SET', `omnisent:state:${stateKey}`, JSON.stringify(payload), 'EX', safeTtl],
+  ]);
+  return Boolean(out?.[0]?.result === 'OK');
+}
+
+export async function getDistributedJsonState<T>(stateKey: string): Promise<T | null> {
+  if (!getUpstashRestConfig()) return null;
+  const out = await upstashPipeline([['GET', `omnisent:state:${stateKey}`]]);
+  const raw = out?.[0]?.result;
+  if (typeof raw !== 'string' || !raw) return null;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+export async function getDistributedAuthLockout(ipKey: string): Promise<{
+  available: boolean;
+  locked: boolean;
+  retryAfterSec: number;
+  failures: number;
+}> {
+  if (!getUpstashRestConfig()) {
+    return { available: false, locked: false, retryAfterSec: 0, failures: 0 };
+  }
+  const cleanKey = ipKey.trim() || 'unknown';
+  const out = await upstashPipeline([
+    ['GET', `omnisent:authlock:${cleanKey}`],
+    ['TTL', `omnisent:authlock:${cleanKey}`],
+    ['GET', `omnisent:authfail:${cleanKey}`],
+  ]);
+  if (!out) return { available: false, locked: false, retryAfterSec: 0, failures: 0 };
+  const lockVal = out[0]?.result;
+  const lockTtl = Number(out[1]?.result ?? 0);
+  const failures = Number(out[2]?.result ?? 0) || 0;
+  if (lockVal && lockTtl > 0) {
+    return { available: true, locked: true, retryAfterSec: Math.max(1, lockTtl), failures };
+  }
+  return { available: true, locked: false, retryAfterSec: 0, failures };
+}
+
+export async function recordDistributedAuthFailure(
+  ipKey: string,
+  options?: { maxAttempts?: number; windowSec?: number; lockoutSec?: number },
+): Promise<{
+  available: boolean;
+  locked: boolean;
+  retryAfterSec: number;
+  failures: number;
+  justLocked: boolean;
+}> {
+  if (!getUpstashRestConfig()) {
+    return { available: false, locked: false, retryAfterSec: 0, failures: 0, justLocked: false };
+  }
+  const cleanKey = ipKey.trim() || 'unknown';
+  const maxAttempts = options?.maxAttempts ?? 5;
+  const windowSec = options?.windowSec ?? 15 * 60;
+  const lockoutSec = options?.lockoutSec ?? 5 * 60;
+  const incOut = await upstashPipeline([
+    ['INCR', `omnisent:authfail:${cleanKey}`],
+    ['EXPIRE', `omnisent:authfail:${cleanKey}`, windowSec],
+  ]);
+  if (!incOut) {
+    return { available: false, locked: false, retryAfterSec: 0, failures: 0, justLocked: false };
+  }
+  const failures = Number(incOut[0]?.result ?? 1) || 1;
+  if (failures >= maxAttempts) {
+    const lockOut = await upstashPipeline([
+      ['SET', `omnisent:authlock:${cleanKey}`, '1', 'NX', 'EX', lockoutSec],
+      ['TTL', `omnisent:authlock:${cleanKey}`],
+    ]);
+    const justLocked = lockOut?.[0]?.result === 'OK';
+    const ttl = Number(lockOut?.[1]?.result ?? lockoutSec);
+    return {
+      available: true,
+      locked: true,
+      retryAfterSec: Math.max(1, ttl > 0 ? ttl : lockoutSec),
+      failures,
+      justLocked,
+    };
+  }
+  return { available: true, locked: false, retryAfterSec: 0, failures, justLocked: false };
+}
+
+export async function clearDistributedAuthFailures(ipKey: string): Promise<void> {
+  if (!getUpstashRestConfig()) return;
+  const cleanKey = ipKey.trim() || 'unknown';
+  await upstashPipeline([
+    ['DEL', `omnisent:authfail:${cleanKey}`],
+    ['DEL', `omnisent:authlock:${cleanKey}`],
+  ]);
 }
 
 export function resolveStorageBackendStatus(): StorageBackendStatus {
