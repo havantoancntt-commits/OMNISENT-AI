@@ -3,3 +3,8 @@
 dev-dist
 .playwright-cli
 node_modules
+public/assets/aistudio
+*.db
+*.db-wal
+*.db-shm
+dist

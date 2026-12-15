@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main, master]
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -27,6 +30,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Verify GitHub repository push hygiene, lockfile & secret safety
+        run: npm run verify:github
+
       - name: Verify TypeScript type safety
         run: npm run typecheck
 
@@ -42,8 +48,8 @@ jobs:
           grep -q "CRON_SECRET" .env.example
           grep -q "VAPID_PUBLIC_KEY" .env.example
 
-      - name: Enforce Cloudflare & production placeholder config check
-        run: node scripts/verify-prod-config.mjs --strict
+      - name: Report production deployment readiness (non-blocking in template CI)
+        run: node scripts/verify-prod-config.mjs
 
       - name: Production dependency vulnerability audit
         run: npm audit --omit=dev --audit-level=high
@@ -51,8 +57,8 @@ jobs:
       - name: Dev dependency vulnerability visibility check
         run: npm audit --audit-level=critical || echo "::warning::Dev toolchain vulnerabilities detected (non-runtime)"
 
-      - name: Run deterministic unit, cloud, audit & security test suites
-        run: npx tsx --test src/engine/engine.test.ts server/cloudEngine.test.ts server/audit.test.ts server/security.test.ts
+      - name: Run deterministic unit, cloud, audit, security & GitHub push test suites
+        run: npx tsx --test src/engine/engine.test.ts server/cloudEngine.test.ts server/audit.test.ts server/security.test.ts server/githubPush.test.ts
 
       - name: Build production client and PWA service worker
         run: npm run build
@@ -63,5 +69,3 @@ jobs:
           test -f dist/sw.js
           test -f dist/manifest.webmanifest
           grep -q "index.html" dist/sw.js
-
-

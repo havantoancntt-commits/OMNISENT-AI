@@ -11,7 +11,8 @@
     "clean": "rm -rf dist server.js",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
-    "verify:config": "node scripts/verify-prod-config.mjs"
+    "verify:config": "node scripts/verify-prod-config.mjs",
+    "verify:github": "node scripts/verify-github-push.mjs --strict"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",

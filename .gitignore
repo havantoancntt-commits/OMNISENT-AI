@@ -1,8 +1,22 @@
+# Dependencies & package caches
 node_modules/
+.pnp
+.pnp.*
+
+# Build outputs & TypeScript caches
 build/
 dist/
 dev-dist/
 coverage/
+*.tsbuildinfo
+
+# Environment & cryptographic material (never commit secrets)
+.env*
+!.env.example
+*.pem
+*.key
+
+# Local SQLite databases, WAL/SHM journals & backups
 .data/
 *.db
 *.db-wal
@@ -10,8 +24,20 @@ coverage/
 *.db-journal
 *.db.bak.*
 *.corrupt.*
-.DS_Store
-*.log
-.env*
-!.env.example
+*.sqlite
+*.sqlite3
 
+# AI Studio internal workspace artifacts & unreferenced chat media uploads
+.aistudio/
+.playwright-cli/
+public/assets/aistudio/
+
+# Cloud provider CLI scratch state
+.vercel/
+.wrangler/
+
+# OS & logs
+.DS_Store
+Thumbs.db
+*.log
+npm-debug.log*
